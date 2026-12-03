@@ -1,7 +1,8 @@
 import { appConfig } from '@/lib/config'
 import { getEffectiveSettings } from '@/lib/db/settings'
 import { resolveMusicIds, type MusicUrlCandidate, type ResolveMusicIdsLookupInput } from '@/lib/music-url/candidates'
-import { readLxSourceConfig } from './source-script'
+import { isLxScriptUrl, readLxSourceConfig } from './source-script'
+import { LxScriptUnavailableError, resolveMusicUrlViaScript } from './script-runner'
 import { isMusicQuality, preferredQualities } from '@/lib/quality'
 import { logServiceEvent, requestLoggingEnabled } from '@/lib/request-log'
 import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
@@ -21,6 +22,7 @@ interface MusicUrlResponse {
 interface LxApiConfig {
   apiUrl: string
   headers: Record<string, string>
+  rawScript?: string
 }
 
 interface LxMusicUrlResult {
@@ -37,6 +39,7 @@ const responseUrlKeys = ['url', 'musicUrl', 'location', 'playUrl'] as const
 const defaultSourceOrder = ['tx', 'kw', 'kg', 'wy', 'mg'] as const
 let musicSearchUnsupportedUntil = 0
 let retiredSource: { setting: string; retryAt: number } | undefined
+let retiredDirectScriptUrl: string | undefined
 
 export class MusicUrlResolveError extends Error {
   constructor(
@@ -121,11 +124,14 @@ export const resolveMusicUrl = async (
   if (!config) throw new MusicUrlConfigError('LX_MUSIC_SOURCE_SCRIPT must provide a valid API URL and key or apiKey')
   const attempts: Array<{ quality: MusicQuality; error: string; source?: string; musicId?: string }> = []
   const candidates = await musicUrlCandidates(musicInfo)
+  const scriptSource = isLxScriptUrl(scriptUrl)
 
   for (const candidate of candidates) {
     if (config.qualities && !config.qualities.get(candidate.source)?.has(quality)) continue
     try {
-      const resolved = await requestMusicUrlFromApi(config, candidate, quality)
+      const resolved = scriptSource && (retiredDirectScriptUrl === scriptUrl || preferScriptRunner())
+        ? await requestMusicUrlFromScriptRunner(scriptUrl, candidate, musicInfo, quality, config.rawScript)
+        : await requestMusicUrlWithScriptFallback(scriptUrl, scriptSource, config, candidate, musicInfo, quality)
 
       return {
         ...resolved,
@@ -169,6 +175,52 @@ const getConfiguredLxScriptUrl = (): string | undefined => {
   return getEffectiveSettings().lx.sourceScriptUrl
     || process.env.LX_MUSIC_SOURCE_SCRIPT?.trim()
     || appConfig.lxMusicSourceScript
+}
+
+const preferScriptRunner = (): boolean => {
+  const raw = process.env.LX_MUSIC_PREFER_SCRIPT_RUNNER?.trim().toLowerCase()
+  return Boolean(raw && ['1', 'true', 'on', 'yes'].includes(raw))
+}
+
+const requestMusicUrlWithScriptFallback = async (
+  scriptUrl: string,
+  scriptSource: boolean,
+  config: LxApiConfig,
+  candidate: MusicUrlCandidate,
+  musicInfo: MusicInfo,
+  quality: MusicQuality,
+): Promise<LxResolvedMusicUrlResult> => {
+  try {
+    return await requestMusicUrlFromApi(config, candidate, quality)
+  } catch (error) {
+    if (error instanceof MusicUrlEndpointGoneError && scriptSource) {
+      retiredDirectScriptUrl = scriptUrl
+      logMusicUrlEvent('music_url_script_runner_fallback', musicUrlLogBase(musicInfo, quality, {
+        source: candidate.source,
+        musicId: candidate.musicId,
+        reason: 'direct_endpoint_410',
+      }))
+      return requestMusicUrlFromScriptRunner(scriptUrl, candidate, musicInfo, quality, config.rawScript)
+    }
+    throw error
+  }
+}
+
+const requestMusicUrlFromScriptRunner = async (
+  scriptUrl: string,
+  candidate: MusicUrlCandidate,
+  musicInfo: MusicInfo,
+  quality: MusicQuality,
+  preloadedScript?: string,
+): Promise<LxResolvedMusicUrlResult> => {
+  try {
+    return await resolveMusicUrlViaScript(scriptUrl, candidate, musicInfo, quality, { preloadedScript })
+  } catch (error) {
+    if (error instanceof LxScriptUnavailableError) {
+      throw new MusicUrlUnavailableError(`music-url script unavailable: ${error.message}`, error.message)
+    }
+    throw error
+  }
 }
 
 const requestMusicUrlFromApi = async (

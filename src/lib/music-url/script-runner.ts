@@ -1,0 +1,539 @@
+import { spawn, type ChildProcessByStdio } from 'node:child_process'
+import { existsSync } from 'node:fs'
+import { resolve } from 'node:path'
+import { createInterface } from 'node:readline'
+import type { Readable, Writable } from 'node:stream'
+import { fileURLToPath } from 'node:url'
+import type { MusicInfo, MusicQuality } from '@/lib/types'
+import type { MusicUrlCandidate } from '@/lib/music-url/candidates'
+
+const maxScriptBytes = 512_000
+const maxHttpBytes = 512_000
+const initTimeoutMs = 15_000
+const resolveTimeoutMs = 20_000
+const defaultIdleMs = 10 * 60 * 1000
+const defaultMaxAgeMs = 30 * 60 * 1000
+const needleUserAgent = 'Needle/3.2.0 (Node.js ' + process.version + '; ' + process.platform + ' ' + process.arch + ')'
+const allowedForwardHeaders = new Set(['content-type', 'accept', 'user-agent'])
+const safeResponseHeaders = ['content-type', 'cache-control', 'content-length', 'date', 'etag']
+
+interface ScriptSourceCapability {
+  type?: string
+  actions: string[]
+  qualitys: string[]
+}
+
+interface HttpRequestPacket {
+  kind: 'http_request'
+  id: number
+  url: string
+  method: string
+  timeout?: number
+  headers?: Record<string, string>
+  bodyKind?: 'json' | 'form' | 'formData'
+  data?: unknown
+}
+
+type RunnerOutputPacket =
+  | HttpRequestPacket
+  | { kind: 'inited'; sources?: Record<string, ScriptSourceCapability> }
+  | { kind: 'init_error'; message?: string }
+  | { kind: 'resolve_result'; reqId: number; ok: boolean; url?: string; error?: string }
+
+interface PendingResolve {
+  resolve: (url: string) => void
+  reject: (error: Error) => void
+  timer: ReturnType<typeof setTimeout>
+}
+
+export class LxScriptUnavailableError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'LxScriptUnavailableError'
+  }
+}
+
+class LxScriptRunnerSession {
+  readonly scriptUrl: string
+  readonly origin: string
+  readonly allowedRoutes: ReadonlySet<string>
+  readonly createdAt = Date.now()
+  readonly expiresAt: number
+  sources: Record<string, ScriptSourceCapability> = {}
+  dead = false
+
+  private readonly child: ChildProcessByStdio<Writable, Readable, null>
+  private readonly pendingResolves = new Map<number, PendingResolve>()
+  private resolveSeq = 0
+  private idleTimer: ReturnType<typeof setTimeout> | undefined
+  private readonly idleMs: number
+
+  constructor(
+    scriptUrl: string,
+    sourceUrl: URL,
+    child: ChildProcessByStdio<Writable, Readable, null>,
+    idleMs: number,
+    maxAgeMs: number,
+  ) {
+    this.scriptUrl = scriptUrl
+    this.origin = sourceUrl.origin
+    this.allowedRoutes = new Set([
+      `GET ${sourceUrl.pathname}`,
+      'GET /script/lxmusic',
+      'POST /lx/init',
+      'POST /lx/url',
+    ])
+    this.child = child
+    this.idleMs = idleMs
+    this.expiresAt = this.createdAt + maxAgeMs
+    this.child.stdin.on('error', () => {
+      this.destroy('stdin_error')
+    })
+  }
+
+  touch(): void {
+    if (this.idleTimer) clearTimeout(this.idleTimer)
+    if (this.dead) return
+    this.idleTimer = setTimeout(() => {
+      this.destroy('idle_timeout')
+    }, this.idleMs)
+    this.idleTimer.unref()
+  }
+
+  supports(source: string, quality: MusicQuality): boolean {
+    const entry = this.sources[source]
+    if (!entry) return true
+    if (entry.actions.length > 0 && !entry.actions.includes('musicUrl')) return false
+    if (entry.qualitys.length > 0 && !entry.qualitys.includes(quality)) return false
+    return true
+  }
+
+  send(packet: Record<string, unknown>): void {
+    if (this.dead || !this.child.stdin.writable) return
+    this.child.stdin.write(JSON.stringify(packet) + '\n')
+  }
+
+  resolveTrack(
+    candidate: MusicUrlCandidate,
+    musicInfo: MusicInfo,
+    quality: MusicQuality,
+  ): Promise<string> {
+    if (this.dead) return Promise.reject(new Error('LX script runner session is closed'))
+    this.touch()
+    const reqId = ++this.resolveSeq
+    const songId = candidate.source === 'tx' ? readNumericSongId(musicInfo.raw) : undefined
+
+    return new Promise<string>((resolvePromise, rejectPromise) => {
+      const timer = setTimeout(() => {
+        this.pendingResolves.delete(reqId)
+        rejectPromise(new Error('LX script runner resolve timed out'))
+      }, resolveTimeoutMs)
+      timer.unref()
+
+      this.pendingResolves.set(reqId, {
+        resolve: resolvePromise,
+        reject: rejectPromise,
+        timer,
+      })
+
+      this.send({
+        kind: 'resolve',
+        reqId,
+        source: candidate.source,
+        quality,
+        musicInfo: {
+          source: candidate.source,
+          songmid: candidate.musicId,
+          strMediaMid: candidate.musicId,
+          songId,
+          name: musicInfo.name,
+          singer: musicInfo.singer,
+          albumName: musicInfo.albumName,
+          interval: musicInfo.interval,
+          types: [{ type: quality }],
+          _types: { [quality]: {} },
+          typeUrl: {},
+        },
+      })
+    })
+  }
+
+  handleResolveResult(packet: { reqId: number; ok: boolean; url?: string; error?: string }): void {
+    const pending = this.pendingResolves.get(packet.reqId)
+    if (!pending) return
+    this.pendingResolves.delete(packet.reqId)
+    clearTimeout(pending.timer)
+    this.touch()
+    if (packet.ok && packet.url) {
+      pending.resolve(packet.url)
+      return
+    }
+    const message = packet.error || 'LX script did not return a URL'
+    if (isTrackUnavailableErrorMessage(message)) {
+      pending.reject(new LxScriptUnavailableError(message))
+      return
+    }
+    pending.reject(new Error(message))
+  }
+
+  destroy(reason: string): void {
+    if (this.dead) return
+    this.dead = true
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer)
+      this.idleTimer = undefined
+    }
+    for (const [reqId, pending] of this.pendingResolves) {
+      this.pendingResolves.delete(reqId)
+      clearTimeout(pending.timer)
+      pending.reject(new Error(`LX script runner closed: ${reason}`))
+    }
+    try {
+      this.child.stdin.end()
+    } catch {}
+    try {
+      this.child.kill('SIGKILL')
+    } catch {}
+  }
+}
+
+let activeSession: LxScriptRunnerSession | undefined
+let initInFlight: { scriptUrl: string; promise: Promise<LxScriptRunnerSession> } | undefined
+let exitHookRegistered = false
+
+export async function resolveMusicUrlViaScript(
+  scriptUrl: string,
+  candidate: MusicUrlCandidate,
+  musicInfo: MusicInfo,
+  quality: MusicQuality,
+  options?: { preloadedScript?: string },
+): Promise<{ url: string }> {
+  let session = await getOrCreateSession(scriptUrl, options?.preloadedScript)
+  if (!session.supports(candidate.source, quality)) {
+    throw new LxScriptUnavailableError(`LX script does not support ${candidate.source} ${quality}`)
+  }
+
+  try {
+    const url = await session.resolveTrack(candidate, musicInfo, quality)
+    return { url }
+  } catch (error) {
+    if (error instanceof LxScriptUnavailableError) throw error
+    // Session may have expired or crashed; fetch fresh script, rebuild once, and retry.
+    if (activeSession === session) {
+      activeSession.destroy('retry_after_failure')
+      activeSession = undefined
+    } else {
+      session.destroy('retry_after_failure')
+    }
+    session = await getOrCreateSession(scriptUrl)
+    if (!session.supports(candidate.source, quality)) {
+      throw new LxScriptUnavailableError(`LX script does not support ${candidate.source} ${quality}`)
+    }
+    const url = await session.resolveTrack(candidate, musicInfo, quality)
+    return { url }
+  }
+}
+
+export function shutdownLxScriptRunner(): void {
+  initInFlight = undefined
+  if (activeSession) {
+    activeSession.destroy('shutdown')
+    activeSession = undefined
+  }
+}
+
+async function getOrCreateSession(
+  scriptUrl: string,
+  preloadedScript?: string,
+): Promise<LxScriptRunnerSession> {
+  if (
+    activeSession
+    && activeSession.scriptUrl === scriptUrl
+    && !activeSession.dead
+    && Date.now() < activeSession.expiresAt
+  ) {
+    return activeSession
+  }
+
+  if (initInFlight?.scriptUrl === scriptUrl) {
+    return initInFlight.promise
+  }
+
+  if (activeSession) {
+    activeSession.destroy('replaced')
+    activeSession = undefined
+  }
+
+  const promise = startSession(scriptUrl, preloadedScript)
+  const entry = { scriptUrl, promise }
+  initInFlight = entry
+
+  try {
+    const session = await promise
+    if (initInFlight === entry) {
+      activeSession = session
+      initInFlight = undefined
+    } else {
+      session.destroy('superseded')
+    }
+    return session
+  } catch (error) {
+    if (initInFlight === entry) initInFlight = undefined
+    throw error
+  }
+}
+
+async function startSession(
+  scriptUrl: string,
+  preloadedScript?: string,
+): Promise<LxScriptRunnerSession> {
+  const sourceUrl = parseHttpUrl(scriptUrl)
+  if (!sourceUrl) throw new Error('LX_MUSIC_SOURCE_SCRIPT is not a valid HTTP(S) URL')
+
+  let script = preloadedScript
+  if (!script) {
+    const scriptResponse = await fetch(sourceUrl, {
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(8_000),
+    })
+    if (!scriptResponse.ok) {
+      throw new Error(`LX script download failed with HTTP ${scriptResponse.status}`)
+    }
+    const scriptBuffer = await readBoundedBody(scriptResponse, maxScriptBytes)
+    script = scriptBuffer.toString('utf8')
+  }
+
+  const runnerPath = resolveRunnerScriptPath()
+  const idleMs = positiveEnvInt('LX_SCRIPT_RUNNER_IDLE_MS', defaultIdleMs)
+  const maxAgeMs = positiveEnvInt('LX_SCRIPT_RUNNER_MAX_AGE_MS', defaultMaxAgeMs)
+
+  registerExitHook()
+
+  const child = spawn(
+    process.execPath,
+    ['--permission', '--max-old-space-size=96', runnerPath],
+    {
+      env: {} as NodeJS.ProcessEnv,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    },
+  )
+
+  const session = new LxScriptRunnerSession(scriptUrl, sourceUrl, child, idleMs, maxAgeMs)
+
+  return new Promise<LxScriptRunnerSession>((resolveSession, rejectSession) => {
+    let settled = false
+    const initTimer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      session.destroy('init_timeout')
+      rejectSession(new Error('LX script runner initialization timed out'))
+    }, initTimeoutMs)
+    initTimer.unref()
+
+    const failInit = (message: string) => {
+      if (settled) return
+      settled = true
+      clearTimeout(initTimer)
+      session.destroy(message)
+      rejectSession(new Error(message))
+    }
+
+    child.once('error', error => {
+      failInit(`LX script runner spawn error: ${error.message}`)
+    })
+
+    child.once('exit', (code, signal) => {
+      const reason = `child_exit_${code ?? signal ?? 'unknown'}`
+      if (!settled) {
+        failInit(`LX script runner exited before init (${reason})`)
+      } else {
+        session.destroy(reason)
+        if (activeSession === session) activeSession = undefined
+      }
+    })
+
+    const rl = createInterface({ input: child.stdout })
+    rl.on('line', line => {
+      let packet: RunnerOutputPacket
+      try {
+        packet = JSON.parse(line) as RunnerOutputPacket
+      } catch {
+        return
+      }
+
+      if (packet.kind === 'http_request') {
+        void proxyScriptHttpRequest(session, packet)
+        return
+      }
+
+      if (packet.kind === 'inited') {
+        if (settled) return
+        settled = true
+        clearTimeout(initTimer)
+        session.sources = packet.sources ?? {}
+        session.touch()
+        resolveSession(session)
+        return
+      }
+
+      if (packet.kind === 'init_error') {
+        failInit(`LX script init error: ${packet.message || 'unknown'}`)
+        return
+      }
+
+      if (packet.kind === 'resolve_result') {
+        session.handleResolveResult(packet)
+      }
+    })
+
+    session.send({ kind: 'init', script })
+  })
+}
+
+async function proxyScriptHttpRequest(
+  session: LxScriptRunnerSession,
+  packet: HttpRequestPacket,
+): Promise<void> {
+  const target = parseHttpUrl(packet.url)
+  const method = String(packet.method || 'GET').toUpperCase()
+  const routeKey = target ? `${method} ${target.pathname}` : ''
+
+  if (!target || target.origin !== session.origin || !session.allowedRoutes.has(routeKey)) {
+    session.send({ kind: 'http_response', id: packet.id, failed: true, error: 'blocked_by_allowlist' })
+    return
+  }
+
+  try {
+    const headers = new Headers({ 'user-agent': needleUserAgent, accept: '*/*' })
+    if (packet.headers) {
+      for (const [name, value] of new Headers(packet.headers)) {
+        if (allowedForwardHeaders.has(name)) headers.set(name, value)
+      }
+    }
+
+    const body = encodeBody(method, packet)
+    if (body && Buffer.byteLength(body) > maxHttpBytes) {
+      throw new Error('request_body_too_large')
+    }
+
+    const timeoutMs = typeof packet.timeout === 'number' && packet.timeout > 0
+      ? Math.min(packet.timeout, 15_000)
+      : 10_000
+
+    const response = await fetch(target, {
+      method,
+      headers,
+      body,
+      cache: 'no-store',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+
+    const raw = await readBoundedBody(response, maxHttpBytes)
+    const responseHeaders: Record<string, string> = {}
+    for (const key of safeResponseHeaders) {
+      const value = response.headers.get(key)
+      if (value) responseHeaders[key] = value
+    }
+
+    session.send({
+      kind: 'http_response',
+      id: packet.id,
+      status: response.status,
+      statusText: response.statusText,
+      headers: responseHeaders,
+      raw: raw.toString('base64'),
+    })
+  } catch (error) {
+    session.send({
+      kind: 'http_response',
+      id: packet.id,
+      failed: true,
+      error: error instanceof Error ? error.message.slice(0, 120) : 'transport_error',
+    })
+  }
+}
+
+function encodeBody(method: string, packet: HttpRequestPacket): string | undefined {
+  if (method === 'GET' || method === 'HEAD') return undefined
+  if (packet.bodyKind === 'form' && packet.data && typeof packet.data === 'object') {
+    return new URLSearchParams(packet.data as Record<string, string>).toString()
+  }
+  if (typeof packet.data === 'string') return packet.data
+  if (packet.data !== undefined) return JSON.stringify(packet.data)
+  return undefined
+}
+
+function resolveRunnerScriptPath(): string {
+  const cwdCandidate = resolve(process.cwd(), 'scripts', 'lx-source-runner.mjs')
+  if (existsSync(cwdCandidate)) return cwdCandidate
+  return fileURLToPath(new URL('../../../scripts/lx-source-runner.mjs', import.meta.url))
+}
+
+function parseHttpUrl(value: string): URL | undefined {
+  try {
+    const url = new URL(value)
+    if ((url.protocol === 'https:' || url.protocol === 'http:') && !url.username && !url.password) {
+      return url
+    }
+  } catch {
+    return undefined
+  }
+}
+
+async function readBoundedBody(response: Response, limit: number): Promise<Buffer> {
+  if (!response.body) return Buffer.alloc(0)
+  const reader = response.body.getReader()
+  const chunks: Uint8Array[] = []
+  let bytes = 0
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    bytes += value.byteLength
+    if (bytes > limit) {
+      await reader.cancel().catch(() => undefined)
+      throw new Error('response_body_too_large')
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks)
+}
+
+function readNumericSongId(raw: unknown): number | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const record = raw as Record<string, unknown>
+  for (const key of ['songId', 'songid', 'song_id', 'id']) {
+    const value = record[key]
+    if (typeof value === 'number' && Number.isInteger(value) && value > 0) return value
+    if (typeof value === 'string' && /^[1-9]\d{0,11}$/.test(value)) return Number(value)
+  }
+  return undefined
+}
+
+function isTrackUnavailableErrorMessage(value: string): boolean {
+  const normalized = value.toLowerCase()
+  return value.includes('ERR无版权')
+    || value.includes('无版权')
+    || value.includes('未获取到URL')
+    || value.includes('未获取到 URL')
+    || normalized.includes('no copyright')
+    || normalized.includes('copyright unavailable')
+    || normalized.includes('did not return a url')
+    || normalized.includes('does not support')
+}
+
+function positiveEnvInt(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim()
+  if (!raw) return fallback
+  const parsed = Number(raw)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback
+}
+
+function registerExitHook(): void {
+  if (exitHookRegistered) return
+  exitHookRegistered = true
+  process.once('exit', () => {
+    shutdownLxScriptRunner()
+  })
+}

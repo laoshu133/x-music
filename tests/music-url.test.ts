@@ -5,6 +5,7 @@ import test from 'node:test'
 import { ensureTrack, upsertTrackFileStatus } from '@/lib/cache/store'
 import { db } from '@/lib/db'
 import { MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl, resolveMusicUrlWithFallback } from '@/lib/music-url/resolve'
+import { shutdownLxScriptRunner } from '@/lib/music-url/script-runner'
 import { GET as playGET } from '@/app/api/play/route'
 import type { MusicInfo } from '@/lib/types'
 import { saveQQLoginCookie } from '@/lib/db/qq-session'
@@ -25,12 +26,14 @@ test.beforeEach(() => {
 })
 
 test.afterEach(() => {
+  shutdownLxScriptRunner()
   globalThis.fetch = originalFetch
   console.info = originalConsoleInfo
   console.error = originalConsoleError
   delete process.env.LX_MUSIC_SOURCE_SCRIPT
   delete process.env.LX_MUSIC_SOURCE_ORDER
   delete process.env.LX_MUSIC_ID_LOOKUP_ENABLED
+  delete process.env.LX_MUSIC_PREFER_SCRIPT_RUNNER
   delete process.env.X_MUSIC_MUSIC_URL_LOGS
   db.prepare("DELETE FROM app_settings WHERE key LIKE 'music-url.candidates.%'").run()
 })
@@ -428,4 +431,175 @@ test('play API returns 451 when LX source cannot provide a playable URL', async 
   } finally {
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
   }
+})
+
+test('resolveMusicUrl falls back to isolated script runner on 410 and shares one init across concurrent requests', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-410.example/script/lxmusic?key=secret-key'
+  const paths: string[] = []
+  let initCalls = 0
+  let urlCalls = 0
+
+  const mockScript = `
+    const API_URL = "https://script-410.example";
+    const API_KEY = "secret-key";
+    const MUSIC_QUALITY = { tx: ["128k", "320k", "flac"] };
+    let sessionToken = null;
+    lx.on(lx.EVENT_NAMES.request, ({ source, info }) => new Promise((resolve, reject) => {
+      lx.request("https://script-410.example/lx/url", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: { sessionToken, source, songmid: info.musicInfo.songmid, quality: info.type },
+      }, (err, resp, body) => {
+        if (err || !body?.url) return reject(new Error(body?.message || "未获取到URL"));
+        resolve(body.url);
+      });
+    }));
+    lx.request("https://script-410.example/lx/init", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { proto: 1 },
+    }, (err, resp, body) => {
+      if (err || !body?.token) throw new Error("init failed");
+      sessionToken = body.token;
+      lx.send(lx.EVENT_NAMES.inited, {
+        sources: { tx: { type: "music", actions: ["musicUrl"], qualitys: ["128k", "320k", "flac"] } },
+      });
+    });
+  `
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const parsed = new URL(String(url))
+    paths.push(parsed.pathname)
+    if (parsed.pathname === '/script/lxmusic') {
+      return new Response(mockScript, { status: 200, headers: { 'content-type': 'application/javascript' } })
+    }
+    if (parsed.pathname === '/music/url') {
+      return Response.json({ code: 410, message: '外部接口已停用' }, { status: 410 })
+    }
+    if (parsed.pathname === '/lx/init') {
+      initCalls++
+      return Response.json({ code: 200, token: `sess-${initCalls}` })
+    }
+    if (parsed.pathname === '/lx/url') {
+      urlCalls++
+      const body = JSON.parse(String(init?.body ?? '{}')) as { sessionToken?: string; songmid?: string; quality?: string }
+      return Response.json({ code: 200, url: `https://cdn.example/${body.sessionToken}/${body.songmid}/${body.quality}.mp3` })
+    }
+    return new Response('not found', { status: 404 })
+  }) as typeof fetch
+
+  const [first, second] = await Promise.all([
+    resolveMusicUrl({ ...song, songmid: '001CONCURRENTA' }, '320k'),
+    resolveMusicUrl({ ...song, songmid: '002CONCURRENTB' }, '320k'),
+  ])
+  const third = await resolveMusicUrl({ ...song, songmid: '003REUSEDTRACK' }, '320k')
+
+  assert.equal(initCalls, 1)
+  assert.equal(urlCalls, 3)
+  assert.equal(first.url, 'https://cdn.example/sess-1/001CONCURRENTA/320k.mp3')
+  assert.equal(second.url, 'https://cdn.example/sess-1/002CONCURRENTB/320k.mp3')
+  assert.equal(third.url, 'https://cdn.example/sess-1/003REUSEDTRACK/320k.mp3')
+  // Third call skips retired /music/url directly.
+  assert.equal(paths.filter(path => path === '/music/url').length <= 2, true)
+})
+
+test('isolated script runner blocks disallowed origins and rebuilds session once after failure', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-retry.example/script/lxmusic?key=secret-key'
+  let initCalls = 0
+  let blockedOriginHit = false
+
+  const mockScript = `
+    const API_URL = "https://script-retry.example";
+    const API_KEY = "secret-key";
+    let sessionToken = null;
+    lx.on(lx.EVENT_NAMES.request, ({ info }) => new Promise((resolve, reject) => {
+      lx.request("https://evil.example/lx/url", { method: "POST", body: {} }, (blockedErr) => {
+        if (!blockedErr) return reject(new Error("allowlist failed"));
+        lx.request("https://script-retry.example/lx/url", {
+          method: "POST",
+          body: { sessionToken, songmid: info.musicInfo.songmid },
+        }, (err, resp, body) => {
+          if (err || !body?.url) return reject(new Error(body?.message || "session_expired"));
+          resolve(body.url);
+        });
+      });
+    }));
+    lx.request("https://script-retry.example/lx/init", { method: "POST", body: {} }, (err, resp, body) => {
+      if (err || !body?.token) throw new Error("init failed");
+      sessionToken = body.token;
+      lx.send(lx.EVENT_NAMES.inited, {
+        sources: { tx: { type: "music", actions: ["musicUrl"], qualitys: ["320k"] } },
+      });
+    });
+  `
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const parsed = new URL(String(url))
+    if (parsed.hostname === 'evil.example') {
+      blockedOriginHit = true
+      return Response.json({ url: 'https://evil.example/bad.mp3' })
+    }
+    if (parsed.pathname === '/script/lxmusic') {
+      return new Response(mockScript, { status: 200 })
+    }
+    if (parsed.pathname === '/music/url') {
+      return new Response('gone', { status: 410 })
+    }
+    if (parsed.pathname === '/lx/init') {
+      initCalls++
+      return Response.json({ token: `tok-${initCalls}` })
+    }
+    if (parsed.pathname === '/lx/url') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { sessionToken?: string }
+      if (body.sessionToken === 'tok-1') {
+        return Response.json({ message: 'session_expired' }, { status: 401 })
+      }
+      return Response.json({ url: `https://cdn.example/${body.sessionToken}/ok.mp3` })
+    }
+    return new Response('not found', { status: 404 })
+  }) as typeof fetch
+
+  const resolved = await resolveMusicUrl({ ...song, songmid: '004RETRYTRACK1' }, '320k')
+  assert.equal(blockedOriginHit, false)
+  assert.equal(initCalls, 2)
+  assert.equal(resolved.url, 'https://cdn.example/tok-2/ok.mp3')
+})
+
+test('LX_MUSIC_PREFER_SCRIPT_RUNNER skips /music/url probe and reuses downloaded script text', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-prefer.example/script/lxmusic?key=secret-key'
+  process.env.LX_MUSIC_PREFER_SCRIPT_RUNNER = 'true'
+  const paths: string[] = []
+
+  const mockScript = `
+    const API_URL = "https://script-prefer.example";
+    const API_KEY = "secret-key";
+    lx.on(lx.EVENT_NAMES.request, ({ info }) => new Promise((resolve, reject) => {
+      lx.request("https://script-prefer.example/lx/url", {
+        method: "POST",
+        body: { songmid: info.musicInfo.songmid },
+      }, (err, resp, body) => err || !body?.url ? reject(new Error("fail")) : resolve(body.url));
+    }));
+    lx.request("https://script-prefer.example/lx/init", { method: "POST", body: {} }, () => {
+      lx.send(lx.EVENT_NAMES.inited, {
+        sources: { tx: { type: "music", actions: ["musicUrl"], qualitys: ["320k"] } },
+      });
+    });
+  `
+
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const parsed = new URL(String(url))
+    paths.push(parsed.pathname)
+    if (parsed.pathname === '/script/lxmusic') return new Response(mockScript, { status: 200 })
+    if (parsed.pathname === '/lx/init') return Response.json({ ok: true })
+    if (parsed.pathname === '/lx/url') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { songmid?: string }
+      return Response.json({ url: `https://cdn.example/prefer/${body.songmid}.mp3` })
+    }
+    return new Response('unexpected', { status: 500 })
+  }) as typeof fetch
+
+  const resolved = await resolveMusicUrl({ ...song, songmid: '005PREFERTRACK' }, '320k')
+  assert.equal(resolved.url, 'https://cdn.example/prefer/005PREFERTRACK.mp3')
+  assert.equal(paths.filter(p => p === '/music/url').length, 0)
+  assert.equal(paths.filter(p => p === '/script/lxmusic').length, 1)
 })

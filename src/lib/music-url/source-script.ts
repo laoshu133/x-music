@@ -4,6 +4,7 @@ interface SourceScriptConfig {
   apiUrl: string
   headers: Record<string, string>
   qualities?: ReadonlyMap<string, ReadonlySet<string>>
+  rawScript?: string
 }
 
 interface SourceScriptSettings {
@@ -11,12 +12,18 @@ interface SourceScriptSettings {
   apiKey?: string
   userAgent?: string
   qualities?: SourceScriptConfig['qualities']
+  rawScript?: string
 }
 
 const maxScriptBytes = 512_000
 const scriptCacheMs = 5 * 60 * 1000
 let cachedScript: { url: string; expiresAt: number; settings: Promise<SourceScriptSettings | undefined> } | undefined
 const needleUserAgent = 'Needle/3.2.0 (Node.js ' + process.version + '; ' + process.platform + ' ' + process.arch + ')'
+
+export function isLxScriptUrl(setting: string): boolean {
+  const configured = httpUrl(setting)
+  return Boolean(configured && /(?:\/script\/lxmusic\/?|\.js)$/i.test(configured.pathname))
+}
 
 export async function readLxSourceConfig(setting: string): Promise<SourceScriptConfig | undefined> {
   const configured = httpUrl(setting)
@@ -40,6 +47,7 @@ export async function readLxSourceConfig(setting: string): Promise<SourceScriptC
   return {
     apiUrl: endpoint.href,
     qualities: script?.qualities,
+    rawScript: script?.rawScript,
     headers: {
       accept: '*/*',
       'content-type': 'application/json',
@@ -82,7 +90,7 @@ async function readScriptSettings(response: Response): Promise<SourceScriptSetti
   }
   script += decoder.decode()
 
-  const settings: SourceScriptSettings = {}
+  const settings: SourceScriptSettings = { rawScript: script }
   const program = parse(script, { ecmaVersion: 'latest', sourceType: 'script' })
   for (const statement of program.body) {
     if (statement.type !== 'VariableDeclaration') continue
