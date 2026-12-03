@@ -4836,16 +4836,14 @@ test('local emby virtual song lyrics return timed lyric lines', async () => {
         albumName: 'QQ Lyrics Album',
         interval: '03:08',
         types: [{ type: '320k', size: '1 MB' }],
-        raw: { strMediaMid: 'qq-media-lyrics' },
+        raw: { songId: 813021, strMediaMid: 'qq-media-lyrics' },
       },
     }))
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
-        return Response.json({
-          lyric: Buffer.from('[00:01.23]第一句\n[00:04.00]第二句', 'utf8').toString('base64'),
-        })
+      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
+        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846fa6f3a98a26231e62ff79f20da667563566a10a49d7de6de0825700d8576a54a713c5ebe21e0226190' } } })
       }
       return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
     }) as typeof fetch
@@ -4858,11 +4856,11 @@ test('local emby virtual song lyrics return timed lyric lines', async () => {
     )
     assert.equal(prefetchedPlayback.status, 200)
     for (let attempt = 0; attempt < 20; attempt += 1) {
-      const cached = db.prepare("SELECT 1 FROM resource_cache WHERE resource_type = 'lyrics' AND url LIKE ?").get('%qq-lyrics-song-1%')
+      const cached = db.prepare("SELECT 1 FROM resource_cache WHERE resource_type = 'lyrics' AND url = ?").get('https://u.y.qq.com/cgi-bin/musicu.fcg')
       if (cached) break
       await new Promise(resolve => setTimeout(resolve, 5))
     }
-    assert.ok(db.prepare("SELECT 1 FROM resource_cache WHERE resource_type = 'lyrics' AND url LIKE ?").get('%qq-lyrics-song-1%'))
+    assert.ok(db.prepare("SELECT 1 FROM resource_cache WHERE resource_type = 'lyrics' AND url = ?").get('https://u.y.qq.com/cgi-bin/musicu.fcg'))
 
     const response = await dispatchEmbyRequest(
       new Request(`http://local/Items/${encodeURIComponent(songId)}/Lyrics`, {
@@ -5014,10 +5012,8 @@ test('narjo subsonic lyric requests resolve mapped upstream item ids locally', a
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
-        return Response.json({
-          lyric: Buffer.from('[00:02.00]Narjo 第一行\n[00:05.50]Narjo 第二行', 'utf8').toString('base64'),
-        })
+      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
+        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846faa1014a2ff5f82fd486e7636ecd095b1065bb460f7c7dbe84bec697430a758169997875eca213f2d3' } } })
       }
       return Response.json({ error: 'should not proxy upstream' }, { status: 500 })
     }) as typeof fetch
@@ -5107,13 +5103,13 @@ test('musiver subtitle js stream returns empty track events when QQ lyrics are u
         albumName: 'QQ Lyrics Album',
         interval: '03:08',
         types: [{ type: '320k', size: '1 MB' }],
-        raw: { strMediaMid: 'qq-media-empty-lyrics' },
+        raw: { songId: 813022, strMediaMid: 'qq-media-empty-lyrics' },
       },
     }))
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
+      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
         return Response.json({})
       }
       return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
@@ -5127,6 +5123,7 @@ test('musiver subtitle js stream returns empty track events when QQ lyrics are u
     )
     assert.equal(subtitle.status, 200)
     assert.match(subtitle.headers.get('content-type') ?? '', /application\/json/)
+    assert.equal(subtitle.headers.get('cache-control'), 'no-store')
     assert.deepEqual(await subtitle.json(), { TrackEvents: [] })
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999044')
@@ -5181,10 +5178,8 @@ test('virtual song lyrics prefer cached sidecar lyrics before upstream sources',
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
-        return Response.json({
-          lyric: Buffer.from('[00:01.00]QQ歌词', 'utf8').toString('base64'),
-        })
+      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
+        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846fa069dcefc6698e2261b0e84dafce813c9ff8edbcd6762ca39' } } })
       }
       return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
     }) as typeof fetch
@@ -5256,10 +5251,8 @@ test('virtual song lyrics persist QQ fallback to local sidecar for Emby sync', a
 
     globalThis.fetch = (async (url: string | URL | Request) => {
       const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
-        return Response.json({
-          lyric: Buffer.from('[00:01.00]QQ落盘歌词', 'utf8').toString('base64'),
-        })
+      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
+        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846fa1df879a7ba24015582de68b4d34341096cd0a4137766783e57c2f6ad3e089742' } } })
       }
       return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
     }) as typeof fetch
@@ -5645,7 +5638,7 @@ test('local emby virtual audio GET fetches QQ metadata when cache is missing', a
   const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999214')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999214; qm_keyst=test-key')
     markAccountUpstreamBound('999214')
     const account = getAccountByQQ('999214')
@@ -5737,7 +5730,7 @@ test('narjo virtual audio GET with extension suffix resolves upstream URL', asyn
   const localAudioPath = join(process.cwd(), 'data/test-narjo-virtual-song.flac')
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999114')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999114; qm_keyst=test-key')
     markAccountUpstreamBound('999114')
     const account = getAccountByQQ('999114')
@@ -5819,7 +5812,7 @@ test('narjo mp3 audio request falls back to higher quality when mp3 URL fails', 
   const songmid = `qq-narjo-mp3-fallback-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999118')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999118; qm_keyst=test-key')
     markAccountUpstreamBound('999118')
     const account = getAccountByQQ('999118')
@@ -5892,7 +5885,7 @@ test('local emby virtual audio GET returns playable errors as 502 JSON', async (
   const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999025')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999025; qm_keyst=test-key')
     markAccountUpstreamBound('999025')
     const account = getAccountByQQ('999025')
@@ -5961,7 +5954,7 @@ test('local emby virtual audio caches unavailable music-url responses as 451', a
   const songmid = `qq-unavailable-song-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999121')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999121; qm_keyst=test-key')
     markAccountUpstreamBound('999121')
     const account = getAccountByQQ('999121')
@@ -6041,7 +6034,7 @@ test('local emby virtual audio ignores stale whole-song unavailable cache when U
   const songmid = `qq-stale-unavailable-song-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999122')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999122; qm_keyst=test-key')
     markAccountUpstreamBound('999122')
     const account = getAccountByQQ('999122')
@@ -6123,7 +6116,7 @@ test('local emby virtual audio retries stale quality unavailable cache before re
   const songmid = `qq-stale-quality-unavailable-song-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999123')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999123; qm_keyst=test-key')
     markAccountUpstreamBound('999123')
     const account = getAccountByQQ('999123')
@@ -6208,7 +6201,7 @@ test('Amcfy remote main.m3u8 request uses direct audio at the bitrate limit', as
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999032')
     db.prepare("DELETE FROM app_settings WHERE key LIKE 'music-url.unplayable.tx.003CnoIy3AcyPE%'").run()
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999032; qm_keyst=test-key')
     markAccountUpstreamBound('999032')
     const account = getAccountByQQ('999032')
@@ -6300,7 +6293,7 @@ test('ampcast virtual audio refreshes flac instead of serving lower local fallba
   const oggPath = join(process.cwd(), `data/test-${songmid}.ogg`)
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999047')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999047; qm_keyst=test-key')
     markAccountUpstreamBound('999047')
     const account = getAccountByQQ('999047')
@@ -6390,7 +6383,7 @@ test('ampcast virtual audio prefers QQ LX before local mapped Emby item', async 
   const songmid = `qq-ampcast-mapped-low-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999048')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999048; qm_keyst=test-key')
     markAccountUpstreamBound('999048')
     const account = getAccountByQQ('999048')
@@ -6484,7 +6477,7 @@ test('local emby audio prefers QQ LX for stale mapped Emby ids', async () => {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999049')
     db.prepare("DELETE FROM remote_mappings WHERE remote = 'emby' AND remote_id = ?").run('11783440')
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('stale-emby-track.11783440')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999049; qm_keyst=test-key')
     markAccountUpstreamBound('999049', 'emby-user-999049', 'upstream-user-token-999049')
     const account = getAccountByQQ('999049')
@@ -6576,7 +6569,7 @@ test('local emby audio falls back to upstream Emby when QQ LX is unavailable', a
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999050')
     db.prepare("DELETE FROM remote_mappings WHERE remote = 'emby' AND remote_id = ?").run('11783440')
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('stale-emby-track.11783440')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999050; qm_keyst=test-key')
     markAccountUpstreamBound('999050', 'emby-user-999050', 'upstream-user-token-999050')
     const account = getAccountByQQ('999050')
@@ -6666,7 +6659,7 @@ test('local emby audio proxies unknown upstream Emby ids directly', async () => 
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999051')
     db.prepare("DELETE FROM remote_mappings WHERE remote = 'emby' AND remote_id = ?").run('emby-unknown-audio')
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('stale-emby-track.emby-unknown-audio')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999051; qm_keyst=test-key')
     markAccountUpstreamBound('999051', 'emby-user-999051', 'upstream-user-token-999051')
     const account = getAccountByQQ('999051')
@@ -7050,6 +7043,7 @@ test('stale mapped Emby item detail falls back to QQ and removes mapping', async
       albumName: 'QQ Album',
       albumId: 'qq-album',
       interval: '03:08',
+      raw: { songId: 813023 },
       types: [{ type: '320k', size: '1 MB' }],
     }
     db.prepare(`
@@ -7068,10 +7062,8 @@ test('stale mapped Emby item detail falls back to QQ and removes mapping', async
     const upstreamRequests: string[] = []
     globalThis.fetch = (async (url: string | URL | Request) => {
       const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
-        return Response.json({
-          lyric: Buffer.from('[00:01.00]映射歌词', 'utf8').toString('base64'),
-        })
+      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
+        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846fa768d80fac8f67fcce9d6d37a75a3690f99362fd1dfc589a4' } } })
       }
       upstreamRequests.push(String(url))
       return new Response('stale upstream item should not be requested', { status: 500 })
@@ -7213,7 +7205,7 @@ test('local emby virtual audio does not use local QQ cache as a playback source'
   const lowPath = join(process.cwd(), `data/test-${songmid}.mp3`)
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999049')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999049; qm_keyst=test-key')
     markAccountUpstreamBound('999049')
     const account = getAccountByQQ('999049')
@@ -7316,7 +7308,7 @@ test('local emby virtual audio falls back to WebDAV after LX sources fail', asyn
   const finalPath = join(appConfig.musicDir, 'WebDAV Artist', 'WebDAV Album', 'WebDAV Artist - WebDAV Playback Song.flac')
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999052')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999052; qm_keyst=test-key')
     markAccountUpstreamBound('999052')
     configureAccountUpstreamWebdav('999052')
@@ -7407,7 +7399,7 @@ test('local emby virtual audio keeps low quality playback cache out of Emby unti
   const songmid = `qq-low-playback-master-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999050')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999050; qm_keyst=test-key')
     markAccountUpstreamBound('999050')
     const account = getAccountByQQ('999050')
@@ -7499,7 +7491,7 @@ test('local emby virtual audio errors after requested and highest qualities both
   const songmid = `qq-flac-unavailable-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999051')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     process.env.EMBY_SYNC_SCAN_WAIT_MS = '0'
     saveQQLoginCookie('uin=o999051; qm_keyst=test-key')
     markAccountUpstreamBound('999051')
@@ -7601,7 +7593,7 @@ test('local emby virtual audio passes through encrypted-extension preferred qual
   const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999034')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999034; qm_keyst=test-key')
     markAccountUpstreamBound('999034')
     const account = getAccountByQQ('999034')
@@ -7694,7 +7686,7 @@ test('local emby virtual audio passes through encrypted-extension upstreams with
   const songmid = `qq-encrypted-requires-key-${Date.now()}`
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999035')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     saveQQLoginCookie('uin=o999035; qm_keyst=test-key')
     markAccountUpstreamBound('999035')
     const account = getAccountByQQ('999035')
@@ -7909,6 +7901,8 @@ test('local emby image requests proxy upstream images for real Emby ids', async 
 
 test('local emby image requests fetch cached QQ virtual artwork', async () => {
   const originalFetch = globalThis.fetch
+  const albumId = '001TestCover42'
+  const albumCover = 'https://y.gtimg.cn/music/photo_new/T002R500x500M000' + albumId + '.jpg'
   try {
     const virtualId = encodeVirtualId({ kind: 'qq-song', songmid: 'qq-image-song' })
     db.prepare(`
@@ -7922,7 +7916,7 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
         name: 'QQ Image Song',
         singer: 'QQ Artist',
         albumName: 'QQ Album',
-        albumId: 'qq-album',
+        albumId,
         img: 'https://img.example/qq-image.jpg',
         interval: '03:00',
         types: [],
@@ -7930,9 +7924,13 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     }))
 
     const imageRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const requestUrl = new URL(String(url))
       if (requestUrl.hostname === 'img.example') imageRequests.push(String(url))
+      if (String(url) === albumCover) {
+        assert.match(new Headers(init?.headers).get('user-agent') ?? '', /Chrome\/69\.0\.3497\.100/)
+        return new Response('album-cover-bytes', { headers: { 'content-type': 'image/jpeg' } })
+      }
       if (requestUrl.pathname.endsWith('/Items')) return Response.json({ Items: [] })
       return new Response('qq-image-bytes', {
         headers: { 'content-type': 'image/png' },
@@ -7968,10 +7966,24 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     assert.equal(tagged.status, 200)
     assert.equal(await tagged.text(), 'qq-image-bytes')
     assert.equal(imageRequests.length, 1)
+
+    const virtualAlbumId = encodeVirtualId({ kind: 'qq-album', id: albumId })
+    for (const id of [virtualAlbumId, albumId]) {
+      const path = '/emby/Items/' + id + '/Images/Primary'
+      const response = await dispatchEmbyRequest(
+        new Request('http://local' + path + '?tag=' + virtualId),
+        stripOptionalEmbyPrefix(path),
+      )
+      assert.equal(response.status, 200)
+      assert.equal(response.headers.get('content-type'), 'image/jpeg')
+      assert.equal(await response.text(), 'album-cover-bytes')
+    }
+    await waitFor(() => Boolean(db.prepare('SELECT 1 FROM resource_cache WHERE url = ?').get(albumCover)))
   } finally {
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-image-song')
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-stream-song-1')
     db.prepare('DELETE FROM resource_cache WHERE url = ?').run('https://img.example/qq-image.jpg')
+    db.prepare('DELETE FROM resource_cache WHERE url = ?').run(albumCover)
     globalThis.fetch = originalFetch
   }
 })

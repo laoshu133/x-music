@@ -7,6 +7,7 @@ import { z } from 'zod'
 import { appConfig } from '@/lib/config'
 import { getCachedResource, getCachedTextResource } from '@/lib/cache/resources'
 import { getQQLyrics } from '@/lib/qq'
+import { qqArtworkHeaders, qqArtworkUrl } from '@/lib/qq/artwork'
 import type { TagTrackFileJobPayload } from '@/lib/tagging/types'
 
 export type TaggingMode = 'builtin'
@@ -45,11 +46,12 @@ interface QQSearchSong {
   name?: string
   title?: string
   time_public?: string
-  singer?: Array<{ name?: string }>
+  singer?: Array<{ name?: string; mid?: string }>
   album?: { mid?: string; name?: string; title?: string; time_public?: string }
 }
 
 interface QQMusicApiSong {
+  id?: number
   mid?: string
   name: string
   artist: string
@@ -252,13 +254,14 @@ function mapQQSong(song: QQSearchSong): QQMusicApiSong | undefined {
   const artist = song.singer?.map((singer) => singer.name).filter((name): name is string => Boolean(name)).join(',') ?? ''
   const album = firstValue(song.album?.title, song.album?.name, 'Unknown Album') ?? 'Unknown Album'
   return {
+    id: song.id,
     mid: song.mid,
     name,
     artist,
     album,
     albumId: song.album?.mid,
     year: firstValue(song.time_public, song.album?.time_public)?.slice(0, 4),
-    albumImg: song.album?.mid ? `https://y.qq.com/music/photo_new/T002R500x500M000${song.album.mid}.jpg` : undefined,
+    albumImg: qqArtworkUrl(song.album?.mid, song.singer?.[0]?.mid),
   }
 }
 
@@ -353,7 +356,7 @@ async function fetchCover(url: string | undefined): Promise<CoverImage | undefin
     source: 'tx',
     resourceType: 'image',
     url,
-    headers: { 'user-agent': 'Mozilla/5.0' },
+    headers: qqArtworkHeaders,
     timeoutMs: taggingEnv.TAGGING_FETCH_TIMEOUT_MS,
   }).catch(() => undefined)
   if (!cached) return undefined
@@ -379,7 +382,7 @@ async function resolveOnlineMetadata(payload: TagTrackFileJobPayload, base: Norm
 
   const songmid = best.candidate.mid ?? payload.songmid
   const [lyrics, cover] = await Promise.all([
-    getQQLyrics(songmid, { timeoutMs: taggingEnv.TAGGING_FETCH_TIMEOUT_MS }),
+    getQQLyrics(songmid, { songId: best.candidate.id, timeoutMs: taggingEnv.TAGGING_FETCH_TIMEOUT_MS }),
     fetchCover(best.candidate.albumImg),
   ])
 

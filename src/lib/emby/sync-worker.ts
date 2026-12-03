@@ -24,7 +24,7 @@ import { highestAvailableQuality } from '@/lib/quality'
 import type { SyncEmbyTrackJobPayload } from './sync'
 import type { MusicQuality } from '@/lib/types'
 import { existingWebdavSyncedMedia, syncMediaFilesToEmbyWebdav, WebdavWriteUnavailableError } from './webdav'
-import { qqLegacyLyricsUrl } from '@/lib/qq'
+import { qqDesktopLyricsRequest, readQQSongId } from '@/lib/qq/lyrics'
 import { embyConfigForAccount, hasAccountUpstreamEmby } from './config'
 
 export interface EmbySyncJobOptions {
@@ -155,12 +155,14 @@ async function processClaimedEmbySyncJob(
       }
       return
     }
+    const lyricSongId = readQQSongId(job.payload.musicInfo)
+    const lyricRequests = lyricSongId ? [qqDesktopLyricsRequest(lyricSongId)] : undefined
     if (syncedMedia && !hasUpstreamEmby) {
       await deleteCachedResourcesForTrack({
         source: job.payload.source,
         songmid: job.payload.songmid,
         imageUrl: job.payload.musicInfo.img,
-        lyricsUrls: [qqLegacyLyricsUrl(job.payload.songmid)],
+        lyricRequests,
       }).catch(() => undefined)
       await deleteLocalSyncedMedia({
         source: job.payload.source,
@@ -231,7 +233,7 @@ async function processClaimedEmbySyncJob(
       source: job.payload.source,
       songmid: job.payload.songmid,
       imageUrl: job.payload.musicInfo.img,
-      lyricsUrls: [qqLegacyLyricsUrl(job.payload.songmid)],
+      lyricRequests,
     }).catch(() => undefined)
     if (syncedMedia) {
       await deleteLocalSyncedMedia({

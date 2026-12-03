@@ -1012,7 +1012,7 @@ test('archive track job falls back to highest reachable declared quality', async
   const requestedQualities: string[] = []
   db.prepare("DELETE FROM jobs WHERE type = 'archive_track'").run()
   try {
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     const musicInfo = {
       source: 'tx' as const,
       songmid,
@@ -1079,7 +1079,7 @@ test('archive track job stops after highest reachable quality succeeds', async (
   const requestedQualities: string[] = []
   db.prepare("DELETE FROM jobs WHERE type = 'archive_track'").run()
   try {
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     const musicInfo = {
       source: 'tx' as const,
       songmid,
@@ -1126,7 +1126,7 @@ test('archive track job retries stale active track file state', async () => {
   db.prepare("DELETE FROM jobs WHERE type = 'archive_track'").run()
   try {
     process.env.TRACK_FILE_ACTIVE_STALE_SECONDS = '1'
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     const musicInfo = {
       source: 'tx' as const,
       songmid,
@@ -1188,7 +1188,7 @@ test('archive track job takes over after a concurrent playback cache fails', asy
   try {
     process.env.ARCHIVE_ACTIVE_WAIT_MS = '200'
     process.env.ARCHIVE_ACTIVE_POLL_INTERVAL_MS = '10'
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     const musicInfo = {
       source: 'tx' as const,
       songmid,
@@ -1255,7 +1255,7 @@ test('archive track job downloads from QQ LX even when upstream Emby is configur
   db.prepare("DELETE FROM jobs WHERE type = 'archive_track'").run()
   try {
     configureTestAccountEmby()
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/script/lxmusic?key=test-key'
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     const musicInfo = {
       source: 'tx' as const,
       songmid,

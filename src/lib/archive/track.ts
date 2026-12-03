@@ -2,7 +2,7 @@ import { ensureTrack, getPlayableTrackFile, hasActiveTrackFile, upsertTrackFileS
 import { createUpstreamTeeResponse } from '@/lib/cache/stream'
 import { db } from '@/lib/db'
 import { createJob, claimJobById, claimNextJob, completeJob, failJob, requeueJob } from '@/lib/jobs'
-import { MusicUrlResolveError, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
+import { MusicUrlEndpointGoneError, MusicUrlResolveError, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
 import { highestAvailableQuality } from '@/lib/quality'
 import type { MusicInfo, MusicQuality } from '@/lib/types'
 
@@ -113,6 +113,10 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
         attempts.push({ quality, error: message })
       }
       upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
+      if (error instanceof MusicUrlEndpointGoneError) {
+        if (qualityFallbacks(quality).some(candidate => getPlayableTrackFile(musicInfo.source, musicInfo.songmid, candidate))) return
+        break
+      }
     }
   }
 

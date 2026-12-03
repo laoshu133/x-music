@@ -147,7 +147,7 @@ export async function getCachedTextResource(input: {
   method?: string
   body?: BodyInit | null
   timeoutMs?: number
-  transform?: (value: string) => string
+  transform?: (value: string) => string | Promise<string>
 }): Promise<string | undefined> {
   const cacheKey = cacheKeyFor(input.source, input.resourceType, requestCacheIdentity(input.url, input.method, input.body))
   const existing = findCachedResource(cacheKey)
@@ -196,12 +196,10 @@ export async function deleteCachedResourcesForTrack(input: {
   source: string
   songmid: string
   imageUrl?: string
-  lyricsUrls?: string[]
   lyricRequests?: Array<{ url: string; method?: string; body?: BodyInit | null }>
 }): Promise<void> {
   const keys = [
     input.imageUrl ? cacheKeyFor(input.source, 'image', input.imageUrl) : undefined,
-    ...(input.lyricsUrls ?? []).map(url => cacheKeyFor(input.source, 'lyrics', url)),
     ...(input.lyricRequests ?? []).map(request => cacheKeyFor(
       input.source,
       'lyrics',
@@ -447,7 +445,7 @@ async function fetchAndStoreTextResource(input: {
   method?: string
   body?: BodyInit | null
   timeoutMs?: number
-  transform?: (value: string) => string
+  transform?: (value: string) => string | Promise<string>
 }): Promise<CachedResourceRecord | undefined> {
   const response = await fetch(input.url, {
     method: input.method,
@@ -458,7 +456,8 @@ async function fetchAndStoreTextResource(input: {
   }).catch(() => undefined)
   if (!response?.ok) return undefined
 
-  const text = input.transform ? input.transform(await response.text()) : await response.text()
+  const body = await response.text()
+  const text = input.transform ? await input.transform(body) : body
   if (!text.trim()) return undefined
   return writeCachedBytes({
     source: input.source,

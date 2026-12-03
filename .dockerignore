@@ -9,3 +9,4 @@ npm-debug.log*
 tsconfig.tsbuildinfo
 .env
 .env.local
+scripts/probe-lx-source.mjs

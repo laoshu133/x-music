@@ -145,7 +145,7 @@ Optional:
 - Next.js serves the UI, API routes, and Emby-compatible gateway.
 - The worker handles queued jobs using SQLite-backed job rows.
 - QQ Music private APIs are used conservatively and must be treated as unstable.
-- LX source scripts are loaded server-side. The browser never receives the script URL or key.
+- XMusic statically parses LX source settings and sends the configured HTTP requests. [Local LX source diagnostics](docs/lx-source-diagnostics.md) covers reproducing changes with the desktop callback interface.
 - Upstream Emby URL, API key, WebDAV DSN, and proxy timeout are per-user settings managed from the UI. Player-facing passwords and random revocable tokens are maintained locally by XMusic.
 - `user_id` is the ownership key for sessions, favorites, history, mappings, and user jobs. QQ UIN is retained only in each user's QQ authorization and QQ protocol calls.
 - QQ authorization expiry does not sign the XMusic user out. Personal music and Emby features return `QQ_AUTH_REQUIRED` until that user refreshes authorization.

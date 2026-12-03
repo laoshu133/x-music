@@ -2,7 +2,7 @@ import { ensureTrack, insertPlayEvent, upsertTrackFileStatus } from '@/lib/cache
 import { createUpstreamTeeResponse } from '@/lib/cache/stream'
 import { encryptedQQAudioRequiresKeyMessage, isEncryptedQQAudioFileName, isEncryptedQQAudioRequiresKeyError } from '@/lib/cache/decrypt'
 import { ensureEmbyMasterCachedBestEffort } from '@/lib/emby/master'
-import { isMusicUrlUnavailableMessage, MusicUrlConfigError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
+import { isMusicUrlUnavailableMessage, MusicUrlConfigError, MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
 import { isHighestAvailableQuality } from '@/lib/quality'
 import { syncQQPlayHistoryBestEffort } from '@/lib/qq'
 import { logCompletedRequest, logFailedRequest, markRequestSource } from '@/lib/request-log'
@@ -152,6 +152,7 @@ const resolvePlayableUpstreamResponse = async (
         attempts.push({ quality, error: message })
       }
       upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
+      if (error instanceof MusicUrlEndpointGoneError) throw error
       if (isEncryptedQQAudioRequiresKeyError(error)) encryptedQQRequiresKey = true
     }
   }
@@ -180,7 +181,7 @@ const isPlaybackStartRequest = (request: Request): boolean => {
 
 const playbackErrorMessage = (error: unknown): string => {
   if (error instanceof MusicUrlConfigError) {
-    return `${error.message}. Set LX_MUSIC_SOURCE_SCRIPT to the LX source script URL; XMusic will simulate the source request handler and call the captured API shape directly.`
+    return `${error.message}. Check the configured LX source URL and its static API settings.`
   }
 
   if (error instanceof MusicUrlResolveError) {

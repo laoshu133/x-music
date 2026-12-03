@@ -1,6 +1,7 @@
 import { appConfig } from '@/lib/config'
 import { getEffectiveSettings } from '@/lib/db/settings'
 import { resolveMusicIds, type MusicUrlCandidate, type ResolveMusicIdsLookupInput } from '@/lib/music-url/candidates'
+import { readLxSourceConfig } from './source-script'
 import { isMusicQuality, preferredQualities } from '@/lib/quality'
 import { logServiceEvent, requestLoggingEnabled } from '@/lib/request-log'
 import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
@@ -35,6 +36,7 @@ interface LxResolvedMusicUrlResult {
 const responseUrlKeys = ['url', 'musicUrl', 'location', 'playUrl'] as const
 const defaultSourceOrder = ['tx', 'kw', 'kg', 'wy', 'mg'] as const
 let musicSearchUnsupportedUntil = 0
+let retiredSource: { setting: string; retryAt: number } | undefined
 
 export class MusicUrlResolveError extends Error {
   constructor(
@@ -50,6 +52,13 @@ export class MusicUrlConfigError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'MusicUrlConfigError'
+  }
+}
+
+export class MusicUrlEndpointGoneError extends Error {
+  constructor() {
+    super('music-url API returned HTTP 410 (endpoint retired)')
+    this.name = 'MusicUrlEndpointGoneError'
   }
 }
 
@@ -81,6 +90,7 @@ export const resolveMusicUrlWithFallback = async (
     try {
       return await resolveMusicUrl(musicInfo, quality)
     } catch (error) {
+      if (error instanceof MusicUrlEndpointGoneError) throw error
       if (error instanceof MusicUrlResolveError) {
         attempts.push(...error.attempts)
       } else {
@@ -103,12 +113,17 @@ export const resolveMusicUrl = async (
   if (!scriptUrl) {
     throw new MusicUrlConfigError('LX_MUSIC_SOURCE_SCRIPT is not configured')
   }
+  if (retiredSource?.setting === scriptUrl && retiredSource.retryAt > Date.now()) {
+    throw new MusicUrlEndpointGoneError()
+  }
 
-  const config = resolveLxApiConfig(scriptUrl)
+  const config = await readLxSourceConfig(scriptUrl)
+  if (!config) throw new MusicUrlConfigError('LX_MUSIC_SOURCE_SCRIPT must provide a valid API URL and key or apiKey')
   const attempts: Array<{ quality: MusicQuality; error: string; source?: string; musicId?: string }> = []
   const candidates = await musicUrlCandidates(musicInfo)
 
   for (const candidate of candidates) {
+    if (config.qualities && !config.qualities.get(candidate.source)?.has(quality)) continue
     try {
       const resolved = await requestMusicUrlFromApi(config, candidate, quality)
 
@@ -131,6 +146,10 @@ export const resolveMusicUrl = async (
         candidateMatchedBy: candidate.matchedBy,
         candidateConfidence: candidate.confidence,
       }), 'error')
+      if (error instanceof MusicUrlEndpointGoneError) {
+        retiredSource = { setting: scriptUrl, retryAt: Date.now() + 60_000 }
+        throw error
+      }
       attempts.push({
         quality,
         source: candidate.source,
@@ -146,34 +165,10 @@ export const resolveMusicUrl = async (
   throw new MusicUrlResolveError('Unable to resolve a playable music URL', attempts)
 }
 
-const resolveLxApiConfig = (scriptUrl: string): LxApiConfig => {
-  const url = new URL(scriptUrl)
-  const apiKey = url.searchParams.get('key') ?? url.searchParams.get('apiKey') ?? undefined
-  if (!apiKey) throw new MusicUrlConfigError('LX_MUSIC_SOURCE_SCRIPT must include key or apiKey for the LX music URL API')
-
-  url.pathname = normalizeApiPath(url.pathname)
-  url.search = ''
-  return {
-    apiUrl: url.toString(),
-    headers: {
-      accept: 'application/json, text/plain, */*',
-      'content-type': 'application/json',
-      'user-agent': 'XMusic/1.0',
-      'x-api-key': apiKey,
-    },
-  }
-}
-
 const getConfiguredLxScriptUrl = (): string | undefined => {
   return getEffectiveSettings().lx.sourceScriptUrl
     || process.env.LX_MUSIC_SOURCE_SCRIPT?.trim()
     || appConfig.lxMusicSourceScript
-}
-
-const normalizeApiPath = (pathname: string): string => {
-  const normalized = pathname.replace(/\/+$/, '')
-  if (!normalized || normalized === '/script/lxmusic') return '/music/url'
-  return normalized.endsWith('/music/url') ? normalized : `${normalized}/music/url`
 }
 
 const requestMusicUrlFromApi = async (
@@ -190,8 +185,14 @@ const requestMusicUrlFromApi = async (
       quality,
     }),
     cache: 'no-store',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(60_000),
   })
 
+  if (response.status === 410) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new MusicUrlEndpointGoneError()
+  }
   const body = await response.text()
   if (!response.ok) {
     throw new Error(`music-url API returned ${response.status}: ${body.slice(0, 160)}`)
@@ -233,7 +234,8 @@ async function resolveMusicIdsFromLxApi(input: ResolveMusicIdsLookupInput): Prom
   if (Date.now() < musicSearchUnsupportedUntil) return []
   const scriptUrl = getConfiguredLxScriptUrl()
   if (!scriptUrl) return []
-  const config = resolveLxApiConfig(scriptUrl)
+  const config = await readLxSourceConfig(scriptUrl)
+  if (!config) return []
   const searchUrl = musicSearchApiUrl(config.apiUrl)
   const response = await fetch(searchUrl, {
     method: 'POST',
@@ -250,6 +252,8 @@ async function resolveMusicIdsFromLxApi(input: ResolveMusicIdsLookupInput): Prom
       limit: 8,
     }),
     cache: 'no-store',
+    redirect: 'manual',
+    signal: AbortSignal.timeout(60_000),
   })
   if (response.status === 404 || response.status === 405) {
     musicSearchUnsupportedUntil = Date.now() + 24 * 60 * 60 * 1000

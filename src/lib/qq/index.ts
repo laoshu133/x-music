@@ -4,7 +4,7 @@ export { getQQToplistDetail, getQQToplists } from './toplists'
 export { getQQPlaylistDetail } from './playlists'
 export { buildQQLoginState, getQQLoginState, requireQQLoginState, summarizeQQLoginState } from './account'
 export { getQQFavoriteSongs, isQQSongFavorited, setQQFavoriteSong } from './favorites'
-export { getQQLyrics, qqLegacyLyricsUrl } from './lyrics'
+export { getQQLyrics } from './lyrics'
 export {
   favoriteSyncMaxAttempts,
   favoriteSyncRetryDelaySeconds,

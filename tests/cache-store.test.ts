@@ -600,48 +600,61 @@ test('empty transformed text resources are not cached', async () => {
   }
 })
 
-test('QQ lyrics uses only the legacy API and decodes timed lyrics', async () => {
+test('QQ lyrics returns no lyrics when the Desktop response has no QRC', async () => {
   const originalFetch = globalThis.fetch
-  const songmid = `LYRICS_LEGACY_${Date.now()}`
+  const requestedMethods: string[] = []
   try {
-    db.prepare("DELETE FROM resource_cache WHERE resource_type = 'lyrics'").run()
-    const requestedHosts: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      requestedHosts.push(requestUrl.hostname)
-      if (requestUrl.pathname.includes('/lyric/fcgi-bin/fcg_query_lyric_new.fcg')) {
-        return Response.json({
-          lyric: Buffer.from('[00:01.00]旧接口歌词', 'utf8').toString('base64'),
-        })
-      }
-      return Response.json({ error: 'unexpected request' }, { status: 500 })
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      assert.equal(String(url), 'https://u.y.qq.com/cgi-bin/musicu.fcg')
+      const { req } = JSON.parse(String(init?.body))
+      requestedMethods.push(req.method)
+      return req.method === 'get_song_detail_yqq'
+        ? Response.json({ code: 0, req: { code: 0, data: { track_info: { id: 408413 } } } })
+        : Response.json({ code: 0, req: { code: 0, data: { lyric: '' } } })
     }) as typeof fetch
-
-    const lyrics = await getQQLyrics(songmid)
-    assert.equal(lyrics, '[00:01.00]旧接口歌词')
-    assert.deepEqual(requestedHosts, ['c.y.qq.com'])
-    const rows = db.prepare("SELECT url FROM resource_cache WHERE resource_type = 'lyrics'").all() as Array<{ url: string }>
-    assert.deepEqual(rows.map(row => row.url), [expectLegacyLyricsUrl(songmid)])
+    assert.equal(await getQQLyrics('missing-qrc-fixture'), undefined)
+    assert.deepEqual(requestedMethods, ['get_song_detail_yqq', 'GetPlayLyricInfo'])
   } finally {
-    db.prepare("DELETE FROM resource_cache WHERE resource_type = 'lyrics'").run()
     globalThis.fetch = originalFetch
   }
 })
 
-function expectLegacyLyricsUrl(songmid: string): string {
-  return `https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?${new URLSearchParams({
-    g_tk: '5381',
-    format: 'json',
-    inCharset: 'utf-8',
-    outCharset: 'utf-8',
-    notice: '0',
-    platform: 'h5',
-    needNewCode: '1',
-    ct: '121',
-    cv: '0',
-    songmid,
-  })}`
-}
+test('QQ lyrics uses the LX Desktop request and decodes QRC, translation and romanization', async () => {
+  const originalFetch = globalThis.fetch
+  let requested = 0
+  try {
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      requested++
+      assert.equal(String(url), 'https://u.y.qq.com/cgi-bin/musicu.fcg')
+      assert.equal(init?.method, 'POST')
+      const headers = new Headers(init?.headers)
+      assert.equal(headers.get('referer'), 'https://y.qq.com')
+      assert.match(headers.get('user-agent') ?? '', /Chrome\/86\.0\.4240\.198/)
+      const body = JSON.parse(String(init?.body))
+      assert.deepEqual(body.comm, { ct: '19', cv: '1859', uin: '0' })
+      assert.equal(body.req.module, 'music.musichallSong.PlayLyricInfo')
+      assert.equal(body.req.method, 'GetPlayLyricInfo')
+      assert.deepEqual(body.req.param, {
+        format: 'json', crypt: 1, ct: 19, cv: 1873, interval: 0, lrc_t: 0,
+        qrc: 1, qrc_t: 0, roma: 1, roma_t: 0, songID: 408412, trans: 1, trans_t: 0, type: -1,
+      })
+      return Response.json({
+        code: 0, req: { code: 0, data: {
+          lyric: '0c8d67dd3e549974b64ed2680459f138553fe2b7cdeb268e36af951f42a65c04604ff2a5f59f88efbf3985e153d071812f64414564907ce1d0f04b616db14307ca0d07d394839c5512538e7cd0d822c9cbd1cd4f63c524788f34e2c5b141881293f192038269b3436eac376a9fd58d01',
+          trans: '32dabb4c5e9846faefd08f3fde47b00fead9ebedf44389ac932e7b862351d832',
+          roma: 'a391bbe46c50c2623e59d734c82f6edfab76ebf323f6dbefb00980e011e579c7842a78977ce037e9',
+        } },
+      })
+    }) as typeof fetch
+    const expected = '[00:01.200]Synthetic lyric\n[00:01.200]Translation\n[00:01.200]Pronunciation\n[00:03.000]Second'
+    assert.equal(await getQQLyrics('qrc-test', { songId: 408412 }), expected)
+    assert.equal(await getQQLyrics('qrc-test', { songId: 408412 }), expected)
+    assert.equal(requested, 1)
+  } finally {
+    db.prepare("DELETE FROM resource_cache WHERE resource_type = 'lyrics' AND url = 'https://u.y.qq.com/cgi-bin/musicu.fcg'").run()
+    globalThis.fetch = originalFetch
+  }
+})
 
 async function createUmCryptoPackage(input: {
   fixtureDir: string

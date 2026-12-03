@@ -1,9 +1,11 @@
 import { ensureTrack, getPlayableTrackFile, getTrack, insertPlayEvent, listPlayHistory, upsertTrackFileStatus } from '@/lib/cache/store'
 import { cachedResourceResponse, isResourceCached } from '@/lib/cache/resources'
+import { qqArtworkHeaders, qqArtworkUrl } from '@/lib/qq/artwork'
+import { qqDesktopLyricsRequest, readQQSongId } from '@/lib/qq/lyrics'
 import { createUpstreamTeeResponse } from '@/lib/cache/stream'
 import { encryptedQQAudioRequiresKeyMessage, isEncryptedQQAudioFileName, isEncryptedQQAudioRequiresKeyError } from '@/lib/cache/decrypt'
 import { db } from '@/lib/db'
-import { isMusicUrlUnavailableError, isMusicUrlUnavailableMessage, MusicUrlConfigError, MusicUrlResolveError, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
+import { isMusicUrlUnavailableError, isMusicUrlUnavailableMessage, MusicUrlConfigError, MusicUrlEndpointGoneError, MusicUrlResolveError, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
 import { getCachedUnplayableQuality, isRecentlyUnplayableSong, markUnplayableQuality } from '@/lib/music-url/unplayable'
 import { isHighestAvailableQuality, isMusicQuality } from '@/lib/quality'
 import {
@@ -12,7 +14,6 @@ import {
   getQQDailyRecommendations,
   getQQLoginState,
   getQQLyrics,
-  qqLegacyLyricsUrl,
   recordFavoriteSyncFailure,
   getQQRecommendations,
   getQQRecommendationsForAccount,
@@ -883,6 +884,8 @@ async function handleImageRequest(request: Request, embyPath: string): Promise<R
 
   const decoded = decodeClientVirtualId(itemId)
   if (!decoded) {
+    const legacyAlbumImage = legacyQQAlbumImageUrl(request, itemId)
+    if (legacyAlbumImage) return fetchVirtualImageResponse(legacyAlbumImage)
     const songmid = localSongmidForExternalItemId(itemId, accountForUpstreamFallback(request)) ?? (looksLikeQQSongMid(itemId) ? itemId : undefined)
     if (!songmid) {
       const account = accountForUpstreamFallback(request)
@@ -904,6 +907,20 @@ async function handleImageRequest(request: Request, embyPath: string): Promise<R
   if (!imageUrl) return emptyImageResponse()
 
   return fetchVirtualImageResponse(imageUrl)
+}
+
+function legacyQQAlbumImageUrl(request: Request, albumId: string): string | undefined {
+  if (!looksLikeQQSongMid(albumId)) return undefined
+  const tag = new URL(request.url).searchParams.get('tag')
+  const taggedSong = tag ? decodeClientVirtualId(tag) : undefined
+  if (taggedSong?.kind === 'qq-song') {
+    const song = loadVirtualSong(taggedSong.songmid)?.song ?? getTrack('tx', taggedSong.songmid)
+    if (song?.albumId === albumId) return qqArtworkUrl(albumId)
+  }
+  const albumSongs = loadVirtualAlbumSongs(albumId)
+  if (albumSongs.length) return albumSongs.find(song => song.img)?.img ?? qqArtworkUrl(albumId)
+  const knownAlbum = db.prepare("SELECT 1 FROM tracks WHERE source = 'tx' AND album_id = ? LIMIT 1").get(albumId)
+  if (knownAlbum && !getTrack('tx', albumId)) return qqArtworkUrl(albumId)
 }
 
 async function virtualSongImageResponse(
@@ -931,10 +948,7 @@ async function fetchVirtualImageResponse(imageUrl: string): Promise<Response> {
     source: 'tx',
     resourceType: 'image',
     url: imageUrl,
-    headers: {
-      'user-agent': 'Mozilla/5.0',
-      referer: 'https://y.qq.com/',
-    },
+    headers: qqArtworkHeaders,
     timeoutMs: 10_000,
   }).catch(() => undefined)
   if (!cached) return emptyImageResponse()
@@ -1363,7 +1377,7 @@ async function handleLyricsRequest(request: Request, embyPath: string): Promise<
       status: lyrics ? 200 : 404,
       headers: {
         'content-type': 'text/plain; charset=utf-8',
-        'cache-control': 'public, max-age=86400',
+        'cache-control': lyrics ? 'public, max-age=86400' : 'no-store',
       },
     }), 'local')
   }
@@ -1375,7 +1389,7 @@ async function handleLyricsRequest(request: Request, embyPath: string): Promise<
       Metadata: {
         Provider: 'XMusic',
       },
-    }), 'local')
+    }, { headers: { 'cache-control': 'no-store' } }), 'local')
   }
 
   const lines = parseLrcLyrics(lyrics)
@@ -1437,7 +1451,7 @@ async function handleSubtitleStreamRequest(request: Request, embyPath: string): 
   const lyrics = await fetchLyrics(decoded.songmid, decoded.playlistId, account, { request, endpoint: `subtitle_${format}` })
   const headers = {
     'content-type': subtitleContentType(format),
-    'cache-control': 'public, max-age=86400',
+    'cache-control': lyrics ? 'public, max-age=86400' : 'no-store',
   }
   const isJsonSubtitle = format === 'js' || format === 'json'
   if (request.method === 'HEAD') return new Response(null, { status: lyrics || isJsonSubtitle ? 200 : 404, headers })
@@ -1948,6 +1962,7 @@ async function resolvePlayableUpstreamResponse(
         attempts.push({ quality, error: message })
       }
       upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
+      if (error instanceof MusicUrlEndpointGoneError) throw error
       if (isMusicUrlUnavailableError(error) || isMusicUrlUnavailableMessage(message)) {
         markUnplayableQuality(musicInfo, quality, unplayableReason(error) ?? message)
       }
@@ -2444,7 +2459,7 @@ function availableSongQualities(musicInfo: MusicInfo): MusicQuality[] {
 
 function playbackErrorMessage(error: unknown): string {
   if (error instanceof MusicUrlConfigError) {
-    return `${error.message}. Set LX_MUSIC_SOURCE_SCRIPT to the LX source script URL; XMusic will simulate the source request handler and call the captured API shape directly.`
+    return `${error.message}. Check the configured LX source URL and its static API settings.`
   }
 
   if (error instanceof MusicUrlResolveError) {
@@ -3178,7 +3193,10 @@ function virtualImageUrl(id: ReturnType<typeof decodeVirtualId>): string | undef
   if (!id) return undefined
   if (id.kind === 'qq-song') return loadVirtualSong(id.songmid)?.song.img || undefined
   if (id.kind === 'qq-playlist') return loadVirtualPlaylist(id.id)?.img || undefined
-  if (id.kind === 'qq-album') return loadVirtualAlbumSongs(id.id)[0]?.img || undefined
+  if (id.kind === 'qq-album') {
+    return loadVirtualAlbumSongs(id.id).find(song => song.img)?.img
+      ?? (looksLikeQQSongMid(id.id) ? qqArtworkUrl(id.id) : undefined)
+  }
   if (id.kind === 'qq-daily') return loadVirtualPlaylist('__daily__')?.img || undefined
   if (id.kind === 'qq-guess') return loadVirtualPlaylist('__guess__')?.img || undefined
   return undefined
@@ -3226,7 +3244,7 @@ function songToEmbyItem(song: MusicInfo, _playlistId?: string, isFavorite = fals
     MediaType: 'Audio',
     IsFolder: false,
     Album: song.albumName,
-    AlbumId: albumId,
+    AlbumId: albumId && albumId !== '空' ? albumVirtualId(albumId) : undefined,
     AlbumPrimaryImageTag: imageTag,
     AlbumArtist: artists.join(','),
     AlbumArtists: artists.length ? [{ Name: artists.join(','), Id: `${song.songmid}-album-artist` }] : [],
@@ -3489,12 +3507,11 @@ async function fetchLyrics(
     }
   }
 
-  const qqCacheHit = isResourceCached({
-    source: 'tx',
-    resourceType: 'lyrics',
-    url: qqLegacyLyricsUrl(songmid),
-  })
-  const qqLyrics = await getQQLyrics(songmid, { timeoutMs: 10_000 })
+  const songId = readQQSongId(stored?.song)
+  const qqCacheHit = songId
+    ? isResourceCached({ ...qqDesktopLyricsRequest(songId), source: 'tx', resourceType: 'lyrics' })
+    : false
+  const qqLyrics = await getQQLyrics(songmid, { songId, timeoutMs: 10_000 })
   if (qqLyrics) await persistQQLyricsToLocalCache(stored?.song, qqLyrics).catch(() => undefined)
   return finish(qqLyrics, qqLyrics ? 'qq' : 'none', qqCacheHit)
 }
@@ -3517,13 +3534,6 @@ function prefetchLyricsBestEffort(
       userAgent: request.headers.get('user-agent') ?? undefined,
     }, 'error')
   })
-}
-
-function readQQSongId(song?: MusicInfo): number | undefined {
-  const raw = song?.raw
-  if (!raw || typeof raw !== 'object') return undefined
-  const value = (raw as Record<string, unknown>).songId
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }
 
 async function readCachedTrackLyrics(song: Pick<MusicInfo, 'source' | 'songmid'>): Promise<string | undefined> {
@@ -4172,7 +4182,12 @@ function formatSubtitleStream(lyrics: string, format: string): string {
 }
 
 function lrcToTrackEvents(value: string): Array<{ Id: string; Text: string; StartPositionTicks: number; EndPositionTicks: number }> {
-  const lines = parseLrcLyrics(value)
+  const lines: ReturnType<typeof parseLrcLyrics> = []
+  for (const line of parseLrcLyrics(value)) {
+    const previous = lines.at(-1)
+    if (previous?.Start === line.Start) previous.Text += '\n' + line.Text
+    else lines.push(line)
+  }
   return lines.map((line, index) => ({
     Id: String(index + 1),
     Text: line.Text,

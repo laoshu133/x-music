@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { ensureTrack, upsertTrackFileStatus } from '@/lib/cache/store'
 import { db } from '@/lib/db'
-import { MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
+import { MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl, resolveMusicUrlWithFallback } from '@/lib/music-url/resolve'
 import { GET as playGET } from '@/app/api/play/route'
 import type { MusicInfo } from '@/lib/types'
 import { saveQQLoginCookie } from '@/lib/db/qq-session'
@@ -47,23 +47,38 @@ test('parseRequestedQuality rejects unsupported values', () => {
   assert.equal(parseRequestedQuality(null), undefined)
 })
 
-test('resolveMusicUrl calls the LX music URL API and preserves ekey', async () => {
+test('resolveMusicUrl reads the script as text and calls the LX music URL API', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/script/lxmusic?key=secret-key'
   const requests: Array<{ url: string; init?: RequestInit }> = []
 
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const requestUrl = String(url)
     requests.push({ url: requestUrl, init })
+    if (requestUrl.includes('/script/lxmusic')) {
+      return new Response([
+        '/* const API_URL = "https://wrong.example"; */',
+        'const API_URL = "https://api.example/stream";',
+        'const MUSIC_QUALITY = { tx: ["flac"] };',
+        'const USER_AGENT = "Test LX source";',
+        'throw new Error("Source scripts are never executed");',
+      ].join('\n'))
+    }
     return Response.json({ code: 200, data: { url: 'https://cdn.example/test.flac', ekey: 'test-ekey' } })
   }) as typeof fetch
 
   const resolved = await resolveMusicUrl(song, 'flac')
   assert.equal(resolved.url, 'https://cdn.example/test.flac')
   assert.equal(resolved.ekey, 'test-ekey')
-  assert.equal(requests[0].url, 'https://api.example/music/url')
-  assert.equal(requests[0].init?.method, 'POST')
-  assert.equal((requests[0].init?.headers as Record<string, string>)['x-api-key'], 'secret-key')
-  assert.equal(requests[0].init?.body, JSON.stringify({ source: 'tx', musicId: '001TEST', quality: 'flac' }))
+  assert.equal(requests[0].url, 'https://api.example/script/lxmusic?key=secret-key')
+  assert.equal(requests[1].url, 'https://api.example/stream/music/url')
+  assert.equal(requests[1].init?.method, 'POST')
+  assert.equal(requests[1].init?.redirect, 'manual')
+  const headers = new Headers(requests[1].init?.headers)
+  assert.equal(headers.get('x-api-key'), 'secret-key')
+  assert.equal(headers.get('user-agent'), 'Test LX source')
+  assert.equal(requests[1].init?.body, JSON.stringify({ source: 'tx', musicId: '001TEST', quality: 'flac' }))
+  await assert.rejects(resolveMusicUrl(song, '320k'), MusicUrlResolveError)
+  assert.equal(requests.length, 2)
 })
 
 test('resolveMusicUrl accepts a direct /music/url API setting', async () => {
@@ -79,7 +94,27 @@ test('resolveMusicUrl accepts a direct /music/url API setting', async () => {
   const resolved = await resolveMusicUrl(song, '320k')
   assert.equal(resolved.url, 'https://cdn.example/direct.mp3')
   assert.equal(requests[0].url, 'https://api.example/music/url')
+  assert.match(new Headers(requests[0].init?.headers).get('user-agent') ?? '', /^Needle\/3\.2\.0 \(Node\.js /)
   assert.equal(requests[0].init?.body, JSON.stringify({ source: 'tx', musicId: '001TEST', quality: '320k' }))
+})
+
+test('a retired music URL endpoint skips other candidates and qualities until the source changes', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://retired.example/music/url?key=example'
+  const requests: string[] = []
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    requests.push(String(url))
+    return new URL(String(url)).hostname === 'retired.example'
+      ? new Response('Source is retired', { status: 410 })
+      : Response.json({ data: { url: 'https://cdn.example/play.mp3' } })
+  }) as typeof fetch
+  const multiSourceSong = { ...song, raw: { lxSources: [{ source: 'kw', musicId: 'KW_TEST' }] } }
+  await assert.rejects(resolveMusicUrlWithFallback(multiSourceSong, 'flac'), MusicUrlEndpointGoneError)
+  await assert.rejects(resolveMusicUrl({ ...song, songmid: 'OTHER' }, '128k'), MusicUrlEndpointGoneError)
+  assert.deepEqual(requests, ['https://retired.example/music/url'])
+
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://working.example/music/url?key=example'
+  assert.equal((await resolveMusicUrl(song, '320k')).url, 'https://cdn.example/play.mp3')
+  assert.deepEqual(requests, ['https://retired.example/music/url', 'https://working.example/music/url'])
 })
 
 test('resolveMusicUrl tries platform candidates horizontally before lowering quality', async () => {
@@ -287,7 +322,7 @@ test('resolveMusicUrl logs failed platform attempts but not successful lookups',
 
 test('resolveMusicUrl requires key for the LX music URL API', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url'
-  await assert.rejects(resolveMusicUrl(song, '128k'), /must include key or apiKey/)
+  await assert.rejects(resolveMusicUrl(song, '128k'), /must provide a valid API URL and key or apiKey/)
 })
 
 test('resolveMusicUrl treats missing LX URL responses as unavailable music', async () => {

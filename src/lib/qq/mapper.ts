@@ -1,5 +1,6 @@
 import type { MusicInfo, MusicQuality, QQPlaylistInfo } from '@/lib/types'
 import { decodeHtml, formatDate, formatDuration, formatPlayCount, formatSize } from './format'
+import { qqArtworkUrl } from './artwork'
 
 type QQSinger = {
   name?: string
@@ -74,11 +75,7 @@ export function mapQQSong(item: QQSong): MusicInfo | null {
 
   const albumId = item.album?.mid ?? ''
   const firstSingerMid = item.singer?.[0]?.mid
-  const img = albumId
-    ? `https://y.gtimg.cn/music/photo_new/T002R500x500M000${albumId}.jpg`
-    : firstSingerMid
-      ? `https://y.gtimg.cn/music/photo_new/T001R500x500M000${firstSingerMid}.jpg`
-      : ''
+  const img = qqArtworkUrl(albumId, firstSingerMid) ?? ''
 
   return {
     source: 'tx',
