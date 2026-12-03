@@ -15,8 +15,7 @@ retrying the same configuration. When a configured LX script URL
 in-flight concurrent requests), proxies only allowlisted same-origin requests
 (`GET /script/lxmusic`, `POST /lx/init`, `POST /lx/url`), reuses the warm
 session, and rebuilds once on session/process failure. It reuses the
-downloaded script text from `readLxSourceConfig` on cold start; set
-`LX_MUSIC_PREFER_SCRIPT_RUNNER=true` to skip the initial `/music/url` 410 probe.
+downloaded script text from `readLxSourceConfig` on cold start.
 
 ## Run the local probe
 
@@ -36,6 +35,12 @@ To verify the returned CDN URL, supply `--media-host` with the
 expected host. The probe checks 4 KiB audio ranges starting at offsets 0
 and 65,536. Both requests must return HTTP 206 with the requested start
 offset in `Content-Range`.
+
+For playback acceptance, supply at least two distinct `--songmid` values
+with `--verify-tracks` and set `--media-host` to the expected music CDN.
+The probe rejects the known purchase notice. It also rejects a reused media
+path or matching audio samples across different songs. HTTP 200 and 206
+alone can be returned for the provider's purchase notice.
 
 Use `--songmid` more than once to resolve different tracks in one script
 instance. Use `--repeat 3` to make three sequential requests in that
@@ -83,9 +88,10 @@ node --env-file=.env scripts/probe-lx-source.mjs --songmid '<QQ song MID>' --qua
 
 On 2026-12-03, the configured source returned HTTP 426 from the key-only
 `/lx/init` control with “音源脚本协议版本过低，请更新脚本”. The legacy
-`/music/url` returned HTTP 410. The baseline LX Desktop probe and both UA
-controls initialized once and resolved two QQ songs at 320k. Both sample ranges
-returned HTTP 206 in all three runs.
+`/music/url` returned HTTP 410. The baseline probe and both UA controls
+returned HTTP 206 for both sample ranges. Subsequent checks showed that
+different songs returned the same 7.128-second purchase notice, so the
+earlier runs did not establish successful song playback.
 
 A traced probe (`--repeat 2 --between-ms 3000 --trace`) further showed:
 - The script registers `lx.on('request')`, calls `GET /script/lxmusic` with

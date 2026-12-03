@@ -40,6 +40,7 @@ async function probe() {
     'between-ms': { type: 'string', default: '0' },
     'image': { type: 'string', default: defaultImage },
     'media-host': { type: 'string' },
+    'verify-tracks': { type: 'boolean' },
     'compare-ua': { type: 'string' },
     'trace': { type: 'boolean', default: false },
     'server-init': { type: 'boolean' },
@@ -48,6 +49,7 @@ async function probe() {
   if (options.help) {
     process.stdout.write(
       'node --env-file=.env scripts/probe-lx-source.mjs --songmid MID [--songmid MID] [--song-id ID] [--quality 320k] [--repeat COUNT] [--idle-ms MS] [--between-ms MS] [--media-host HOST] [--image IMAGE] [--compare-ua init|url] [--trace]\n'
+      + 'Add --verify-tracks with at least two distinct MIDs and an expected music CDN in --media-host.\n'
       + 'node --env-file=.env scripts/probe-lx-source.mjs --server-init\n',
     )
     return
@@ -69,6 +71,7 @@ async function probe() {
   const betweenMs = Number(options['between-ms'])
   const trace = Boolean(options.trace)
   const compareUa = userAgentChecks.get(options['compare-ua'])
+  const verifyTracks = options['verify-tracks']
   if (!Number.isInteger(repeat) || repeat < songmids.length || repeat > 6
       || !Number.isInteger(idleMs) || idleMs < 0 || idleMs > 120_000
       || !Number.isInteger(betweenMs) || betweenMs < 0 || betweenMs > 120_000
@@ -76,6 +79,7 @@ async function probe() {
       || (options['song-id'] && songmids.length !== 1)
       || (options['song-id'] && !/^[1-9]\d{0,11}$/.test(options['song-id']))
       || (options['compare-ua'] && !compareUa)
+      || (verifyTracks && (new Set(songmids).size < 2 || !options['media-host']))
       || !['128k', '320k', 'flac', 'flac24bit'].includes(options.quality)) {
     log('probe_failed', { reason: 'invalid_sample', hint: 'Run with --help for arguments.' })
     process.exitCode = 1
@@ -90,6 +94,7 @@ async function probe() {
   })
   if (!download.ok) throw new Error('Source download failed')
   const script = await readBoundedBody(download)
+  const { isKnownProviderNotice } = await import('../src/lib/music-url/provider-notice.ts')
   const timeoutSec = Math.min(180, Math.ceil((idleMs + betweenMs * Math.max(0, repeat - 1)) / 1000) + 30)
   const container = spawn('docker', [
     'run', '--rm', '-i', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
@@ -121,6 +126,8 @@ async function probe() {
   let succeeded = 0
   let phase = 'bootstrap'
   const utilSummary = new Map()
+  const mediaOwners = new Map()
+  const contentOwners = new Map()
 
   for await (const line of createInterface({ input: container.stdout })) {
     const packet = JSON.parse(line)
@@ -148,18 +155,32 @@ async function probe() {
       log('resolve_start', { attempt: packet.attempt })
     } else if (packet.kind === 'result') {
       const media = httpsUrl(packet.url)
+      const notice = media && isKnownProviderNotice(media)
       log('music_url', {
         attempt: packet.attempt,
-        ok: Boolean(media),
+        ok: Boolean(media && !notice),
         cdnHost: media?.hostname,
-        reason: media ? undefined : (packet.error ?? 'source_rejected_request'),
+        reason: notice ? 'provider_purchase_notice' : media ? undefined : (packet.error ?? 'source_rejected_request'),
       })
-      let passed = Boolean(media)
-      if (media && options['media-host']) {
+      let passed = Boolean(media && !notice)
+      if (media && !notice && options['media-host']) {
         if (media.hostname === options['media-host']) {
           const initial = await checkMedia(media, 0)
           const later = await checkMedia(media, 65_536)
-          passed = initial && later
+          passed = Boolean(initial && later)
+          if (verifyTracks && initial && later) {
+            const songmid = songmids[(packet.attempt - 1) % songmids.length]
+            const mediaKey = media.origin + media.pathname
+            const contentKey = initial + ':' + later
+            const urlOwner = mediaOwners.get(mediaKey)
+            const contentOwner = contentOwners.get(contentKey)
+            if ((urlOwner && urlOwner !== songmid) || (contentOwner && contentOwner !== songmid)) {
+              passed = false
+              log('media_rejected', { attempt: packet.attempt, reason: 'same_media_for_different_tracks' })
+            }
+            if (!urlOwner) mediaOwners.set(mediaKey, songmid)
+            if (!contentOwner) contentOwners.set(contentKey, songmid)
+          }
         } else {
           passed = false
           log('media_skipped', { reason: 'host_mismatch' })
@@ -354,13 +375,23 @@ async function checkMedia(media, offset) {
     })
     const contentType = response.headers.get('content-type')?.split(';', 1)[0]
     const contentRangeMatches = response.headers.get('content-range')?.startsWith('bytes ' + offset + '-') ?? false
-    const reader = response.body?.getReader()
-    const firstChunk = await reader?.read()
-    await reader?.cancel().catch(() => {})
     const audio = contentType?.startsWith('audio/') ?? false
-    const bytes = Math.min(firstChunk?.value?.byteLength ?? 0, 4096)
+    const reader = response.body?.getReader()
+    const hash = createHash('sha256')
+    let bytes = 0
+    try {
+      while (reader && bytes < 4096) {
+        const { done, value } = await reader.read()
+        if (done) break
+        const sample = value.subarray(0, 4096 - bytes)
+        hash.update(sample)
+        bytes += sample.byteLength
+      }
+    } finally {
+      await reader?.cancel().catch(() => {})
+    }
     log('media_range', { offset, status: response.status, contentRangeMatches, audio, bytes })
-    return response.status === 206 && contentRangeMatches && audio && bytes > 0
+    if (response.status === 206 && contentRangeMatches && audio && bytes === 4096) return hash.digest('hex')
   } catch {
     log('media_range', { offset, outcome: 'transport_error' })
     return false

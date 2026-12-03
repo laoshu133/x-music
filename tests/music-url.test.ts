@@ -33,7 +33,6 @@ test.afterEach(() => {
   delete process.env.LX_MUSIC_SOURCE_SCRIPT
   delete process.env.LX_MUSIC_SOURCE_ORDER
   delete process.env.LX_MUSIC_ID_LOOKUP_ENABLED
-  delete process.env.LX_MUSIC_PREFER_SCRIPT_RUNNER
   delete process.env.X_MUSIC_MUSIC_URL_LOGS
   db.prepare("DELETE FROM app_settings WHERE key LIKE 'music-url.candidates.%'").run()
 })
@@ -503,6 +502,20 @@ test('resolveMusicUrl falls back to isolated script runner on 410 and shares one
   assert.equal(paths.filter(path => path === '/music/url').length <= 2, true)
 })
 
+test('LX purchase notice is rejected for playback and cools down the source', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://provider-notice.example/music/url?key=example'
+  const noticeUrl = 'https://cdn-img.gitcode.com/db/ee/d36b953eeef28a05c5086233ca7dbf7af1bfdf9bbbf1d9cc69789f79d619c9bd.mp3'
+  let requests = 0
+  globalThis.fetch = (async () => {
+    requests++
+    return Response.json({ data: { url: noticeUrl } })
+  }) as typeof fetch
+
+  await assert.rejects(resolveMusicUrlWithFallback(song, '320k'), /provider returned a purchase notice/)
+  await assert.rejects(resolveMusicUrl({ ...song, songmid: '002TEST' }, '128k'), /provider returned a purchase notice/)
+  assert.equal(requests, 1)
+})
+
 test('isolated script runner blocks disallowed origins and rebuilds session once after failure', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-retry.example/script/lxmusic?key=secret-key'
   let initCalls = 0
@@ -565,21 +578,20 @@ test('isolated script runner blocks disallowed origins and rebuilds session once
   assert.equal(resolved.url, 'https://cdn.example/tok-2/ok.mp3')
 })
 
-test('LX_MUSIC_PREFER_SCRIPT_RUNNER skips /music/url probe and reuses downloaded script text', async () => {
-  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-prefer.example/script/lxmusic?key=secret-key'
-  process.env.LX_MUSIC_PREFER_SCRIPT_RUNNER = 'true'
+test('isolated script runner reuses downloaded script text from readLxSourceConfig on cold start', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-reuse.example/script/lxmusic?key=secret-key'
   const paths: string[] = []
 
   const mockScript = `
-    const API_URL = "https://script-prefer.example";
+    const API_URL = "https://script-reuse.example";
     const API_KEY = "secret-key";
     lx.on(lx.EVENT_NAMES.request, ({ info }) => new Promise((resolve, reject) => {
-      lx.request("https://script-prefer.example/lx/url", {
+      lx.request("https://script-reuse.example/lx/url", {
         method: "POST",
         body: { songmid: info.musicInfo.songmid },
       }, (err, resp, body) => err || !body?.url ? reject(new Error("fail")) : resolve(body.url));
     }));
-    lx.request("https://script-prefer.example/lx/init", { method: "POST", body: {} }, () => {
+    lx.request("https://script-reuse.example/lx/init", { method: "POST", body: {} }, () => {
       lx.send(lx.EVENT_NAMES.inited, {
         sources: { tx: { type: "music", actions: ["musicUrl"], qualitys: ["320k"] } },
       });
@@ -590,16 +602,16 @@ test('LX_MUSIC_PREFER_SCRIPT_RUNNER skips /music/url probe and reuses downloaded
     const parsed = new URL(String(url))
     paths.push(parsed.pathname)
     if (parsed.pathname === '/script/lxmusic') return new Response(mockScript, { status: 200 })
+    if (parsed.pathname === '/music/url') return new Response('gone', { status: 410 })
     if (parsed.pathname === '/lx/init') return Response.json({ ok: true })
     if (parsed.pathname === '/lx/url') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { songmid?: string }
-      return Response.json({ url: `https://cdn.example/prefer/${body.songmid}.mp3` })
+      return Response.json({ url: `https://cdn.example/reuse/${body.songmid}.mp3` })
     }
     return new Response('unexpected', { status: 500 })
   }) as typeof fetch
 
-  const resolved = await resolveMusicUrl({ ...song, songmid: '005PREFERTRACK' }, '320k')
-  assert.equal(resolved.url, 'https://cdn.example/prefer/005PREFERTRACK.mp3')
-  assert.equal(paths.filter(p => p === '/music/url').length, 0)
+  const resolved = await resolveMusicUrl({ ...song, songmid: '005REUSETRACK1' }, '320k')
+  assert.equal(resolved.url, 'https://cdn.example/reuse/005REUSETRACK1.mp3')
   assert.equal(paths.filter(p => p === '/script/lxmusic').length, 1)
 })

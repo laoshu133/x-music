@@ -3,6 +3,7 @@ import { getEffectiveSettings } from '@/lib/db/settings'
 import { resolveMusicIds, type MusicUrlCandidate, type ResolveMusicIdsLookupInput } from '@/lib/music-url/candidates'
 import { isLxScriptUrl, readLxSourceConfig } from './source-script'
 import { LxScriptUnavailableError, resolveMusicUrlViaScript } from './script-runner'
+import { isKnownProviderNotice } from './provider-notice'
 import { isMusicQuality, preferredQualities } from '@/lib/quality'
 import { logServiceEvent, requestLoggingEnabled } from '@/lib/request-log'
 import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
@@ -38,7 +39,7 @@ interface LxResolvedMusicUrlResult {
 const responseUrlKeys = ['url', 'musicUrl', 'location', 'playUrl'] as const
 const defaultSourceOrder = ['tx', 'kw', 'kg', 'wy', 'mg'] as const
 let musicSearchUnsupportedUntil = 0
-let retiredSource: { setting: string; retryAt: number } | undefined
+let retiredSource: { setting: string; retryAt: number; error: MusicUrlEndpointGoneError } | undefined
 let retiredDirectScriptUrl: string | undefined
 
 export class MusicUrlResolveError extends Error {
@@ -59,8 +60,8 @@ export class MusicUrlConfigError extends Error {
 }
 
 export class MusicUrlEndpointGoneError extends Error {
-  constructor() {
-    super('music-url API returned HTTP 410 (endpoint retired)')
+  constructor(message = 'music-url API returned HTTP 410 (endpoint retired)') {
+    super(message)
     this.name = 'MusicUrlEndpointGoneError'
   }
 }
@@ -117,7 +118,7 @@ export const resolveMusicUrl = async (
     throw new MusicUrlConfigError('LX_MUSIC_SOURCE_SCRIPT is not configured')
   }
   if (retiredSource?.setting === scriptUrl && retiredSource.retryAt > Date.now()) {
-    throw new MusicUrlEndpointGoneError()
+    throw retiredSource.error
   }
 
   const config = await readLxSourceConfig(scriptUrl)
@@ -129,9 +130,12 @@ export const resolveMusicUrl = async (
   for (const candidate of candidates) {
     if (config.qualities && !config.qualities.get(candidate.source)?.has(quality)) continue
     try {
-      const resolved = scriptSource && (retiredDirectScriptUrl === scriptUrl || preferScriptRunner())
+      const resolved = scriptSource && retiredDirectScriptUrl === scriptUrl
         ? await requestMusicUrlFromScriptRunner(scriptUrl, candidate, musicInfo, quality, config.rawScript)
         : await requestMusicUrlWithScriptFallback(scriptUrl, scriptSource, config, candidate, musicInfo, quality)
+      if (isKnownProviderNotice(new URL(resolved.url))) {
+        throw new MusicUrlEndpointGoneError('LX provider returned a purchase notice instead of track audio')
+      }
 
       return {
         ...resolved,
@@ -153,7 +157,7 @@ export const resolveMusicUrl = async (
         candidateConfidence: candidate.confidence,
       }), 'error')
       if (error instanceof MusicUrlEndpointGoneError) {
-        retiredSource = { setting: scriptUrl, retryAt: Date.now() + 60_000 }
+        retiredSource = { setting: scriptUrl, retryAt: Date.now() + 60_000, error }
         throw error
       }
       attempts.push({
@@ -175,11 +179,6 @@ const getConfiguredLxScriptUrl = (): string | undefined => {
   return getEffectiveSettings().lx.sourceScriptUrl
     || process.env.LX_MUSIC_SOURCE_SCRIPT?.trim()
     || appConfig.lxMusicSourceScript
-}
-
-const preferScriptRunner = (): boolean => {
-  const raw = process.env.LX_MUSIC_PREFER_SCRIPT_RUNNER?.trim().toLowerCase()
-  return Boolean(raw && ['1', 'true', 'on', 'yes'].includes(raw))
 }
 
 const requestMusicUrlWithScriptFallback = async (
