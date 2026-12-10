@@ -1,6 +1,7 @@
 import { cleanupResourceCache } from '@/lib/cache/resources'
 import { db } from '@/lib/db'
 import { claimJobById, claimNextJob, completeJob, createJob, failJob, requeueJob } from '@/lib/jobs'
+import { cleanExpiredMusicUrlCandidates } from '@/lib/music-url/candidates'
 
 export interface CleanupResourceCacheJobPayload {
   reason: 'scheduled'
@@ -34,9 +35,7 @@ export async function processOneCleanupResourceCacheJob(maxAttempts = 3): Promis
   if (!job) return false
 
   try {
-    const result = await cleanupResourceCache()
-    completeJob(job.id)
-    console.log(`completed resource cache cleanup job ${job.id}: deleted ${result.deleted} files (${result.bytes} bytes)`)
+    await runCleanup(job.id)
   } catch (error) {
     if (job.attempts >= maxAttempts) {
       failJob(job.id, error)
@@ -60,9 +59,7 @@ export async function processCleanupResourceCacheJobById(jobId: number): Promise
   if (!job) return
 
   try {
-    const result = await cleanupResourceCache()
-    completeJob(job.id)
-    console.log(`completed resource cache cleanup job ${job.id}: deleted ${result.deleted} files (${result.bytes} bytes)`)
+    await runCleanup(job.id)
   } catch (error) {
     if (job.attempts >= maxAttempts) {
       failJob(job.id, error)
@@ -71,4 +68,11 @@ export async function processCleanupResourceCacheJobById(jobId: number): Promise
     }
     throw error
   }
+}
+
+async function runCleanup(jobId: number): Promise<void> {
+  const result = await cleanupResourceCache()
+  const candidates = cleanExpiredMusicUrlCandidates()
+  completeJob(jobId)
+  console.log(`completed resource cache cleanup job ${jobId}: deleted ${result.deleted} files (${result.bytes} bytes) and ${candidates} expired or invalid music URL candidate records`)
 }

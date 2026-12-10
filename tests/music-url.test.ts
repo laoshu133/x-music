@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os'
 import test from 'node:test'
 import { ensureTrack, getPlayableTrackFile, upsertTrackFileStatus } from '@/lib/cache/store'
 import { archiveTrack } from '@/lib/archive/track'
+import { enqueueCleanupResourceCacheJob, processOneCleanupResourceCacheJob } from '@/lib/cache/cleanup-job'
 import { db } from '@/lib/db'
 import { MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl, resolveMusicUrlWithFallback } from '@/lib/music-url/resolve'
 import { resolveMusicUrlViaScript, shutdownLxScriptRunner } from '@/lib/music-url/script-runner'
@@ -835,4 +836,27 @@ test('transport loss rebuilds once and concurrent retrying tracks share the repl
     assert.deepEqual(retried.sort(), ['one', 'two'])
     assert.equal(scriptDownloads, 1)
   })
+})
+
+test('the resource cache worker deletes expired and unusable candidate records only', async () => {
+  const prefix = 'music-url.candidates.gc.'
+  const unrelated = 'test.music-url.candidates.gc'
+  const now = Date.now()
+  const rows = [
+    [`${prefix}expired`, JSON.stringify({ version: 2, expiresAt: now - 1 })],
+    [`${prefix}fresh`, JSON.stringify({ version: 2, expiresAt: now + 60_000 })],
+    [`${prefix}invalid`, '{'],
+    [`${prefix}legacy`, JSON.stringify({ version: 1 })],
+    [unrelated, '{'],
+  ]
+  const insert = db.prepare('INSERT INTO app_settings (key, value_json) VALUES (?, ?)')
+  for (const row of rows) insert.run(...row)
+  try {
+    enqueueCleanupResourceCacheJob()
+    assert.equal(await processOneCleanupResourceCacheJob(), true)
+    assert.deepEqual(db.prepare('SELECT key FROM app_settings WHERE key GLOB ? OR key = ? ORDER BY key')
+      .all(`${prefix}*`, unrelated), [{ key: `${prefix}fresh` }, { key: unrelated }])
+  } finally {
+    db.prepare('DELETE FROM app_settings WHERE key = ?').run(unrelated)
+  }
 })

@@ -24,6 +24,18 @@ const MISS_TTL_MS = 24 * 60 * 60 * 1000
 const PARTIAL_TTL_MS = 60_000
 const inflightLookups = new Map<string, Promise<PlatformSong[]>>()
 
+export function cleanExpiredMusicUrlCandidates(now = Date.now()): number {
+  return db.prepare(`
+    DELETE FROM app_settings
+    WHERE key GLOB ? AND CASE
+      WHEN NOT json_valid(value_json) THEN 1
+      WHEN COALESCE(json_extract(value_json, '$.version'), 0) <> 2 THEN 1
+      WHEN COALESCE(json_type(value_json, '$.expiresAt'), '') NOT IN ('integer', 'real') THEN 1
+      ELSE json_extract(value_json, '$.expiresAt') <= ?
+    END
+  `).run(`${CACHE_PREFIX}*`, now).changes
+}
+
 export async function* musicUrlCandidates(musicInfo: MusicInfo, sourceOrder: string[]): AsyncGenerator<MusicUrlCandidate> {
   yield { source: musicInfo.source, musicId: musicInfo.songmid, matchedBy: 'source-id' }
 
