@@ -10,3 +10,5 @@ tsconfig.tsbuildinfo
 .env
 .env.local
 scripts/probe-lx-source.mjs
+scripts/probe-lx-desktop.mjs
+scripts/lx-electron-probe

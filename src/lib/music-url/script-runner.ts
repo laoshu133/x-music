@@ -1,5 +1,6 @@
-import { spawn, type ChildProcessByStdio } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
+import { createConnection } from 'node:net'
 import { resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import type { Readable, Writable } from 'node:stream'
@@ -46,6 +47,13 @@ interface PendingResolve {
   timer: ReturnType<typeof setTimeout>
 }
 
+interface RunnerTransport {
+  input: Readable
+  output: Writable
+  close(): void
+  onClose(callback: (reason: string) => void): void
+}
+
 export class LxScriptUnavailableError extends Error {
   constructor(message: string) {
     super(message)
@@ -62,7 +70,7 @@ class LxScriptRunnerSession {
   sources: Record<string, ScriptSourceCapability> = {}
   dead = false
 
-  private readonly child: ChildProcessByStdio<Writable, Readable, null>
+  private readonly transport: RunnerTransport
   private readonly pendingResolves = new Map<number, PendingResolve>()
   private resolveSeq = 0
   private idleTimer: ReturnType<typeof setTimeout> | undefined
@@ -71,7 +79,7 @@ class LxScriptRunnerSession {
   constructor(
     scriptUrl: string,
     sourceUrl: URL,
-    child: ChildProcessByStdio<Writable, Readable, null>,
+    transport: RunnerTransport,
     idleMs: number,
     maxAgeMs: number,
   ) {
@@ -83,12 +91,9 @@ class LxScriptRunnerSession {
       'POST /lx/init',
       'POST /lx/url',
     ])
-    this.child = child
+    this.transport = transport
     this.idleMs = idleMs
     this.expiresAt = this.createdAt + maxAgeMs
-    this.child.stdin.on('error', () => {
-      this.destroy('stdin_error')
-    })
   }
 
   touch(): void {
@@ -102,15 +107,13 @@ class LxScriptRunnerSession {
 
   supports(source: string, quality: MusicQuality): boolean {
     const entry = this.sources[source]
-    if (!entry) return true
-    if (entry.actions.length > 0 && !entry.actions.includes('musicUrl')) return false
-    if (entry.qualitys.length > 0 && !entry.qualitys.includes(quality)) return false
-    return true
+    return Object.hasOwn(this.sources, source)
+      && entry.actions.includes('musicUrl') && entry.qualitys.includes(quality)
   }
 
   send(packet: Record<string, unknown>): void {
-    if (this.dead || !this.child.stdin.writable) return
-    this.child.stdin.write(JSON.stringify(packet) + '\n')
+    if (this.dead || !this.transport.output.writable) return
+    this.transport.output.write(JSON.stringify(packet) + '\n')
   }
 
   resolveTrack(
@@ -122,6 +125,9 @@ class LxScriptRunnerSession {
     this.touch()
     const reqId = ++this.resolveSeq
     const songId = candidate.source === 'tx' ? readNumericSongId(musicInfo.raw) : undefined
+    const matchedSong = candidate.platformSong
+    const metadata = matchedSong ?? musicInfo
+    const qualityHash = matchedSong?.qualityHashes?.[quality]
 
     return new Promise<string>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
@@ -146,12 +152,16 @@ class LxScriptRunnerSession {
           songmid: candidate.musicId,
           strMediaMid: candidate.musicId,
           songId,
-          name: musicInfo.name,
-          singer: musicInfo.singer,
-          albumName: musicInfo.albumName,
-          interval: musicInfo.interval,
-          types: [{ type: quality }],
-          _types: { [quality]: {} },
+          name: metadata.name,
+          singer: metadata.singer,
+          albumName: metadata.albumName,
+          albumId: metadata.albumId,
+          interval: metadata.interval,
+          hash: matchedSong?.hash,
+          albumAudioId: matchedSong?.albumAudioId,
+          copyrightId: matchedSong?.copyrightId,
+          types: [{ type: quality, hash: qualityHash }],
+          _types: { [quality]: { hash: qualityHash } },
           typeUrl: {},
         },
       })
@@ -188,12 +198,7 @@ class LxScriptRunnerSession {
       clearTimeout(pending.timer)
       pending.reject(new Error(`LX script runner closed: ${reason}`))
     }
-    try {
-      this.child.stdin.end()
-    } catch {}
-    try {
-      this.child.kill('SIGKILL')
-    } catch {}
+    this.transport.close()
   }
 }
 
@@ -304,22 +309,13 @@ async function startSession(
     script = scriptBuffer.toString('utf8')
   }
 
-  const runnerPath = resolveRunnerScriptPath()
   const idleMs = positiveEnvInt('LX_SCRIPT_RUNNER_IDLE_MS', defaultIdleMs)
   const maxAgeMs = positiveEnvInt('LX_SCRIPT_RUNNER_MAX_AGE_MS', defaultMaxAgeMs)
 
   registerExitHook()
 
-  const child = spawn(
-    process.execPath,
-    ['--permission', '--max-old-space-size=96', runnerPath],
-    {
-      env: {} as NodeJS.ProcessEnv,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    },
-  )
-
-  const session = new LxScriptRunnerSession(scriptUrl, sourceUrl, child, idleMs, maxAgeMs)
+  const transport = createRunnerTransport()
+  const session = new LxScriptRunnerSession(scriptUrl, sourceUrl, transport, idleMs, maxAgeMs)
 
   return new Promise<LxScriptRunnerSession>((resolveSession, rejectSession) => {
     let settled = false
@@ -339,12 +335,7 @@ async function startSession(
       rejectSession(new Error(message))
     }
 
-    child.once('error', error => {
-      failInit(`LX script runner spawn error: ${error.message}`)
-    })
-
-    child.once('exit', (code, signal) => {
-      const reason = `child_exit_${code ?? signal ?? 'unknown'}`
+    transport.onClose(reason => {
       if (!settled) {
         failInit(`LX script runner exited before init (${reason})`)
       } else {
@@ -353,7 +344,7 @@ async function startSession(
       }
     })
 
-    const rl = createInterface({ input: child.stdout })
+    const rl = createInterface({ input: transport.input })
     rl.on('line', line => {
       let packet: RunnerOutputPacket
       try {
@@ -362,12 +353,12 @@ async function startSession(
         return
       }
 
-      if (packet.kind === 'http_request') {
+      if (packet?.kind === 'http_request') {
         void proxyScriptHttpRequest(session, packet)
         return
       }
 
-      if (packet.kind === 'inited') {
+      if (packet?.kind === 'inited') {
         if (settled) return
         settled = true
         clearTimeout(initTimer)
@@ -377,18 +368,52 @@ async function startSession(
         return
       }
 
-      if (packet.kind === 'init_error') {
+      if (packet?.kind === 'init_error') {
         failInit(`LX script init error: ${packet.message || 'unknown'}`)
         return
       }
 
-      if (packet.kind === 'resolve_result') {
+      if (packet?.kind === 'resolve_result') {
         session.handleResolveResult(packet)
       }
     })
 
     session.send({ kind: 'init', script })
   })
+}
+
+function createRunnerTransport(): RunnerTransport {
+  const socketPath = process.env.LX_SCRIPT_RUNNER_SOCKET?.trim()
+  if (socketPath) {
+    const socket = createConnection(socketPath)
+    return {
+      input: socket,
+      output: socket,
+      close: () => socket.destroy(),
+      onClose(callback) {
+        socket.on('error', () => callback('obscura_socket_error'))
+        socket.once('close', () => callback('obscura_socket_closed'))
+      },
+    }
+  }
+
+  const child = spawn(process.execPath, ['--permission', '--max-old-space-size=96', resolveRunnerScriptPath()], {
+    env: {} as NodeJS.ProcessEnv,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  })
+  return {
+    input: child.stdout,
+    output: child.stdin,
+    close() {
+      child.stdin.destroy()
+      child.kill('SIGKILL')
+    },
+    onClose(callback) {
+      child.on('error', () => callback('subprocess_error'))
+      child.stdin.on('error', () => callback('subprocess_stdin_error'))
+      child.once('exit', (code, signal) => callback(`child_exit_${code ?? signal ?? 'unknown'}`))
+    },
+  }
 }
 
 async function proxyScriptHttpRequest(

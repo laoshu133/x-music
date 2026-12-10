@@ -1,101 +1,90 @@
 import { db } from '@/lib/db'
 import type { MusicInfo } from '@/lib/types'
+import { rankPlatformSongs } from './desktop-match'
+import { desktopSearchSources, searchPlatformSongs, type PlatformSong, type SearchSource } from './platform-search'
 
 export interface MusicUrlCandidate {
   source: string
   musicId: string
-  confidence?: number
-  matchedBy?: 'source-id' | 'cache' | 'lookup'
-  raw?: unknown
-}
-
-export interface ResolveMusicIdsLookupInput {
-  musicInfo: MusicInfo
-  sources: string[]
-}
-
-export interface ResolveMusicIdsOptions {
-  sourceOrder: string[]
-  lookup?: (input: ResolveMusicIdsLookupInput) => Promise<MusicUrlCandidate[]>
-  now?: Date
+  matchedBy: 'source-id' | 'cache' | 'lookup'
+  platformSong?: PlatformSong
 }
 
 interface CandidateCacheRecord {
-  version: 1
-  source: string
-  songmid: string
-  candidates: MusicUrlCandidate[]
-  lookupAttemptedAt?: string
-  lookupError?: string
-  expiresAt: string
+  version: 2
+  sources: SearchSource[]
+  metadata: string
+  songs: PlatformSong[]
+  expiresAt: number
 }
 
 const CACHE_PREFIX = 'music-url.candidates.'
 const SUCCESS_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const MISS_TTL_MS = 24 * 60 * 60 * 1000
-const inflightLookups = new Map<string, Promise<MusicUrlCandidate[]>>()
+const PARTIAL_TTL_MS = 60_000
+const inflightLookups = new Map<string, Promise<PlatformSong[]>>()
 
-export async function resolveMusicIds(
-  musicInfo: MusicInfo,
-  options: ResolveMusicIdsOptions,
-): Promise<MusicUrlCandidate[]> {
-  const now = options.now ?? new Date()
-  const baseCandidates = candidateMapFromMusicInfo(musicInfo)
-  const cached = readCandidateCache(musicInfo, now)
-  if (cached) mergeCandidates(baseCandidates, cached.candidates, 'cache')
+export async function* musicUrlCandidates(musicInfo: MusicInfo, sourceOrder: string[]): AsyncGenerator<MusicUrlCandidate> {
+  yield { source: musicInfo.source, musicId: musicInfo.songmid, matchedBy: 'source-id' }
 
-  const ordered = orderedCandidates(baseCandidates, options.sourceOrder)
-  if (!options.lookup || !shouldLookupMissingCandidates(musicInfo, options.sourceOrder, ordered, cached, now)) {
-    return ordered
+  const known = new Map<string, MusicUrlCandidate>()
+  collectCandidatesFromUnknown(known, musicInfo.raw)
+  for (const source of sourceOrder) {
+    const candidate = known.get(source)
+    if (candidate && source !== musicInfo.source) yield candidate
   }
 
-  const lookupKey = cacheKey(musicInfo)
-  let lookup = inflightLookups.get(lookupKey)
-  if (!lookup) {
-    lookup = options.lookup({ musicInfo, sources: options.sourceOrder })
-      .then(candidates => candidates.filter(isUsableCandidate))
-      .then(candidates => {
-        writeCandidateCache(musicInfo, mergeCandidateLists(ordered, candidates), now, undefined)
-        return candidates
-      })
-      .catch((error: unknown) => {
-        writeCandidateCache(musicInfo, ordered, now, error instanceof Error ? error.message : String(error))
-        return []
-      })
-      .finally(() => {
-        inflightLookups.delete(lookupKey)
-      })
-    inflightLookups.set(lookupKey, lookup)
+  const sources = sourceOrder.filter((source): source is SearchSource =>
+    desktopSearchSources.some(platform => platform === source) && !known.has(source))
+  if (!sources.length || !musicInfo.name.trim()) return
+
+  const metadata = JSON.stringify([musicInfo.name, musicInfo.singer, musicInfo.albumName, musicInfo.interval])
+  const cached = readCandidateCache(musicInfo, sources, metadata)
+  const songs = cached ?? await lookupCandidates(musicInfo, sources, metadata)
+  for (const song of songs) {
+    yield { source: song.source, musicId: song.musicId, platformSong: song, matchedBy: cached ? 'cache' : 'lookup' }
   }
-
-  const lookedUp = await lookup
-  mergeCandidates(baseCandidates, lookedUp, 'lookup')
-  return orderedCandidates(baseCandidates, options.sourceOrder)
 }
 
-function shouldLookupMissingCandidates(
-  musicInfo: MusicInfo,
-  sourceOrder: string[],
-  current: MusicUrlCandidate[],
-  cached: CandidateCacheRecord | undefined,
-  now: Date,
-): boolean {
-  if (!hasReliableSearchMetadata(musicInfo)) return false
-  const currentSources = new Set(current.map(candidate => candidate.source))
-  if (sourceOrder.every(source => currentSources.has(source))) return false
-  if (!cached) return true
-  return Date.parse(cached.expiresAt) <= now.getTime()
+function readCandidateCache(musicInfo: MusicInfo, sources: SearchSource[], metadata: string): PlatformSong[] | undefined {
+  const row = db.prepare('SELECT value_json AS valueJson FROM app_settings WHERE key = ?')
+    .get(cacheKey(musicInfo)) as { valueJson: string } | undefined
+  if (!row) return undefined
+  try {
+    const cached = JSON.parse(row.valueJson) as CandidateCacheRecord
+    if (cached.version !== 2 || cached.expiresAt <= Date.now() || cached.metadata !== metadata
+      || cached.sources.join() !== sources.join()) return undefined
+    if (Array.isArray(cached.songs)) return cached.songs
+  } catch {
+    return undefined
+  }
 }
 
-function hasReliableSearchMetadata(musicInfo: MusicInfo): boolean {
-  return Boolean(musicInfo.name.trim() && musicInfo.singer.trim() && musicInfo.interval?.trim())
+function lookupCandidates(musicInfo: MusicInfo, sources: SearchSource[], metadata: string): Promise<PlatformSong[]> {
+  const key = JSON.stringify([cacheKey(musicInfo), sources, metadata])
+  const pending = inflightLookups.get(key)
+  if (pending) return pending
+
+  const lookup = searchCandidates(musicInfo, sources, metadata).finally(() => { inflightLookups.delete(key) })
+  inflightLookups.set(key, lookup)
+  return lookup
 }
 
-function candidateMapFromMusicInfo(musicInfo: MusicInfo): Map<string, MusicUrlCandidate> {
-  const map = new Map<string, MusicUrlCandidate>()
-  collectCandidate(map, musicInfo.source, musicInfo.songmid, 'source-id')
-  collectCandidatesFromUnknown(map, musicInfo.raw)
-  return map
+async function searchCandidates(musicInfo: MusicInfo, sources: SearchSource[], metadata: string): Promise<PlatformSong[]> {
+  const keyword = [musicInfo.name.trim(), musicInfo.singer.trim()].filter(Boolean).join(' ')
+  const signal = AbortSignal.timeout(15_000)
+  const results = await Promise.allSettled(sources.map(source => searchPlatformSongs(source, keyword, signal)))
+  const songs = rankPlatformSongs(musicInfo, results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []))
+  const ttl = results.some(result => result.status === 'rejected') ? PARTIAL_TTL_MS : songs.length ? SUCCESS_TTL_MS : MISS_TTL_MS
+  const cached: CandidateCacheRecord = { version: 2, sources, metadata, songs, expiresAt: Date.now() + ttl }
+  db.prepare(`
+    INSERT INTO app_settings (key, value_json, updated_at)
+    VALUES (?, ?, CURRENT_TIMESTAMP)
+    ON CONFLICT(key) DO UPDATE SET
+      value_json = excluded.value_json,
+      updated_at = excluded.updated_at
+  `).run(cacheKey(musicInfo), JSON.stringify(cached))
+  return songs
 }
 
 function collectCandidatesFromUnknown(map: Map<string, MusicUrlCandidate>, value: unknown): void {
@@ -120,7 +109,7 @@ function collectCandidateContainer(map: Map<string, MusicUrlCandidate>, value: u
   }
   for (const [source, id] of Object.entries(record)) {
     if (typeof id === 'string') {
-      collectCandidate(map, source, id, 'source-id')
+      collectCandidate(map, source, id)
     } else {
       collectCandidateItem(map, { source, ...(id && typeof id === 'object' ? id as Record<string, unknown> : {}) })
     }
@@ -137,7 +126,7 @@ function collectCandidateItem(map: Map<string, MusicUrlCandidate>, value: unknow
     ?? nonEmptyString(record.id)
     ?? nonEmptyString(record.mid)
   if (source && musicId) {
-    collectCandidate(map, source, musicId, 'source-id', finiteNumber(record.confidence), value)
+    collectCandidate(map, source, musicId)
   }
 }
 
@@ -145,9 +134,6 @@ function collectCandidate(
   map: Map<string, MusicUrlCandidate>,
   source: string | undefined,
   musicId: string | undefined,
-  matchedBy: MusicUrlCandidate['matchedBy'],
-  confidence?: number,
-  raw?: unknown,
 ): void {
   const normalizedSource = source?.trim()
   const normalizedMusicId = musicId?.trim()
@@ -155,90 +141,14 @@ function collectCandidate(
   map.set(normalizedSource, {
     source: normalizedSource,
     musicId: normalizedMusicId,
-    matchedBy,
-    confidence,
-    raw,
+    matchedBy: 'source-id',
   })
-}
-
-function mergeCandidates(
-  map: Map<string, MusicUrlCandidate>,
-  candidates: MusicUrlCandidate[],
-  matchedBy: MusicUrlCandidate['matchedBy'],
-): void {
-  for (const candidate of candidates) {
-    collectCandidate(map, candidate.source, candidate.musicId, candidate.matchedBy ?? matchedBy, candidate.confidence, candidate.raw)
-  }
-}
-
-function orderedCandidates(map: Map<string, MusicUrlCandidate>, sourceOrder: string[]): MusicUrlCandidate[] {
-  return sourceOrder
-    .map(source => map.get(source))
-    .filter((candidate): candidate is MusicUrlCandidate => Boolean(candidate))
-}
-
-function mergeCandidateLists(primary: MusicUrlCandidate[], secondary: MusicUrlCandidate[]): MusicUrlCandidate[] {
-  const map = new Map<string, MusicUrlCandidate>()
-  for (const candidate of [...primary, ...secondary]) {
-    if (isUsableCandidate(candidate) && !map.has(candidate.source)) map.set(candidate.source, candidate)
-  }
-  return [...map.values()]
-}
-
-function readCandidateCache(musicInfo: MusicInfo, now: Date): CandidateCacheRecord | undefined {
-  const row = db.prepare('SELECT value_json AS valueJson FROM app_settings WHERE key = ?').get(cacheKey(musicInfo)) as { valueJson?: string } | undefined
-  if (!row?.valueJson) return undefined
-  try {
-    const parsed = JSON.parse(row.valueJson) as CandidateCacheRecord
-    if (parsed.version !== 1 || parsed.source !== musicInfo.source || parsed.songmid !== musicInfo.songmid) return undefined
-    if (!Array.isArray(parsed.candidates)) return undefined
-    if (Date.parse(parsed.expiresAt) <= now.getTime()) return parsed
-    return parsed
-  } catch {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(cacheKey(musicInfo))
-    return undefined
-  }
-}
-
-function writeCandidateCache(
-  musicInfo: MusicInfo,
-  candidates: MusicUrlCandidate[],
-  now: Date,
-  lookupError?: string,
-): void {
-  const usableCandidates = candidates.filter(isUsableCandidate)
-  const hasLookupCandidate = usableCandidates.some(candidate => candidate.source !== musicInfo.source)
-  const ttl = lookupError || !hasLookupCandidate ? MISS_TTL_MS : SUCCESS_TTL_MS
-  const record: CandidateCacheRecord = {
-    version: 1,
-    source: musicInfo.source,
-    songmid: musicInfo.songmid,
-    candidates: usableCandidates,
-    lookupAttemptedAt: now.toISOString(),
-    lookupError,
-    expiresAt: new Date(now.getTime() + ttl).toISOString(),
-  }
-  db.prepare(`
-    INSERT INTO app_settings (key, value_json, updated_at)
-    VALUES (?, ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(key) DO UPDATE SET
-      value_json = excluded.value_json,
-      updated_at = excluded.updated_at
-  `).run(cacheKey(musicInfo), JSON.stringify(record))
 }
 
 function cacheKey(musicInfo: Pick<MusicInfo, 'source' | 'songmid'>): string {
   return `${CACHE_PREFIX}${musicInfo.source}.${musicInfo.songmid}`
 }
 
-function isUsableCandidate(candidate: MusicUrlCandidate): boolean {
-  return Boolean(candidate.source?.trim() && candidate.musicId?.trim())
-}
-
 function nonEmptyString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined
-}
-
-function finiteNumber(value: unknown): number | undefined {
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
 }

@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createServer } from 'node:net'
 import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { tmpdir } from 'node:os'
 import test from 'node:test'
-import { ensureTrack, upsertTrackFileStatus } from '@/lib/cache/store'
+import { ensureTrack, getPlayableTrackFile, upsertTrackFileStatus } from '@/lib/cache/store'
+import { archiveTrack } from '@/lib/archive/track'
 import { db } from '@/lib/db'
 import { MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl, resolveMusicUrlWithFallback } from '@/lib/music-url/resolve'
 import { shutdownLxScriptRunner } from '@/lib/music-url/script-runner'
@@ -32,7 +37,7 @@ test.afterEach(() => {
   console.error = originalConsoleError
   delete process.env.LX_MUSIC_SOURCE_SCRIPT
   delete process.env.LX_MUSIC_SOURCE_ORDER
-  delete process.env.LX_MUSIC_ID_LOOKUP_ENABLED
+  delete process.env.LX_SCRIPT_RUNNER_SOCKET
   delete process.env.X_MUSIC_MUSIC_URL_LOGS
   db.prepare("DELETE FROM app_settings WHERE key LIKE 'music-url.candidates.%'").run()
 })
@@ -133,7 +138,9 @@ test('resolveMusicUrl tries platform candidates horizontally before lowering qua
     },
   }
 
-  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const empty = emptyPlatformSearch(new URL(String(url)).hostname)
+    if (empty) return empty
     const body = JSON.parse(String(init?.body ?? '{}')) as { source?: string; musicId?: string; quality?: string }
     requests.push(body)
     if (body.source === 'kw' && body.quality === 'flac') {
@@ -165,7 +172,9 @@ test('resolveMusicUrlWithFallback lowers quality only after each platform candid
     raw: { sourceIds: { kw: 'KW_TEST' } },
   }
 
-  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const empty = emptyPlatformSearch(new URL(String(url)).hostname)
+    if (empty) return empty
     const body = JSON.parse(String(init?.body ?? '{}')) as { source?: string; musicId?: string; quality?: string }
     requests.push(body)
     if (body.source === 'tx' && body.quality === '320k') {
@@ -188,101 +197,90 @@ test('resolveMusicUrlWithFallback lowers quality only after each platform candid
   }
 })
 
-test('resolveMusicUrl resolves and caches cross-platform music ids once', async () => {
-  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=secret-key'
-  process.env.LX_MUSIC_SOURCE_ORDER = 'tx,kw'
-  process.env.LX_MUSIC_ID_LOOKUP_ENABLED = 'true'
-  const songmid = `CACHE_${Date.now()}`
-  const lookupSong: MusicInfo = {
-    source: 'tx',
-    songmid,
-    name: 'Cached Match',
-    singer: 'Match Singer',
-    albumName: 'Match Album',
-    interval: '03:30',
-  }
-  const requests: Array<{ path: string; body: Record<string, unknown> }> = []
+function emptyPlatformSearch(host: string): Response | undefined {
+  if (host === 'search.kuwo.cn') return Response.json({ TOTAL: '0' })
+  if (host === 'songsearch.kugou.com') return Response.json({ error_code: 0, data: { lists: [] } })
+  if (host === 'interface.music.163.com') return Response.json({ code: 200, data: { resources: [] } })
+  if (host === 'jadeite.migu.cn') return Response.json({ code: '000000' })
+}
 
+test('resolveMusicUrl searches only after QQ fails and reuses the ranked results across qualities', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=secret-key'
+  const lookupSong: MusicInfo = { ...song, albumName: 'Match Album', interval: '03:30' }
+  const requests: string[] = []
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const requestUrl = new URL(String(url))
-    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
-    requests.push({ path: requestUrl.pathname, body })
-    if (requestUrl.pathname === '/music/search') {
+    if (requestUrl.hostname === 'search.kuwo.cn') {
+      requests.push('search:kw')
+      assert.equal(requestUrl.searchParams.get('all'), 'Test Song Test Singer')
+      assert.equal(requestUrl.searchParams.get('rn'), '25')
       return Response.json({
-        code: 200,
-        data: [
+        abslist: [
+          { MUSICRID: 'MUSIC_live', SONGNAME: 'Test Song (Live)', ARTIST: 'Test Singer', DURATION: '210' },
+          { MUSICRID: 'MUSIC_too-long', SONGNAME: 'Test Song', ARTIST: 'Test Singer', DURATION: '216' },
           {
-            source: 'kw',
-            musicId: 'KW_CACHE_MATCH',
-            name: 'Cached Match',
-            singer: 'Match Singer',
-            albumName: 'Match Album',
-            interval: '03:30',
+            MUSICRID: 'MUSIC_123456', SONGNAME: 'Test Song', ARTIST: 'Test Singer', ALBUM: 'Match Album',
+            DURATION: '209', N_MINFO: 'level:super,bitrate:320,format:mp3,size:5M;level:lossless,bitrate:2000,format:flac,size:32M',
           },
         ],
       })
     }
-    if (body.source === 'kw') return Response.json({ code: 200, data: { url: 'https://cdn.example/kw-cache.flac' } })
-    return Response.json({ code: 500, message: '未获取到URL' })
+    if (requestUrl.hostname === 'songsearch.kugou.com') {
+      requests.push('search:kg')
+      return Response.json({ error_code: 0, data: { lists: [{
+        Audioid: 654321, OriSongName: 'Test Song', Singers: [{ name: 'Test Singer' }], Duration: 210,
+        HQFileSize: 10, HQFileHash: 'HQ_HASH', SQFileSize: 20, SQFileHash: 'SQ_HASH',
+      }] } })
+    }
+    const empty = emptyPlatformSearch(requestUrl.hostname)
+    if (empty) {
+      requests.push('search:' + requestUrl.hostname)
+      return empty
+    }
+    assert.equal(requestUrl.pathname, '/music/url')
+    const { source, musicId, quality } = JSON.parse(String(init?.body))
+    requests.push(`${source}:${musicId}:${quality}`)
+    if (source === 'tx') return Response.json({ code: 500, message: '未获取到URL' })
+    if (source === 'kg' && quality === '320k') return Response.json({ code: 500, message: '未获取到URL' })
+    return Response.json({ url: 'https://cdn.example/' + musicId })
   }) as typeof fetch
 
-  try {
-    const first = await resolveMusicUrl(lookupSong, 'flac')
-    const second = await resolveMusicUrl(lookupSong, '320k')
-
-    assert.equal(first.upstreamSource, 'kw')
-    assert.equal(second.upstreamSource, 'kw')
-    assert.equal(requests.filter(request => request.path === '/music/search').length, 1)
-    assert.deepEqual(
-      requests
-        .filter(request => request.path === '/music/url')
-        .map(request => ({ source: request.body.source, musicId: request.body.musicId, quality: request.body.quality })),
-      [
-        { source: 'tx', musicId: songmid, quality: 'flac' },
-        { source: 'kw', musicId: 'KW_CACHE_MATCH', quality: 'flac' },
-        { source: 'tx', musicId: songmid, quality: '320k' },
-        { source: 'kw', musicId: 'KW_CACHE_MATCH', quality: '320k' },
-      ],
-    )
-  } finally {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`music-url.candidates.tx.${songmid}`)
-    delete process.env.LX_MUSIC_SOURCE_ORDER
-    delete process.env.LX_MUSIC_ID_LOOKUP_ENABLED
-  }
+  const first = await resolveMusicUrl(lookupSong, 'flac')
+  const second = await resolveMusicUrl(lookupSong, '320k')
+  assert.equal(first.upstreamMusicId, '654321')
+  assert.equal(second.upstreamMusicId, '123456')
+  assert.deepEqual(requests, [
+    'tx:001TEST:flac', 'search:kw', 'search:kg', 'search:interface.music.163.com', 'search:jadeite.migu.cn',
+    'kg:654321:flac', 'tx:001TEST:320k', 'kg:654321:320k', 'kw:123456:320k',
+  ])
 })
 
-test('resolveMusicUrl caches missing cross-platform lookup to avoid repeated search calls', async () => {
+test('resolveMusicUrl ignores old provider search misses and deduplicates and caches platform search', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=secret-key'
-  process.env.LX_MUSIC_SOURCE_ORDER = 'tx,kw'
-  process.env.LX_MUSIC_ID_LOOKUP_ENABLED = 'true'
-  const songmid = `MISS_${Date.now()}`
-  const lookupSong: MusicInfo = {
-    source: 'tx',
-    songmid,
-    name: 'Missing Match',
-    singer: 'Missing Singer',
-    interval: '04:00',
-  }
-  const requests: string[] = []
-
+  const lookupSong: MusicInfo = { ...song, songmid: 'MISS', interval: '04:00' }
+  db.prepare('INSERT INTO app_settings (key, value_json, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)')
+    .run('music-url.candidates.tx.MISS', JSON.stringify({ version: 1, candidates: [], expiresAt: '2099-01-01T00:00:00Z' }))
+  let searches = 0
+  let resolveRequests = 0
   globalThis.fetch = (async (url: string | URL | Request) => {
     const requestUrl = new URL(String(url))
-    requests.push(requestUrl.pathname)
-    if (requestUrl.pathname === '/music/search') return Response.json({ code: 200, data: [] })
+    const empty = emptyPlatformSearch(requestUrl.hostname)
+    if (empty) {
+      searches += 1
+      return empty
+    }
+    assert.equal(requestUrl.pathname, '/music/url')
+    resolveRequests += 1
     return Response.json({ code: 500, message: '未获取到URL' })
   }) as typeof fetch
 
-  try {
-    await assert.rejects(() => resolveMusicUrl(lookupSong, 'flac'), MusicUrlResolveError)
-    await assert.rejects(() => resolveMusicUrl(lookupSong, '320k'), MusicUrlResolveError)
-
-    assert.equal(requests.filter(path => path === '/music/search').length, 1)
-    assert.equal(requests.filter(path => path === '/music/url').length, 2)
-  } finally {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`music-url.candidates.tx.${songmid}`)
-    delete process.env.LX_MUSIC_SOURCE_ORDER
-    delete process.env.LX_MUSIC_ID_LOOKUP_ENABLED
-  }
+  await Promise.all([
+    assert.rejects(resolveMusicUrl(lookupSong, 'flac'), MusicUrlResolveError),
+    assert.rejects(resolveMusicUrl(lookupSong, '320k'), MusicUrlResolveError),
+  ])
+  await assert.rejects(resolveMusicUrl(lookupSong, '128k'), MusicUrlResolveError)
+  assert.equal(searches, 4)
+  assert.equal(resolveRequests, 3)
 })
 
 test('resolveMusicUrl logs failed platform attempts but not successful lookups', async () => {
@@ -442,17 +440,25 @@ test('resolveMusicUrl falls back to isolated script runner on 410 and shares one
     const API_URL = "https://script-410.example";
     const API_KEY = "secret-key";
     const MUSIC_QUALITY = { tx: ["128k", "320k", "flac"] };
+    if (["process", "require", "__dirname", "Deno", "Bun"].some(name => typeof globalThis[name] !== "undefined")) {
+      throw new Error("Unexpected host global");
+    }
     let sessionToken = null;
-    lx.on(lx.EVENT_NAMES.request, ({ source, info }) => new Promise((resolve, reject) => {
-      lx.request("https://script-410.example/lx/url", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: { sessionToken, source, songmid: info.musicInfo.songmid, quality: info.type },
-      }, (err, resp, body) => {
-        if (err || !body?.url) return reject(new Error(body?.message || "未获取到URL"));
-        resolve(body.url);
+    lx.on(lx.EVENT_NAMES.request, function ({ source, action, info }) {
+      if (this !== lx || action !== "musicUrl") throw new Error("Invalid music URL callback");
+      return new Promise((resolve, reject) => {
+        lx.request("https://script-410.example/lx/url", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: { sessionToken, source, songmid: info.musicInfo.songmid, quality: info.type },
+        }, function (err, resp, body) {
+          if (err || this !== lx || resp.statusCode !== 200 || resp.body !== body || !body?.url) {
+            return reject(new Error(body?.message || "未获取到URL"));
+          }
+          resolve(body.url);
+        });
       });
-    }));
+    });
     lx.request("https://script-410.example/lx/init", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -502,11 +508,70 @@ test('resolveMusicUrl falls back to isolated script runner on 410 and shares one
   assert.equal(paths.filter(path => path === '/music/url').length <= 2, true)
 })
 
+test('a missing direct endpoint uses the configured Obscura socket and secures QQ CDN URLs', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'lx-'))
+  const socketPath = join(directory, 'lx.sock')
+  const script = 'const API_URL = "https://script-socket.example"; const API_KEY = "stub";'
+  const paths: string[] = []
+  const received: string[] = []
+  const server = createServer(socket => {
+    const input = createInterface({ input: socket })
+    const send = (packet: unknown) => socket.write(JSON.stringify(packet) + '\n')
+    input.on('line', line => {
+      const packet = JSON.parse(line)
+      received.push(packet.kind)
+      if (packet.kind === 'init') {
+        assert.equal(packet.script, script)
+        send({ kind: 'inited', sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } })
+      }
+      if (packet.kind === 'resolve') {
+        send({ kind: 'http_request', id: packet.reqId, url: 'https://script-socket.example/lx/url',
+          method: 'POST', headers: { 'user-agent': 'LX Desktop' } })
+      }
+      if (packet.kind === 'http_response') {
+        assert.equal(packet.status, 200)
+        send({ kind: 'resolve_result', reqId: packet.id, ok: true,
+          url: `http://wx.music.tc.qq.com/${packet.id}.mp3?token=fixture` })
+      }
+    })
+  })
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-socket.example/script/lxmusic?key=stub'
+    process.env.LX_SCRIPT_RUNNER_SOCKET = socketPath
+    globalThis.fetch = (async (url: string | URL | Request, options?: RequestInit) => {
+      const path = new URL(String(url)).pathname
+      paths.push(path)
+      if (path === '/script/lxmusic') return new Response(script)
+      if (path === '/music/url') return new Response('Endpoint missing', { status: 404 })
+      assert.equal(path, '/lx/url')
+      assert.equal(new Headers(options?.headers).get('user-agent'), 'LX Desktop')
+      return Response.json({ ok: true })
+    }) as typeof fetch
+
+    const first = await resolveMusicUrl(song, '320k')
+    const second = await resolveMusicUrl({ ...song, songmid: '002SOCKET' }, '320k')
+    assert.equal(first.url, 'https://wx.music.tc.qq.com/1.mp3?token=fixture')
+    assert.equal(second.url, 'https://wx.music.tc.qq.com/2.mp3?token=fixture')
+    assert.deepEqual(received, ['init', 'resolve', 'http_response', 'resolve', 'http_response'])
+    assert.deepEqual(paths, ['/script/lxmusic', '/music/url', '/lx/url', '/lx/url'])
+  } finally {
+    shutdownLxScriptRunner()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
 test('LX purchase notice is rejected for playback and cools down the source', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://provider-notice.example/music/url?key=example'
   const noticeUrl = 'https://cdn-img.gitcode.com/db/ee/d36b953eeef28a05c5086233ca7dbf7af1bfdf9bbbf1d9cc69789f79d619c9bd.mp3'
   let requests = 0
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (url: string | URL | Request) => {
+    const empty = emptyPlatformSearch(new URL(String(url)).hostname)
+    if (empty) return empty
     requests++
     return Response.json({ data: { url: noticeUrl } })
   }) as typeof fetch
@@ -514,6 +579,43 @@ test('LX purchase notice is rejected for playback and cools down the source', as
   await assert.rejects(resolveMusicUrlWithFallback(song, '320k'), /provider returned a purchase notice/)
   await assert.rejects(resolveMusicUrl({ ...song, songmid: '002TEST' }, '128k'), /provider returned a purchase notice/)
   assert.equal(requests, 1)
+})
+
+test('playback and archive can use a matching alternative after QQ returns a purchase notice', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://alternate-after-notice.example/music/url?key=example'
+  const notice = 'https://cdn-img.gitcode.com/db/ee/d36b953eeef28a05c5086233ca7dbf7af1bfdf9bbbf1d9cc69789f79d619c9bd.mp3'
+  const audio = 'https://cdn.example/123456.mp3'
+  const input: MusicInfo = { ...song, songmid: 'ALTERNATE_NOTICE', types: [{ type: '320k' }] }
+  const attempts: string[] = []
+  globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    const requestUrl = new URL(String(url))
+    if (requestUrl.hostname === 'search.kuwo.cn') {
+      return Response.json({ abslist: [{
+        MUSICRID: 'MUSIC_123456', SONGNAME: input.name, ARTIST: input.singer,
+        N_MINFO: 'level:super,bitrate:320,format:mp3,size:5M',
+      }] })
+    }
+    const empty = emptyPlatformSearch(requestUrl.hostname)
+    if (empty) return empty
+    if (requestUrl.href === audio) {
+      return new Response('mock track data', { headers: { 'content-type': 'audio/mpeg' } })
+    }
+    assert.equal(requestUrl.pathname, '/music/url')
+    const { source, musicId } = JSON.parse(String(init?.body))
+    attempts.push(`${source}:${musicId}`)
+    return Response.json({ url: source === 'tx' ? notice : audio })
+  }) as typeof fetch
+
+  const response = await playGET(new Request(`http://local/api/play?${new URLSearchParams({
+    source: input.source, songmid: input.songmid, name: input.name, singer: input.singer, quality: '320k',
+  })}`, { headers: { range: 'bytes=65536-' } }))
+  assert.equal(response.status, 302)
+  assert.equal(response.headers.get('location'), audio)
+  await archiveTrack({ source: 'tx', songmid: input.songmid, musicInfo: input, preferredQuality: '320k', reason: 'manual' })
+  const file = getPlayableTrackFile('tx', input.songmid, '320k')
+  assert.ok(file?.rawPath)
+  assert.equal(readFileSync(file.rawPath, 'utf8'), 'mock track data')
+  assert.deepEqual(attempts, ['tx:ALTERNATE_NOTICE', 'kw:123456', 'kw:123456'])
 })
 
 test('isolated script runner blocks disallowed origins and rebuilds session once after failure', async () => {

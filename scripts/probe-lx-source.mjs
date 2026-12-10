@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process'
 import { constants, createCipheriv, createHash, publicEncrypt, randomBytes } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs, promisify } from 'node:util'
@@ -15,6 +18,30 @@ const knownPayloadFields = new Set(['code', 'data', 'msg', 'message', 'success',
   'token', 'session', 'sessionId', 'timestamp', 'version', 'source', 'musicId', 'quality',
   'expires', 'expiresAt', 'expireAt', 'expiresIn', 'ttl', 'ekey'])
 const safeResponseHeaders = ['content-type', 'cache-control', 'content-length', 'date', 'etag']
+const electronFixture = `
+  if (!(document instanceof Document) || !Object.isFrozen(lx) || !Object.isFrozen(lx.EVENT_NAMES)
+      || [typeof process, typeof require, typeof Buffer].some(value => value !== 'undefined')
+      || typeof crypto.getRandomValues !== 'function' || typeof TextEncoder !== 'function') {
+    throw new Error('Renderer fixture failed')
+  }
+  lx.on('request', async ({ info }) => {
+    const data = lx.utils.buffer.from(info.musicInfo.songmid)
+    const compressed = await lx.utils.zlib.deflate(data)
+    if (lx.utils.buffer.bufToString(await lx.utils.zlib.inflate(compressed), 'utf8') !== info.musicInfo.songmid) {
+      throw new Error('Buffer fixture failed')
+    }
+    return new Promise((resolve, reject) => {
+      lx.request('https://fixture.invalid/lx/url', { method: 'POST', body: { id: info.musicInfo.songmid } }, (error, response, body) => {
+        if (error || response.statusCode !== 200 || lx.utils.crypto.randomBytes(4).length !== 4
+            || lx.utils.crypto.md5('test') !== '098f6bcd4621d373cade4e832627b4f6') {
+          return reject(new Error('Bridge fixture failed'))
+        }
+        resolve(body.url)
+      })
+    })
+  })
+  lx.send('inited', { sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } })
+`
 
 const writeJson = (stream, value) => stream.write(JSON.stringify(value) + '\n')
 const log = (event, details = {}) => writeJson(process.stdout, { ts: new Date().toISOString(), event, ...details })
@@ -39,7 +66,10 @@ async function probe() {
     'idle-ms': { type: 'string', default: '0' },
     'between-ms': { type: 'string', default: '0' },
     'image': { type: 'string', default: defaultImage },
-    'media-host': { type: 'string' },
+    'electron-bin': { type: 'string' },
+    'electron-fixture': { type: 'boolean' },
+    'media-host': { type: 'string', multiple: true },
+    'allow-http-media': { type: 'boolean' },
     'verify-tracks': { type: 'boolean' },
     'compare-ua': { type: 'string' },
     'trace': { type: 'boolean', default: false },
@@ -50,11 +80,20 @@ async function probe() {
     process.stdout.write(
       'node --env-file=.env scripts/probe-lx-source.mjs --songmid MID [--songmid MID] [--song-id ID] [--quality 320k] [--repeat COUNT] [--idle-ms MS] [--between-ms MS] [--media-host HOST] [--image IMAGE] [--compare-ua init|url] [--trace]\n'
       + 'Add --verify-tracks with at least two distinct MIDs and an expected music CDN in --media-host.\n'
+      + 'Use --electron-bin PATH for a native Chromium renderer with the same HTTP relay.\n'
+      + 'Use --electron-bin PATH --electron-fixture for the offline bridge check.\n'
+      + 'Repeat --media-host for multiple expected CDNs. Use --allow-http-media to check these hosts over HTTP.\n'
       + 'node --env-file=.env scripts/probe-lx-source.mjs --server-init\n',
     )
     return
   }
-  const source = httpsUrl(process.env.LX_MUSIC_SOURCE_SCRIPT)
+  const fixture = options['electron-fixture']
+  if (fixture && (!options['electron-bin'] || options['server-init'] || options['compare-ua'] || options['media-host'])) {
+    log('probe_failed', { reason: 'invalid_fixture_options' })
+    process.exitCode = 1
+    return
+  }
+  const source = fixture ? new URL('https://fixture.invalid/script/lxmusic') : httpsUrl(process.env.LX_MUSIC_SOURCE_SCRIPT)
   if (!source) {
     log('probe_failed', { reason: 'missing_or_invalid_LX_MUSIC_SOURCE_SCRIPT' })
     process.exitCode = 1
@@ -65,13 +104,14 @@ async function probe() {
     return
   }
 
-  const songmids = options.songmid ?? []
+  const songmids = options.songmid ?? (fixture ? ['FIXTURETRACK01', 'FIXTURETRACK02'] : [])
   const repeat = options.repeat === undefined ? songmids.length : Number(options.repeat)
   const idleMs = Number(options['idle-ms'])
   const betweenMs = Number(options['between-ms'])
   const trace = Boolean(options.trace)
   const compareUa = userAgentChecks.get(options['compare-ua'])
   const verifyTracks = options['verify-tracks']
+  const mediaHosts = options['media-host'] ?? []
   if (!Number.isInteger(repeat) || repeat < songmids.length || repeat > 6
       || !Number.isInteger(idleMs) || idleMs < 0 || idleMs > 120_000
       || !Number.isInteger(betweenMs) || betweenMs < 0 || betweenMs > 120_000
@@ -79,35 +119,39 @@ async function probe() {
       || (options['song-id'] && songmids.length !== 1)
       || (options['song-id'] && !/^[1-9]\d{0,11}$/.test(options['song-id']))
       || (options['compare-ua'] && !compareUa)
-      || (verifyTracks && (new Set(songmids).size < 2 || !options['media-host']))
+      || (verifyTracks && (new Set(songmids).size < 2 || !mediaHosts.length))
+      || (options['allow-http-media'] && !mediaHosts.length)
       || !['128k', '320k', 'flac', 'flac24bit'].includes(options.quality)) {
     log('probe_failed', { reason: 'invalid_sample', hint: 'Run with --help for arguments.' })
     process.exitCode = 1
     return
   }
 
-  const download = await fetch(source, { redirect: 'error', signal: AbortSignal.timeout(6_000) })
-  log('script_download', {
-    origin: source.origin,
-    status: download.status,
-    contentType: download.headers.get('content-type')?.split(';', 1)[0],
+  const script = fixture ? Buffer.from(electronFixture) : await downloadSource(source)
+  log('script_fingerprint', {
+    bytes: script.length,
+    fingerprint: createHash('sha256').update(script).digest('hex').slice(0, 16),
   })
-  if (!download.ok) throw new Error('Source download failed')
-  const script = await readBoundedBody(download)
   const { isKnownProviderNotice } = await import('../src/lib/music-url/provider-notice.ts')
   const timeoutSec = Math.min(180, Math.ceil((idleMs + betweenMs * Math.max(0, repeat - 1)) / 1000) + 30)
-  const container = spawn('docker', [
+  const electronProfile = options['electron-bin'] ? await mkdtemp(join(tmpdir(), 'xmusic-electron-')) : undefined
+  const runner = electronProfile ? spawn(resolve(options['electron-bin']), [
+    fileURLToPath(new URL('./lx-electron-probe/main.cjs', import.meta.url)),
+    '--user-data-dir=' + electronProfile,
+  ], { stdio: ['pipe', 'pipe', 'ignore'], env: {} }) : spawn('docker', [
     'run', '--rm', '-i', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges', '--user', '65534:65534', '--pids-limit', '32', '--memory', '256m',
     '--mount', 'type=bind,src=' + fileURLToPath(import.meta.url) + ',dst=/probe.mjs,readonly',
     '--entrypoint', 'timeout', '--', options.image, `${timeoutSec}s`, 'node', '/probe.mjs', '--runner',
   ], { stdio: ['pipe', 'pipe', 'ignore'] })
   const exit = new Promise(resolve => {
-    container.once('error', () => resolve(1))
-    container.once('close', resolve)
+    runner.once('error', () => resolve(1))
+    runner.once('close', resolve)
   })
-  container.stdin.on('error', () => {})
-  writeJson(container.stdin, {
+  const stop = setTimeout(() => runner.kill('SIGKILL'), timeoutSec * 1000)
+  stop.unref()
+  runner.stdin.on('error', () => {})
+  writeJson(runner.stdin, {
     script: script.toString('utf8'),
     quality: options.quality,
     repeat,
@@ -129,77 +173,111 @@ async function probe() {
   const mediaOwners = new Map()
   const contentOwners = new Map()
 
-  for await (const line of createInterface({ input: container.stdout })) {
-    const packet = JSON.parse(line)
-    if (packet.kind === 'request') {
-      requests++
-      await forwardRequest(packet, source.origin, compareUa, requests, phase, container.stdin)
-    } else if (packet.kind === 'init') {
-      phase = 'ready'
-      log('source_ready', {
-        supported: packet.supported === true,
-        quality: options.quality,
-        sources: packet.sources,
-      })
-    } else if (packet.kind === 'lx_event') {
-      if (trace || packet.name === 'updateAlert' || packet.name === 'script_error') {
-        log('lx_event', { name: packet.name, details: packet.details })
-      }
-    } else if (packet.kind === 'lx_timer') {
-      if (trace) log('lx_timer', { api: packet.api, delayMs: packet.delayMs })
-    } else if (packet.kind === 'lx_util') {
-      utilSummary.set(packet.op, (utilSummary.get(packet.op) ?? 0) + 1)
-      if (trace) log('lx_util', { op: packet.op, meta: packet.meta })
-    } else if (packet.kind === 'resolve_start') {
-      phase = 'resolve'
-      log('resolve_start', { attempt: packet.attempt })
-    } else if (packet.kind === 'result') {
-      const media = httpsUrl(packet.url)
-      const notice = media && isKnownProviderNotice(media)
-      log('music_url', {
-        attempt: packet.attempt,
-        ok: Boolean(media && !notice),
-        cdnHost: media?.hostname,
-        reason: notice ? 'provider_purchase_notice' : media ? undefined : (packet.error ?? 'source_rejected_request'),
-      })
-      let passed = Boolean(media && !notice)
-      if (media && !notice && options['media-host']) {
-        if (media.hostname === options['media-host']) {
-          const initial = await checkMedia(media, 0)
-          const later = await checkMedia(media, 65_536)
-          passed = Boolean(initial && later)
-          if (verifyTracks && initial && later) {
-            const songmid = songmids[(packet.attempt - 1) % songmids.length]
-            const mediaKey = media.origin + media.pathname
-            const contentKey = initial + ':' + later
-            const urlOwner = mediaOwners.get(mediaKey)
-            const contentOwner = contentOwners.get(contentKey)
-            if ((urlOwner && urlOwner !== songmid) || (contentOwner && contentOwner !== songmid)) {
-              passed = false
-              log('media_rejected', { attempt: packet.attempt, reason: 'same_media_for_different_tracks' })
-            }
-            if (!urlOwner) mediaOwners.set(mediaKey, songmid)
-            if (!contentOwner) contentOwners.set(contentKey, songmid)
+  try {
+    for await (const line of createInterface({ input: runner.stdout })) {
+      const packet = JSON.parse(line)
+      if (packet.kind === 'request') {
+        requests++
+        if (fixture) {
+          const id = packet.data?.id
+          if (packet.url === 'https://fixture.invalid/lx/url' && packet.method === 'POST' && songmids.includes(id)) {
+            const raw = Buffer.from(JSON.stringify({ url: 'https://fixture.invalid/' + id + '.mp3' })).toString('base64')
+            writeJson(runner.stdin, { id: packet.id, status: 200, statusText: 'OK', raw, headers: {} })
+          } else {
+            writeJson(runner.stdin, { id: packet.id, failed: true })
           }
         } else {
-          passed = false
-          log('media_skipped', { reason: 'host_mismatch' })
+          await forwardRequest(packet, source.origin, compareUa, requests, phase, runner.stdin)
         }
-      }
-      if (passed) succeeded++
-      if (++completed >= repeat) {
-        if (trace && utilSummary.size > 0) {
-          log('lx_util_summary', Object.fromEntries(utilSummary))
+      } else if (packet.kind === 'init') {
+        phase = 'ready'
+        log('source_ready', {
+          supported: packet.supported === true,
+          quality: options.quality,
+          sources: packet.sources,
+        })
+      } else if (packet.kind === 'lx_event') {
+        if (trace || packet.name === 'updateAlert' || packet.name === 'script_error') {
+          log('lx_event', { name: packet.name, details: packet.details })
         }
-        container.stdin.end()
+      } else if (packet.kind === 'lx_timer') {
+        if (trace) log('lx_timer', { api: packet.api, delayMs: packet.delayMs })
+      } else if (packet.kind === 'lx_util') {
+        utilSummary.set(packet.op, (utilSummary.get(packet.op) ?? 0) + 1)
+        if (trace) log('lx_util', { op: packet.op, meta: packet.meta })
+      } else if (packet.kind === 'resolve_start') {
+        phase = 'resolve'
+        log('resolve_start', { attempt: packet.attempt })
+      } else if (packet.kind === 'result') {
+        const httpMedia = typeof packet.url === 'string' ? URL.parse(packet.url) : null
+        const allowedHttp = options['allow-http-media'] && httpMedia?.protocol === 'http:'
+          && !httpMedia.username && !httpMedia.password && !httpMedia.port && mediaHosts.includes(httpMedia.hostname)
+        const media = httpsUrl(packet.url) ?? (allowedHttp ? httpMedia : undefined)
+        const notice = media && isKnownProviderNotice(media)
+        log('music_url', {
+          attempt: packet.attempt,
+          ok: Boolean(media && !notice),
+          cdnHost: media?.hostname ?? httpMedia?.hostname,
+          scheme: media?.protocol,
+          reason: notice ? 'provider_purchase_notice' : media ? undefined
+            : (packet.error ?? (httpMedia?.protocol === 'http:' ? 'http_media_url' : 'source_rejected_request')),
+        })
+        let passed = Boolean(media && !notice)
+        if (media && !notice && mediaHosts.length) {
+          if (mediaHosts.includes(media.hostname)) {
+            const initial = await checkMedia(media, 0)
+            const later = await checkMedia(media, 65_536)
+            passed = Boolean(initial && later)
+            if (verifyTracks && initial && later) {
+              const songmid = songmids[(packet.attempt - 1) % songmids.length]
+              const mediaKey = media.origin + media.pathname
+              const contentKey = initial + ':' + later
+              const urlOwner = mediaOwners.get(mediaKey)
+              const contentOwner = contentOwners.get(contentKey)
+              if ((urlOwner && urlOwner !== songmid) || (contentOwner && contentOwner !== songmid)) {
+                passed = false
+                log('media_rejected', { attempt: packet.attempt, reason: 'same_media_for_different_tracks' })
+              }
+              if (!urlOwner) mediaOwners.set(mediaKey, songmid)
+              if (!contentOwner) contentOwners.set(contentKey, songmid)
+            }
+          } else {
+            passed = false
+            log('media_skipped', { reason: 'host_mismatch' })
+          }
+        }
+        if (passed) succeeded++
+        if (++completed >= repeat) {
+          if (trace && utilSummary.size > 0) {
+            log('lx_util_summary', Object.fromEntries(utilSummary))
+          }
+          runner.stdin.end()
+        }
       }
     }
+    const status = await exit
+    if (succeeded !== repeat || status !== 0) {
+      log('probe_failed', { reason: status === 0 ? 'music_url_unavailable' : 'isolated_runner_failed', status })
+      process.exitCode = 1
+    }
+  } finally {
+    clearTimeout(stop)
+    runner.stdin.end()
+    if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGKILL')
+    await exit
+    if (electronProfile) await rm(electronProfile, { recursive: true, force: true })
   }
-  const status = await exit
-  if (succeeded !== repeat || status !== 0) {
-    log('probe_failed', { reason: status === 0 ? 'music_url_unavailable' : 'isolated_runner_failed', status })
-    process.exitCode = 1
-  }
+}
+
+async function downloadSource(source) {
+  const download = await fetch(source, { redirect: 'error', signal: AbortSignal.timeout(6_000) })
+  log('script_download', {
+    origin: source.origin,
+    status: download.status,
+    contentType: download.headers.get('content-type')?.split(';', 1)[0],
+  })
+  if (!download.ok) throw new Error('Source download failed')
+  return await readBoundedBody(download)
 }
 
 async function checkServerInit(source) {
@@ -410,6 +488,7 @@ function runSource() {
   input.once('line', first => {
     const { script, quality, samples, repeat, idleMs, betweenMs, trace } = JSON.parse(first)
     let requestHandler
+    let requestHandlerReceiver
     const events = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' }
     const eventNames = Object.values(events)
     const emitEvent = (name, details) => writeJson(process.stdout, { kind: 'lx_event', name, details })
@@ -474,11 +553,15 @@ function runSource() {
         }
         if (name !== events.inited) throw new Error('Unknown event name: ' + name)
         if (isInitedApi) throw new Error('Script is inited')
+        if (!data?.sources || typeof data.sources !== 'object') {
+          throw new Error('Missing required parameter init info')
+        }
         isInitedApi = true
+        requestHandlerReceiver = this
 
-        const sources = {}
-        for (const [key, value] of Object.entries(data?.sources ?? {})) {
-          if (value && typeof value === 'object') {
+        const sources = Object.create(null)
+        for (const [key, value] of Object.entries(data.sources)) {
+          if (value?.type === 'music') {
             sources[key] = {
               type: value.type,
               actions: Array.isArray(value.actions) ? value.actions : [],
@@ -497,8 +580,11 @@ function runSource() {
             writeJson(process.stdout, { kind: 'resolve_start', attempt })
             try {
               const musicInfo = samples[(attempt - 1) % samples.length]
-              const url = supported && requestHandler
-                ? await requestHandler({ source: 'tx', action: 'musicUrl', info: { type: quality, musicInfo } })
+              const result = supported && requestHandler
+                ? await requestHandler.call(requestHandlerReceiver, { source: 'tx', action: 'musicUrl', info: { type: quality, musicInfo } })
+                : undefined
+              const url = typeof result === 'string' && result.length <= 2048 && /^https?:\/\//i.test(result)
+                ? result
                 : undefined
               finish(attempt, url)
             } catch (err) {
@@ -509,7 +595,7 @@ function runSource() {
       },
       request(url, { method = 'GET', timeout, headers, body, form, formData } = {}, callback) {
         const id = ++sequence
-        pending.set(id, callback)
+        pending.set(id, { callback, receiver: this })
         let data = body
         let bodyKind = 'json'
         if (body !== undefined) {
@@ -591,17 +677,18 @@ function runSource() {
 
     input.on('line', line => {
       const packet = JSON.parse(line)
-      const callback = pending.get(packet.id)
+      const request = pending.get(packet.id)
       pending.delete(packet.id)
-      if (!callback) return
+      if (!request) return
+      const { callback, receiver } = request
       if (packet.failed) {
-        callback(new Error('Transport unavailable'), null, null)
+        callback.call(receiver, new Error('Transport unavailable'), null, null)
         return
       }
       const raw = Buffer.from(packet.raw, 'base64')
       let body = raw.toString('utf8')
       try { body = JSON.parse(body) } catch {}
-      callback(null, {
+      callback.call(receiver, null, {
         statusCode: packet.status,
         statusMessage: packet.statusText,
         headers: packet.headers,

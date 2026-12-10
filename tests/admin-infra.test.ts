@@ -5668,7 +5668,8 @@ test('local emby virtual audio GET fetches QQ metadata when cache is missing', a
         if (body.req?.module === 'music.musicasset.PlayRecentlyWrite') {
           return Response.json({ code: 0, req: { code: 0, data: { ret: 0 } } })
         }
-        qqDetailRequests.push(body.songinfo?.param?.song_mid ?? '')
+        if (!body.songinfo) return Response.json({ error: 'unexpected QQ request' }, { status: 500 })
+        qqDetailRequests.push(body.songinfo.param?.song_mid ?? '')
         return Response.json({
           code: 0,
           songinfo: {

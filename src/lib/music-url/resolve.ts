@@ -1,6 +1,7 @@
 import { appConfig } from '@/lib/config'
 import { getEffectiveSettings } from '@/lib/db/settings'
-import { resolveMusicIds, type MusicUrlCandidate, type ResolveMusicIdsLookupInput } from '@/lib/music-url/candidates'
+import { musicUrlCandidates, type MusicUrlCandidate } from '@/lib/music-url/candidates'
+import { desktopSearchSources } from './platform-search'
 import { isLxScriptUrl, readLxSourceConfig } from './source-script'
 import { LxScriptUnavailableError, resolveMusicUrlViaScript } from './script-runner'
 import { isKnownProviderNotice } from './provider-notice'
@@ -34,12 +35,13 @@ interface LxMusicUrlResult {
 interface LxResolvedMusicUrlResult {
   url: string
   ekey?: string
+  viaScriptRunner?: true
 }
 
 const responseUrlKeys = ['url', 'musicUrl', 'location', 'playUrl'] as const
-const defaultSourceOrder = ['tx', 'kw', 'kg', 'wy', 'mg'] as const
-let musicSearchUnsupportedUntil = 0
+const qqHttpsMediaHosts = new Set(['aqqmusic.tc.qq.com', 'wx.music.tc.qq.com'])
 let retiredSource: { setting: string; retryAt: number; error: MusicUrlEndpointGoneError } | undefined
+let purchaseNotices: { setting: string; retryByPlatform: Map<string, number> } | undefined
 let retiredDirectScriptUrl: string | undefined
 
 export class MusicUrlResolveError extends Error {
@@ -60,7 +62,7 @@ export class MusicUrlConfigError extends Error {
 }
 
 export class MusicUrlEndpointGoneError extends Error {
-  constructor(message = 'music-url API returned HTTP 410 (endpoint retired)') {
+  constructor(message = 'music-url API returned HTTP 410 (endpoint retired)', readonly status: 404 | 410 = 410) {
     super(message)
     this.name = 'MusicUrlEndpointGoneError'
   }
@@ -124,17 +126,43 @@ export const resolveMusicUrl = async (
   const config = await readLxSourceConfig(scriptUrl)
   if (!config) throw new MusicUrlConfigError('LX_MUSIC_SOURCE_SCRIPT must provide a valid API URL and key or apiKey')
   const attempts: Array<{ quality: MusicQuality; error: string; source?: string; musicId?: string }> = []
-  const candidates = await musicUrlCandidates(musicInfo)
+  let providerNotice: MusicUrlEndpointGoneError | undefined
   const scriptSource = isLxScriptUrl(scriptUrl)
+  const sourceOrder = configuredSourceOrder().filter(source => !config.qualities || config.qualities.has(source))
 
-  for (const candidate of candidates) {
+  for await (const candidate of musicUrlCandidates(musicInfo, sourceOrder)) {
     if (config.qualities && !config.qualities.get(candidate.source)?.has(quality)) continue
+    if (candidate.platformSong && !candidate.platformSong.qualities.includes(quality)) continue
+    if (purchaseNotices?.setting === scriptUrl
+      && (purchaseNotices.retryByPlatform.get(candidate.source) ?? 0) > Date.now()) {
+      providerNotice = new MusicUrlEndpointGoneError('LX provider returned a purchase notice instead of track audio')
+      continue
+    }
     try {
-      const resolved = scriptSource && retiredDirectScriptUrl === scriptUrl
+      const { viaScriptRunner, ...resolved } = scriptSource && retiredDirectScriptUrl === scriptUrl
         ? await requestMusicUrlFromScriptRunner(scriptUrl, candidate, musicInfo, quality, config.rawScript)
         : await requestMusicUrlWithScriptFallback(scriptUrl, scriptSource, config, candidate, musicInfo, quality)
-      if (isKnownProviderNotice(new URL(resolved.url))) {
-        throw new MusicUrlEndpointGoneError('LX provider returned a purchase notice instead of track audio')
+      const mediaUrl = new URL(resolved.url)
+      if (isKnownProviderNotice(mediaUrl)) {
+        providerNotice = new MusicUrlEndpointGoneError('LX provider returned a purchase notice instead of track audio')
+        if (purchaseNotices?.setting !== scriptUrl) {
+          purchaseNotices = { setting: scriptUrl, retryByPlatform: new Map() }
+        }
+        purchaseNotices.retryByPlatform.set(candidate.source, Date.now() + 60_000)
+        throw new MusicUrlUnavailableError(providerNotice.message, 'purchase_notice')
+      }
+
+      if (viaScriptRunner) {
+        if (mediaUrl.protocol === 'http:' && !mediaUrl.username && !mediaUrl.password && !mediaUrl.port
+          && qqHttpsMediaHosts.has(mediaUrl.hostname)) {
+          mediaUrl.protocol = 'https:'
+          resolved.url = mediaUrl.href
+        }
+        logMusicUrlEvent('music_url_script_resolved', musicUrlLogBase(musicInfo, quality, {
+          source: candidate.source,
+          runner: process.env.LX_SCRIPT_RUNNER_SOCKET?.trim() ? 'obscura' : 'node',
+          mediaHost: mediaUrl.hostname,
+        }))
       }
 
       return {
@@ -154,7 +182,6 @@ export const resolveMusicUrl = async (
         found: false,
         error: message,
         candidateMatchedBy: candidate.matchedBy,
-        candidateConfidence: candidate.confidence,
       }), 'error')
       if (error instanceof MusicUrlEndpointGoneError) {
         retiredSource = { setting: scriptUrl, retryAt: Date.now() + 60_000, error }
@@ -168,6 +195,8 @@ export const resolveMusicUrl = async (
       })
     }
   }
+
+  if (providerNotice) throw providerNotice
 
   logMusicUrlEvent('music_url_resolve_failed', musicUrlLogBase(musicInfo, quality, {
     attempts,
@@ -190,14 +219,14 @@ const requestMusicUrlWithScriptFallback = async (
   quality: MusicQuality,
 ): Promise<LxResolvedMusicUrlResult> => {
   try {
-    return await requestMusicUrlFromApi(config, candidate, quality)
+    return await requestMusicUrlFromApi(config, candidate, quality, scriptSource)
   } catch (error) {
     if (error instanceof MusicUrlEndpointGoneError && scriptSource) {
       retiredDirectScriptUrl = scriptUrl
       logMusicUrlEvent('music_url_script_runner_fallback', musicUrlLogBase(musicInfo, quality, {
         source: candidate.source,
         musicId: candidate.musicId,
-        reason: 'direct_endpoint_410',
+        reason: `direct_endpoint_${error.status}`,
       }))
       return requestMusicUrlFromScriptRunner(scriptUrl, candidate, musicInfo, quality, config.rawScript)
     }
@@ -213,7 +242,8 @@ const requestMusicUrlFromScriptRunner = async (
   preloadedScript?: string,
 ): Promise<LxResolvedMusicUrlResult> => {
   try {
-    return await resolveMusicUrlViaScript(scriptUrl, candidate, musicInfo, quality, { preloadedScript })
+    const result = await resolveMusicUrlViaScript(scriptUrl, candidate, musicInfo, quality, { preloadedScript })
+    return { ...result, viaScriptRunner: true }
   } catch (error) {
     if (error instanceof LxScriptUnavailableError) {
       throw new MusicUrlUnavailableError(`music-url script unavailable: ${error.message}`, error.message)
@@ -226,6 +256,7 @@ const requestMusicUrlFromApi = async (
   config: LxApiConfig,
   candidate: MusicUrlCandidate,
   quality: MusicQuality,
+  scriptSource: boolean,
 ): Promise<LxResolvedMusicUrlResult> => {
   const response = await fetch(config.apiUrl, {
     method: 'POST',
@@ -243,6 +274,10 @@ const requestMusicUrlFromApi = async (
   if (response.status === 410) {
     await response.body?.cancel().catch(() => undefined)
     throw new MusicUrlEndpointGoneError()
+  }
+  if (scriptSource && response.status === 404) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new MusicUrlEndpointGoneError('music-url API returned HTTP 404 (endpoint missing)', 404)
   }
   const body = await response.text()
   if (!response.ok) {
@@ -264,197 +299,10 @@ const requestMusicUrlFromApi = async (
   }
 }
 
-function musicUrlCandidates(musicInfo: MusicInfo): Promise<MusicUrlCandidate[]> {
-  return resolveMusicIds(musicInfo, {
-    sourceOrder: configuredSourceOrder(),
-    lookup: isMusicIdLookupEnabled() ? resolveMusicIdsFromLxApi : undefined,
-  })
-}
-
 function configuredSourceOrder(): string[] {
   const raw = process.env.LX_MUSIC_SOURCE_ORDER?.trim()
-  const configured = raw ? raw.split(/[,;\s]+/).map(source => source.trim()).filter(Boolean) : []
-  return dedupeStrings([...configured, ...defaultSourceOrder])
-}
-
-function isMusicIdLookupEnabled(): boolean {
-  return appConfig.lxMusicIdLookupEnabled
-}
-
-async function resolveMusicIdsFromLxApi(input: ResolveMusicIdsLookupInput): Promise<MusicUrlCandidate[]> {
-  if (Date.now() < musicSearchUnsupportedUntil) return []
-  const scriptUrl = getConfiguredLxScriptUrl()
-  if (!scriptUrl) return []
-  const config = await readLxSourceConfig(scriptUrl)
-  if (!config) return []
-  const searchUrl = musicSearchApiUrl(config.apiUrl)
-  const response = await fetch(searchUrl, {
-    method: 'POST',
-    headers: config.headers,
-    body: JSON.stringify({
-      source: input.musicInfo.source,
-      musicId: input.musicInfo.songmid,
-      keyword: searchKeyword(input.musicInfo),
-      name: input.musicInfo.name,
-      singer: input.musicInfo.singer,
-      albumName: input.musicInfo.albumName,
-      interval: input.musicInfo.interval,
-      sources: input.sources,
-      limit: 8,
-    }),
-    cache: 'no-store',
-    redirect: 'manual',
-    signal: AbortSignal.timeout(60_000),
-  })
-  if (response.status === 404 || response.status === 405) {
-    musicSearchUnsupportedUntil = Date.now() + 24 * 60 * 60 * 1000
-    return []
-  }
-  const body = await response.text()
-  if (!response.ok) throw new Error(`music-search API returned ${response.status}: ${body.slice(0, 160)}`)
-  return extractMusicIdCandidates(body, input.musicInfo)
-}
-
-function musicSearchApiUrl(apiUrl: string): string {
-  const url = new URL(apiUrl)
-  url.pathname = url.pathname.replace(/\/music\/url$/, '/music/search')
-  return url.toString()
-}
-
-function searchKeyword(musicInfo: MusicInfo): string {
-  return [musicInfo.name, musicInfo.singer].filter(Boolean).join(' ').trim()
-}
-
-function extractMusicIdCandidates(body: string, musicInfo: MusicInfo): MusicUrlCandidate[] {
-  const parsed = JSON.parse(body) as unknown
-  const items = candidateItemsFromResponse(parsed)
-  return items
-    .map(item => normalizeLookupCandidate(item, musicInfo))
-    .filter((candidate): candidate is MusicUrlCandidate => Boolean(candidate && candidate.confidence !== undefined && candidate.confidence >= 0.82))
-}
-
-function candidateItemsFromResponse(value: unknown): unknown[] {
-  if (!value || typeof value !== 'object') return []
-  if (Array.isArray(value)) return value
-  const record = value as Record<string, unknown>
-  for (const key of ['candidates', 'list', 'songs', 'data', 'result']) {
-    const child = record[key]
-    if (Array.isArray(child)) return child
-    if (child && typeof child === 'object') {
-      const nested = candidateItemsFromResponse(child)
-      if (nested.length) return nested
-    }
-  }
-  return []
-}
-
-function normalizeLookupCandidate(value: unknown, musicInfo: MusicInfo): MusicUrlCandidate | undefined {
-  if (!value || typeof value !== 'object') return undefined
-  const record = value as Record<string, unknown>
-  const source = stringValue(record.source) ?? stringValue(record.platform)
-  const musicId = stringValue(record.musicId)
-    ?? stringValue(record.songmid)
-    ?? stringValue(record.songId)
-    ?? stringValue(record.id)
-    ?? stringValue(record.mid)
-  if (!source || !musicId) return undefined
-  const confidence = typeof record.confidence === 'number'
-    ? record.confidence
-    : candidateConfidence({
-      target: musicInfo,
-      name: stringValue(record.name) ?? stringValue(record.title),
-      singer: stringValue(record.singer) ?? stringValue(record.artist) ?? singerList(record.singers),
-      albumName: stringValue(record.albumName) ?? stringValue(record.album),
-      interval: stringValue(record.interval) ?? stringValue(record.duration),
-    })
-  return { source, musicId, confidence, matchedBy: 'lookup', raw: value }
-}
-
-function candidateConfidence(input: {
-  target: MusicInfo
-  name?: string
-  singer?: string
-  albumName?: string
-  interval?: string
-}): number {
-  let score = 0
-  let weight = 0
-  weight += 0.45
-  score += 0.45 * textSimilarity(input.target.name, input.name)
-  weight += 0.3
-  score += 0.3 * textSimilarity(input.target.singer, input.singer)
-  if (input.target.albumName || input.albumName) {
-    weight += 0.1
-    score += 0.1 * textSimilarity(input.target.albumName ?? '', input.albumName)
-  }
-  if (input.target.interval || input.interval) {
-    weight += 0.15
-    score += 0.15 * durationSimilarity(input.target.interval, input.interval)
-  }
-  return weight > 0 ? score / weight : 0
-}
-
-function textSimilarity(left?: string, right?: string): number {
-  const normalizedLeft = normalizeText(left)
-  const normalizedRight = normalizeText(right)
-  if (!normalizedLeft || !normalizedRight) return 0
-  if (normalizedLeft === normalizedRight) return 1
-  if (normalizedLeft.includes(normalizedRight) || normalizedRight.includes(normalizedLeft)) return 0.88
-  const leftTokens = tokenSet(normalizedLeft)
-  const rightTokens = tokenSet(normalizedRight)
-  if (!leftTokens.size || !rightTokens.size) return 0
-  let intersection = 0
-  for (const token of leftTokens) if (rightTokens.has(token)) intersection += 1
-  return intersection / Math.max(leftTokens.size, rightTokens.size)
-}
-
-function durationSimilarity(left?: string, right?: string): number {
-  const leftSeconds = durationSeconds(left)
-  const rightSeconds = durationSeconds(right)
-  if (leftSeconds === undefined || rightSeconds === undefined) return 0
-  const diff = Math.abs(leftSeconds - rightSeconds)
-  if (diff <= 2) return 1
-  if (diff <= 5) return 0.85
-  if (diff <= 10) return 0.6
-  return 0
-}
-
-function normalizeText(value?: string): string {
-  return (value ?? '')
-    .toLowerCase()
-    .replace(/\([^)]*\)|（[^）]*）|\[[^\]]*\]|【[^】]*】/g, '')
-    .replace(/[^\p{L}\p{N}]+/gu, ' ')
-    .trim()
-}
-
-function tokenSet(value: string): Set<string> {
-  const tokens = value.split(/\s+/).filter(Boolean)
-  return new Set(tokens.length ? tokens : [...value])
-}
-
-function durationSeconds(value?: string): number | undefined {
-  if (!value) return undefined
-  if (/^\d+$/.test(value)) return Number(value)
-  const parts = value.split(':').map(part => Number(part))
-  if (parts.some(part => !Number.isFinite(part))) return undefined
-  return parts.reduce((total, part) => total * 60 + part, 0)
-}
-
-function singerList(value: unknown): string | undefined {
-  if (!Array.isArray(value)) return undefined
-  return value
-    .map(item => {
-      if (typeof item === 'string') return item
-      if (item && typeof item === 'object') return stringValue((item as Record<string, unknown>).name)
-      return undefined
-    })
-    .filter((item): item is string => Boolean(item))
-    .join('、')
-}
-
-function stringValue(value: unknown): string | undefined {
-  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
-  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+  const configured = raw ? raw.split(/[,;\s]+/).filter(Boolean) : []
+  return [...new Set([...configured, ...desktopSearchSources])]
 }
 
 function musicUrlLogBase(
@@ -494,10 +342,6 @@ function cleanLogPayload(payload: Record<string, unknown>): Record<string, unkno
       ...payload,
     }).filter(([, value]) => value !== undefined && value !== ''),
   )
-}
-
-function dedupeStrings(values: string[]): string[] {
-  return [...new Set(values)]
 }
 
 const extractMusicUrlResult = (body: string): LxMusicUrlResult => {

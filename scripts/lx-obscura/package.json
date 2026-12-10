@@ -1,0 +1,15 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild bridge.mjs --bundle --format=iife --platform=browser --outfile=bridge.js"
+  },
+  "dependencies": {
+    "buffer": "6.0.3",
+    "fflate": "0.8.2",
+    "node-forge": "1.4.4"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

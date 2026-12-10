@@ -12,6 +12,7 @@ let requestSequence = 0
 let isInitedApi = false
 let isShowedUpdateAlert = false
 let requestHandler
+let requestHandlerReceiver
 const pendingHttp = new Map()
 const events = { request: 'request', inited: 'inited', updateAlert: 'updateAlert' }
 const eventNames = Object.values(events)
@@ -81,11 +82,15 @@ function initScript(script) {
       }
       if (name !== events.inited) throw new Error('Unknown event name: ' + name)
       if (isInitedApi) throw new Error('Script is inited')
+      if (!data?.sources || typeof data.sources !== 'object') {
+        throw new Error('Missing required parameter init info')
+      }
       isInitedApi = true
+      requestHandlerReceiver = this
 
-      const sources = {}
-      for (const [key, value] of Object.entries(data?.sources ?? {})) {
-        if (value && typeof value === 'object') {
+      const sources = Object.create(null)
+      for (const [key, value] of Object.entries(data.sources)) {
+        if (value?.type === 'music') {
           sources[key] = {
             type: value.type,
             actions: Array.isArray(value.actions) ? value.actions : [],
@@ -97,7 +102,7 @@ function initScript(script) {
     },
     request(url, { method = 'GET', timeout, headers, body, form, formData } = {}, callback) {
       const id = ++requestSequence
-      pendingHttp.set(id, callback)
+      pendingHttp.set(id, { callback, receiver: this })
       let data = body
       let bodyKind = 'json'
       if (body !== undefined) {
@@ -160,7 +165,7 @@ async function handleResolve(packet) {
     return
   }
   try {
-    const result = await requestHandler({
+    const result = await requestHandler.call(requestHandlerReceiver, {
       source: packet.source,
       action: 'musicUrl',
       info: {
@@ -168,8 +173,8 @@ async function handleResolve(packet) {
         musicInfo: packet.musicInfo,
       },
     })
-    if (typeof result === 'string' && /^https?:\/\//i.test(result.trim())) {
-      writePacket({ kind: 'resolve_result', reqId: packet.reqId, ok: true, url: result.trim() })
+    if (typeof result === 'string' && result.length <= 2048 && /^https?:\/\//i.test(result)) {
+      writePacket({ kind: 'resolve_result', reqId: packet.reqId, ok: true, url: result })
       return
     }
     writePacket({ kind: 'resolve_result', reqId: packet.reqId, ok: false, error: 'script did not return a URL' })
@@ -198,11 +203,12 @@ input.on('line', line => {
   }
 
   if (packet.kind === 'http_response') {
-    const callback = pendingHttp.get(packet.id)
+    const request = pendingHttp.get(packet.id)
     pendingHttp.delete(packet.id)
-    if (!callback) return
+    if (!request) return
+    const { callback, receiver } = request
     if (packet.failed) {
-      callback(new Error(packet.error || 'Transport unavailable'), null, null)
+      callback.call(receiver, new Error(packet.error || 'Transport unavailable'), null, null)
       return
     }
     const raw = Buffer.from(packet.raw || '', 'base64')
@@ -210,7 +216,8 @@ input.on('line', line => {
     try {
       body = JSON.parse(body)
     } catch {}
-    callback(
+    callback.call(
+      receiver,
       null,
       {
         statusCode: packet.status,
