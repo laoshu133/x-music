@@ -1,136 +1,315 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { chmod, readFile, rm } from 'node:fs/promises'
-import { createServer } from 'node:net'
+import { createConnection, createServer } from 'node:net'
 import { createInterface } from 'node:readline'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 const socketPath = '/run/lx/runner.sock'
 const cdpOrigin = 'http://127.0.0.1:19222'
-const bridge = await readFile(new URL('./bridge.js', import.meta.url), 'utf8')
-const browser = spawn('/opt/obscura/obscura', [
-  'serve', '--host', '127.0.0.1', '--port', '19222', '--max-connections', '8', '--storage-dir', '/tmp/obscura', '--quiet',
-], { env: {}, stdio: 'ignore' })
-browser.on('error', () => process.exit(1))
-browser.on('exit', () => process.exit(1))
-process.on('exit', () => browser.kill('SIGKILL'))
+const bindingName = '__lxOutput'
+const maxOutputBytes = 1_024_000
+const maxInputBytes = 3_200_000
 
-let debuggerUrl
-for (let attempt = 0; attempt < 50; attempt++) {
-  const response = await fetch(`${cdpOrigin}/json/version`, { signal: AbortSignal.timeout(500) }).catch(() => null)
-  if (response?.ok) {
-    debuggerUrl = (await response.json()).webSocketDebuggerUrl
-    break
-  }
-  await sleep(100)
+class ObscuraError extends Error {}
+
+function reportFailure(stage, error) {
+  const summary = error instanceof ObscuraError ? error.message : 'unexpected_error'
+  console.error(`LX Obscura ${stage}: ${summary}`)
 }
-if (!debuggerUrl) throw new Error('Obscura CDP did not start')
 
-await rm(socketPath, { force: true })
-const server = createServer(socket => {
-  void serveSession(socket).catch(() => socket.destroy())
-})
-server.maxConnections = 8
-await new Promise((resolve, reject) => {
-  server.once('error', reject)
-  server.listen(socketPath, resolve)
-})
-await chmod(socketPath, 0o660)
-console.info('LX Obscura ready')
-
-async function serveSession(socket) {
-  const input = createInterface({ input: socket })
-  const abort = new AbortController()
-  socket.on('error', () => socket.destroy())
-  socket.once('close', () => abort.abort())
-  socket.setTimeout(35 * 60_000, () => socket.destroy())
-  const packets = input[Symbol.asyncIterator]()
-  const first = await packets.next()
-  if (first.done) return
-
-  const init = decodePacket(first.value)
-  if (init.kind !== 'init' || typeof init.script !== 'string' || Buffer.byteLength(init.script) > 512_000) {
-    throw new Error('Invalid LX initialization packet')
-  }
-
+function openCdp(debuggerUrl, { onEvent, onFailure } = {}) {
   const connection = new WebSocket(debuggerUrl)
+  const disconnected = new AbortController()
   const pending = new Map()
+  let closing = false
   let nextId = 0
-  let sessionId
-  connection.addEventListener('close', () => socket.destroy(), { once: true })
+
+  function disconnect(error) {
+    if (disconnected.signal.aborted) return
+    disconnected.abort(error)
+    for (const request of pending.values()) request.reject(error)
+    if (!closing) onFailure?.(error)
+  }
+
+  connection.addEventListener('close', () => disconnect(new ObscuraError('cdp_closed')))
+  connection.addEventListener('error', () => disconnect(new ObscuraError('cdp_socket_error')))
   connection.addEventListener('message', event => {
-    const response = JSON.parse(event.data)
-    const request = pending.get(response.id)
-    if (!request) return
-    pending.delete(response.id)
-    if (response.error) request.reject(new Error('Obscura rejected CDP command'))
-    else request.resolve(response.result)
+    try {
+      // Binding payloads are JSON strings escaped a second time in the CDP message.
+      const response = decodePacket(event.data, 2 * maxOutputBytes + 4096, 'invalid_cdp_message')
+      if (response.method) {
+        if (!closing && !disconnected.signal.aborted) onEvent?.(response)
+        return
+      }
+      const request = pending.get(response.id)
+      if (response.error) request?.reject(new ObscuraError('cdp_command_rejected'))
+      else request?.resolve(response.result)
+    } catch (error) {
+      // Leave an open connection available to send Target.closeTarget.
+      if (!closing) onFailure?.(error)
+    }
   })
-  abort.signal.addEventListener('abort', () => {
-    connection.close()
-    for (const request of pending.values()) request.reject(new Error('LX connection closed'))
-    pending.clear()
-  }, { once: true })
 
-  function call(method, params = {}, targetSessionId) {
-    return new Promise((resolve, reject) => {
-      if (abort.signal.aborted) throw new Error('LX connection closed')
-      connection.send(JSON.stringify({ id: ++nextId, method, params, sessionId: targetSessionId }))
-      pending.set(nextId, { resolve, reject })
-    })
+  return {
+    async ready(timeoutMs) {
+      if (disconnected.signal.aborted) throw disconnected.signal.reason
+      if (connection.readyState === WebSocket.OPEN) return
+      try {
+        await once(connection, 'open', {
+          signal: AbortSignal.any([disconnected.signal, AbortSignal.timeout(timeoutMs)]),
+        })
+      } catch {
+        throw disconnected.signal.reason ?? new ObscuraError('cdp_connect_timeout')
+      }
+    },
+    call(method, params = {}, { sessionId, timeoutMs = 5000 } = {}) {
+      return new Promise((resolve, reject) => {
+        if (connection.readyState !== WebSocket.OPEN || disconnected.signal.aborted) {
+          reject(new ObscuraError('cdp_not_open'))
+          return
+        }
+        const id = ++nextId
+        const finish = (callback, value) => {
+          clearTimeout(timer)
+          pending.delete(id)
+          callback(value)
+        }
+        const fail = error => finish(reject, error)
+        const timer = setTimeout(() => fail(new ObscuraError('cdp_command_timeout')), timeoutMs)
+        pending.set(id, { resolve: value => finish(resolve, value), reject: fail })
+        try {
+          connection.send(JSON.stringify({ id, method, params, sessionId }))
+        } catch {
+          fail(new ObscuraError('cdp_send_failed'))
+        }
+      })
+    },
+    close() {
+      closing = true
+      disconnect(new ObscuraError('cdp_closed'))
+      connection.close()
+    },
   }
+}
 
-  async function evaluate(expression) {
-    const result = await call('Runtime.evaluate', {
-      expression, returnByValue: true, awaitPromise: false,
-    }, sessionId)
-    if (result.exceptionDetails) throw new Error('LX script evaluation failed')
-    return result.result?.value
-  }
-
-  const deliver = packet => evaluate(`globalThis.__lxInput(${JSON.stringify(packet)})`)
-  const resolving = new Set()
-  let initialized = false
+async function pingCdp(debuggerUrl) {
+  const cdp = openCdp(debuggerUrl)
   try {
-    await once(connection, 'open', { signal: AbortSignal.any([abort.signal, AbortSignal.timeout(5000)]) })
-    const { targetId } = await call('Target.createTarget', { url: 'about:blank' })
-    const attachment = await call('Target.attachToTarget', { targetId, flatten: true })
-    sessionId = attachment.sessionId
-    await call('Page.navigate', { url: 'data:text/html,<title>LX source</title>' }, sessionId)
+    await cdp.ready(750)
+    const version = await cdp.call('Browser.getVersion', {}, { timeoutMs: 750 })
+    if (!version?.product) throw new ObscuraError('invalid_cdp_version')
+  } finally {
+    cdp.close()
+  }
+}
+
+export async function serveSession(socket, { debuggerUrl, bridge, idleMs = 35 * 60_000 }) {
+  const input = createInterface({ input: socket })
+  let stage = 'read_initial_packet'
+  let initialized = false
+  let cdp
+  let targetId
+  let sessionId
+  let transportError
+  socket.once('close', () => input.close())
+  socket.on('error', () => {
+    transportError ??= new ObscuraError('uds_socket_error')
+  })
+  input.on('error', () => {
+    transportError ??= new ObscuraError('uds_socket_error')
+  })
+  socket.setTimeout(5000, () => socket.destroy())
+
+  try {
+    const packets = input[Symbol.asyncIterator]()
+    const first = await packets.next()
+    if (first.done) return
+    const init = decodePacket(first.value, maxInputBytes, 'invalid_initial_packet')
+    if (init.kind === 'ping') {
+      stage = 'healthcheck'
+      await pingCdp(debuggerUrl)
+      socket.end('{"kind":"pong"}\n')
+      return
+    }
+    if (init.kind !== 'init' || typeof init.script !== 'string' || Buffer.byteLength(init.script) > 512_000) {
+      throw new ObscuraError('invalid_initial_packet')
+    }
+    socket.setTimeout(idleMs)
+    stage = 'connect_cdp'
+    cdp = openCdp(debuggerUrl, {
+      onFailure(error) {
+        if (socket.destroyed) return
+        transportError ??= error
+        socket.destroy()
+      },
+      onEvent(event) {
+        if (event.method !== 'Runtime.bindingCalled' || event.sessionId !== sessionId
+          || event.params?.name !== bindingName || !socket.writable) return
+        const data = event.params.payload
+        const packet = decodePacket(data, maxOutputBytes, 'invalid_binding_payload')
+        if (!['http_request', 'inited', 'resolve_result'].includes(packet.kind)) {
+          throw new ObscuraError('invalid_binding_packet')
+        }
+        if (socket.writableLength + Buffer.byteLength(data) + 1 > 2 * maxOutputBytes) {
+          throw new ObscuraError('uds_output_limit')
+        }
+        socket.write(data + '\n')
+        if (packet.kind === 'inited') initialized = true
+      },
+    })
+
+    await cdp.ready(5000)
+    if (socket.destroyed) return
+    stage = 'create_target'
+    const created = await cdp.call('Target.createTarget', { url: 'about:blank' })
+    targetId = created?.targetId
+    if (typeof targetId !== 'string') throw new ObscuraError('invalid_target_id')
+    if (socket.destroyed) return
+
+    stage = 'attach_target'
+    const attachment = await cdp.call('Target.attachToTarget', { targetId, flatten: true })
+    sessionId = attachment?.sessionId
+    if (typeof sessionId !== 'string') throw new ObscuraError('invalid_cdp_session_id')
+    if (socket.destroyed) return
+
+    async function evaluate(expression) {
+      const result = await cdp.call('Runtime.evaluate', {
+        expression, returnByValue: true, awaitPromise: false,
+      }, { sessionId })
+      if (result?.exceptionDetails) throw new ObscuraError('script_evaluation_failed')
+    }
+    const deliver = packet => evaluate(`globalThis.__lxInput(${JSON.stringify(packet)})`)
+
+    stage = 'install_bridge'
+    await cdp.call('Page.navigate', { url: 'data:text/html,<title>LX source</title>' }, { sessionId })
+    if (socket.destroyed) return
+    await cdp.call('Runtime.addBinding', { name: bindingName }, { sessionId })
+    if (socket.destroyed) return
     await evaluate(bridge)
+    if (socket.destroyed) return
+    stage = 'initialize_source'
     await deliver(init)
+    if (socket.destroyed) return
     await evaluate(init.script)
 
-    async function readPackets() {
-      for await (const line of packets) {
-        const packet = decodePacket(line)
-        if (packet.kind === 'resolve') resolving.add(packet.reqId)
-        if (packet.kind === 'resolve' || packet.kind === 'http_response') await deliver(packet)
+    stage = 'read_session_packets'
+    for await (const line of packets) {
+      if (socket.destroyed) break
+      const packet = decodePacket(line, maxInputBytes, 'invalid_session_packet')
+      if (packet.kind !== 'resolve' && packet.kind !== 'http_response') {
+        throw new ObscuraError('invalid_session_packet')
+      }
+      try {
+        await deliver(packet)
+      } catch (error) {
+        // An exception in a provider callback must not close a warm session.
+        if (!initialized || !(error instanceof ObscuraError) || error.message !== 'script_evaluation_failed') throw error
+        reportFailure('source_callback', error)
       }
     }
-
-    void readPackets().then(() => socket.destroy(), () => socket.destroy())
-    while (!abort.signal.aborted) {
-      const messages = await evaluate('globalThis.__lxDrain()')
-      for (const packet of messages) {
-        if (packet.kind === 'inited') initialized = true
-        if (packet.kind === 'resolve_result') resolving.delete(packet.reqId)
-        const data = JSON.stringify(packet)
-        if (Buffer.byteLength(data) > 1_024_000) throw new Error('LX output packet too large')
-        if (!socket.write(`${data}\n`)) await once(socket, 'drain', { signal: abort.signal })
+  } catch (error) {
+    transportError ??= error
+    if (!initialized && !socket.destroyed && stage !== 'healthcheck') {
+      socket.end('{"kind":"init_error","message":"Obscura could not initialize the LX source"}\n')
+    }
+  } finally {
+    if (transportError) reportFailure(stage, transportError)
+    input.close()
+    if (!socket.writableEnded) socket.destroy()
+    if (typeof targetId === 'string') {
+      try {
+        await cdp.call('Target.closeTarget', { targetId }, { timeoutMs: 500 })
+      } catch (error) {
+        reportFailure('close_target', error)
       }
-      await sleep(initialized && resolving.size === 0 ? 100 : 8, undefined, { signal: abort.signal })
     }
-  } catch {
-    if (!initialized && !socket.destroyed) {
-      socket.end(`${JSON.stringify({ kind: 'init_error', message: 'Obscura could not initialize the LX source' })}\n`)
-    } else {
-      socket.destroy()
-    }
+    cdp?.close()
   }
 }
 
-function decodePacket(line) {
-  if (Buffer.byteLength(line) > 3_200_000) throw new Error('LX input packet too large')
-  return JSON.parse(line)
+function decodePacket(data, maxBytes, reason) {
+  if (typeof data !== 'string' || Buffer.byteLength(data) > maxBytes) throw new ObscuraError(reason)
+  try {
+    const packet = JSON.parse(data)
+    if (packet && typeof packet === 'object' && !Array.isArray(packet)) return packet
+  } catch {}
+  throw new ObscuraError(reason)
+}
+
+async function healthcheck() {
+  const socket = createConnection(socketPath)
+  socket.on('error', () => socket.destroy())
+  socket.setTimeout(2000, () => socket.destroy())
+  let input
+  try {
+    try {
+      await once(socket, 'connect', { signal: AbortSignal.timeout(2000) })
+    } catch {
+      throw new ObscuraError('uds_connect_failed')
+    }
+    input = createInterface({ input: socket })
+    socket.write('{"kind":"ping"}\n')
+    for await (const line of input) {
+      return decodePacket(line, 256, 'invalid_healthcheck_reply').kind === 'pong'
+    }
+    return false
+  } finally {
+    input?.close()
+    socket.destroy()
+  }
+}
+
+async function start() {
+  const bridge = await readFile(new URL('./bridge.js', import.meta.url), 'utf8')
+  const browser = spawn('/opt/obscura/obscura', [
+    'serve', '--host', '127.0.0.1', '--port', '19222', '--max-connections', '8', '--storage-dir', '/tmp/obscura', '--quiet',
+  ], { env: {}, stdio: 'ignore' })
+  const fail = error => {
+    reportFailure('browser_process', error)
+    process.exit(1)
+  }
+  browser.on('error', () => fail(new ObscuraError('browser_spawn_failed')))
+  browser.on('exit', () => fail(new ObscuraError('browser_exited')))
+  process.on('exit', () => browser.kill('SIGKILL'))
+
+  let debuggerUrl
+  for (let attempt = 0; attempt < 50 && !debuggerUrl; attempt++) {
+    try {
+      const response = await fetch(`${cdpOrigin}/json/version`, { signal: AbortSignal.timeout(500) })
+      if (response.ok) {
+        const discovered = new URL((await response.json()).webSocketDebuggerUrl)
+        if (discovered.protocol === 'ws:' && discovered.host === '127.0.0.1:19222') debuggerUrl = discovered.href
+      }
+    } catch {}
+    if (!debuggerUrl) await sleep(100)
+  }
+  if (!debuggerUrl) throw new ObscuraError('cdp_start_timeout')
+
+  await rm(socketPath, { force: true })
+  const server = createServer(socket => {
+    void serveSession(socket, { debuggerUrl, bridge }).catch(error => {
+      reportFailure('session', error)
+      socket.destroy()
+    })
+  })
+  server.maxConnections = 8
+  server.listen(socketPath)
+  await once(server, 'listening')
+  await chmod(socketPath, 0o660)
+  console.info('LX Obscura ready')
+}
+
+if (import.meta.main) {
+  try {
+    if (process.argv[2] === '--healthcheck') {
+      if (!(await healthcheck())) throw new ObscuraError('cdp_pong_missing')
+    } else {
+      await start()
+    }
+  } catch (error) {
+    reportFailure(process.argv[2] === '--healthcheck' ? 'healthcheck' : 'startup', error)
+    process.exitCode = 1
+    if (process.argv[2] !== '--healthcheck') process.exit(1)
+  }
 }

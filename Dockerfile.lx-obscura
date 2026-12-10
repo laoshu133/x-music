@@ -17,8 +17,8 @@ RUN set -eu; \
 WORKDIR /build
 COPY scripts/lx-obscura/package.json scripts/lx-obscura/package-lock.json ./
 RUN npm ci
-COPY scripts/lx-obscura/bridge.mjs scripts/lx-obscura/service.mjs ./
-RUN npm run build
+COPY scripts/lx-obscura/bridge.mjs scripts/lx-obscura/bridge.test.mjs scripts/lx-obscura/service.mjs ./
+RUN npm run build && node --test bridge.test.mjs
 
 FROM gcr.io/distroless/cc-debian12:nonroot
 COPY --from=build /usr/local/bin/node /usr/local/bin/node

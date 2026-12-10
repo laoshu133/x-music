@@ -5,7 +5,9 @@ import forge from 'node-forge'
 forge.options.usePureJavaScript = true
 
 const events = Object.freeze({ request: 'request', inited: 'inited', updateAlert: 'updateAlert' })
-const output = []
+const output = globalThis.__lxOutput
+delete globalThis.__lxOutput
+if (typeof output !== 'function') throw new Error('LX bridge output binding missing')
 const pendingHttp = new Map()
 let requestSequence = 0
 let requestHandler
@@ -14,8 +16,7 @@ let initialized = false
 let updated = false
 
 function emit(packet) {
-  if (output.length >= 128) throw new Error('LX bridge output limit exceeded')
-  output.push(packet)
+  output(JSON.stringify(packet))
 }
 
 function init(script) {
@@ -60,9 +61,9 @@ function init(script) {
       if (typeof callback !== 'function') throw new Error('LX request callback is required')
       if (pendingHttp.size >= 64) throw new Error('LX HTTP request limit exceeded')
       const id = ++requestSequence
-      const bodyKind = body !== undefined ? 'json' : form !== undefined ? 'form' : 'formData'
+      const bodyKind = body !== undefined ? 'json' : form !== undefined ? 'form' : formData !== undefined ? 'formData' : undefined
       emit({ kind: 'http_request', id, url: String(url), method: String(method).toUpperCase(),
-        timeout, headers, bodyKind, data: body ?? form ?? formData })
+        timeout, headers, bodyKind, data: bodyKind === 'json' ? body : bodyKind === 'form' ? form : formData })
       pendingHttp.set(id, { callback, receiver: this })
       return () => { pendingHttp.delete(id) }
     },
@@ -78,8 +79,13 @@ function init(script) {
           return Buffer.from(cipher.output.getBytes(), 'binary')
         },
         rsaEncrypt(data, key) {
-          const leftPadded = Buffer.concat([Buffer.alloc(128 - data.length), Buffer.from(data)])
-          return Buffer.from(forge.pki.publicKeyFromPem(key).encrypt(asBytes(leftPadded), 'RAW'), 'binary')
+          const publicKey = forge.pki.publicKeyFromPem(key)
+          const keyBytes = Math.ceil(publicKey.n.bitLength() / 8)
+          const bytes = Buffer.from(data)
+          if (bytes.length > keyBytes) throw new Error('LX RSA input exceeds the public key size')
+          const leftPadded = Buffer.alloc(keyBytes)
+          bytes.copy(leftPadded, keyBytes - bytes.length)
+          return Buffer.from(publicKey.encrypt(asBytes(leftPadded), 'RAW'), 'binary')
         },
         randomBytes(size) {
           return crypto.getRandomValues(new Uint8Array(size))
@@ -128,6 +134,10 @@ function handleHttpResponse(packet) {
 }
 
 async function resolveTrack({ reqId, source, quality, musicInfo }) {
+  if (typeof requestHandler !== 'function') {
+    emit({ kind: 'resolve_result', reqId, ok: false, error: 'request_handler_not_registered' })
+    return
+  }
   try {
     const url = await requestHandler.call(requestHandlerReceiver, {
       source, action: 'musicUrl', info: { type: quality, musicInfo },
@@ -149,4 +159,3 @@ Object.defineProperty(globalThis, '__lxInput', { value: packet => {
   if (packet.kind === 'http_response') handleHttpResponse(packet)
   if (packet.kind === 'resolve') void resolveTrack(packet)
 } })
-Object.defineProperty(globalThis, '__lxDrain', { value: () => output.splice(0) })

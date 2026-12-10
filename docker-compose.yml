@@ -65,7 +65,7 @@ services:
     volumes:
       - lx-runner:/run/lx
     healthcheck:
-      test: ["CMD", "/usr/local/bin/node", "-e", "require('net').connect('/run/lx/runner.sock').on('connect', function () { this.end() })"]
+      test: ["CMD", "/usr/local/bin/node", "/app/service.mjs", "--healthcheck"]
       interval: 30s
       timeout: 3s
       retries: 3
