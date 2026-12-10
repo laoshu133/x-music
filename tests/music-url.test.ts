@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { createServer } from 'node:net'
+import { createServer, type Socket } from 'node:net'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { tmpdir } from 'node:os'
@@ -10,7 +10,7 @@ import { ensureTrack, getPlayableTrackFile, upsertTrackFileStatus } from '@/lib/
 import { archiveTrack } from '@/lib/archive/track'
 import { db } from '@/lib/db'
 import { MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl, resolveMusicUrlWithFallback } from '@/lib/music-url/resolve'
-import { shutdownLxScriptRunner } from '@/lib/music-url/script-runner'
+import { resolveMusicUrlViaScript, shutdownLxScriptRunner } from '@/lib/music-url/script-runner'
 import { GET as playGET } from '@/app/api/play/route'
 import type { MusicInfo } from '@/lib/types'
 import { saveQQLoginCookie } from '@/lib/db/qq-session'
@@ -18,6 +18,7 @@ import { saveQQLoginCookie } from '@/lib/db/qq-session'
 const originalFetch = globalThis.fetch
 const originalConsoleInfo = console.info
 const originalConsoleError = console.error
+const originalConsoleWarn = console.warn
 
 const song: MusicInfo = {
   source: 'tx',
@@ -35,9 +36,12 @@ test.afterEach(() => {
   globalThis.fetch = originalFetch
   console.info = originalConsoleInfo
   console.error = originalConsoleError
+  console.warn = originalConsoleWarn
   delete process.env.LX_MUSIC_SOURCE_SCRIPT
   delete process.env.LX_MUSIC_SOURCE_ORDER
   delete process.env.LX_SCRIPT_RUNNER_SOCKET
+  delete process.env.LX_SCRIPT_RUNNER_ALLOWED_ROUTES
+  delete process.env.LX_SCRIPT_RUNNER_IDLE_MS
   delete process.env.X_MUSIC_MUSIC_URL_LOGS
   db.prepare("DELETE FROM app_settings WHERE key LIKE 'music-url.candidates.%'").run()
 })
@@ -618,19 +622,22 @@ test('playback and archive can use a matching alternative after QQ returns a pur
   assert.deepEqual(attempts, ['tx:ALTERNATE_NOTICE', 'kw:123456', 'kw:123456'])
 })
 
-test('isolated script runner blocks disallowed origins and rebuilds session once after failure', async () => {
+test('the relay logs denied routes without secrets and track failures preserve the session', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script-retry.example/script/lxmusic?key=secret-key'
+  process.env.LX_SCRIPT_RUNNER_ALLOWED_ROUTES = 'POST /lx/extra, GET /lx/unsafe?key=bad, POST //evil.example/lx/url'
   let initCalls = 0
   let blockedOriginHit = false
+  const warnings: string[] = []
+  console.warn = message => { warnings.push(String(message)) }
 
   const mockScript = `
     const API_URL = "https://script-retry.example";
     const API_KEY = "secret-key";
     let sessionToken = null;
     lx.on(lx.EVENT_NAMES.request, ({ info }) => new Promise((resolve, reject) => {
-      lx.request("https://evil.example/lx/url", { method: "POST", body: {} }, (blockedErr) => {
+      lx.request("https://evil.example/lx/url?token=fixture-token", { method: "POST", body: {} }, (blockedErr) => {
         if (!blockedErr) return reject(new Error("allowlist failed"));
-        lx.request("https://script-retry.example/lx/url", {
+        lx.request("https://script-retry.example/lx/extra", {
           method: "POST",
           body: { sessionToken, songmid: info.musicInfo.songmid },
         }, (err, resp, body) => {
@@ -664,9 +671,9 @@ test('isolated script runner blocks disallowed origins and rebuilds session once
       initCalls++
       return Response.json({ token: `tok-${initCalls}` })
     }
-    if (parsed.pathname === '/lx/url') {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { sessionToken?: string }
-      if (body.sessionToken === 'tok-1') {
+    if (parsed.pathname === '/lx/extra') {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { sessionToken?: string; songmid?: string }
+      if (body.songmid === '004RETRYTRACK1') {
         return Response.json({ message: 'session_expired' }, { status: 401 })
       }
       return Response.json({ url: `https://cdn.example/${body.sessionToken}/ok.mp3` })
@@ -674,10 +681,17 @@ test('isolated script runner blocks disallowed origins and rebuilds session once
     return new Response('not found', { status: 404 })
   }) as typeof fetch
 
-  const resolved = await resolveMusicUrl({ ...song, songmid: '004RETRYTRACK1' }, '320k')
+  const [failed, resolved] = await Promise.allSettled([
+    resolveMusicUrl({ ...song, songmid: '004RETRYTRACK1', name: '' }, '320k'),
+    resolveMusicUrl({ ...song, songmid: '004HEALTHYTRACK' }, '320k'),
+  ])
+  assert.equal(failed.status, 'rejected')
+  assert.equal(resolved.status, 'fulfilled')
+  assert.equal(resolved.value.url, 'https://cdn.example/tok-1/ok.mp3')
   assert.equal(blockedOriginHit, false)
-  assert.equal(initCalls, 2)
-  assert.equal(resolved.url, 'https://cdn.example/tok-2/ok.mp3')
+  assert.equal(initCalls, 1)
+  assert.equal(warnings.length, 2)
+  assert.ok(warnings.every(warning => warning.includes('origin_mismatch') && !/evil\.example|fixture-token/.test(warning)))
 })
 
 test('isolated script runner reuses downloaded script text from readLxSourceConfig on cold start', async () => {
@@ -716,4 +730,109 @@ test('isolated script runner reuses downloaded script text from readLxSourceConf
   const resolved = await resolveMusicUrl({ ...song, songmid: '005REUSETRACK1' }, '320k')
   assert.equal(resolved.url, 'https://cdn.example/reuse/005REUSETRACK1.mp3')
   assert.equal(paths.filter(p => p === '/script/lxmusic').length, 1)
+})
+
+async function withRunnerSocket(
+  onConnection: (socket: Socket, connection: number) => void,
+  run: () => Promise<void>,
+): Promise<void> {
+  const directory = await mkdtemp(join(tmpdir(), 'lx-'))
+  const socketPath = join(directory, 'lx.sock')
+  let connections = 0
+  const server = createServer(socket => onConnection(socket, ++connections))
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(socketPath, resolve)
+    })
+    process.env.LX_SCRIPT_RUNNER_SOCKET = socketPath
+    await run()
+  } finally {
+    shutdownLxScriptRunner()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    await rm(directory, { recursive: true, force: true })
+  }
+}
+
+const resolveSocketTrack = (mid: string) => resolveMusicUrlViaScript(
+  'https://fixture.invalid/script/lxmusic', { source: 'tx', musicId: mid, matchedBy: 'source-id' },
+  { ...song, songmid: mid }, '320k', { preloadedScript: 'fixture' },
+)
+
+const runnerCapabilities = { kind: 'inited', sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } }
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+test('an isolated track timeout leaves an in-flight sibling and the warm session intact', async context => {
+  const first = deferred<void>()
+  const second = deferred<() => void>()
+  let initializations = 0
+  process.env.LX_SCRIPT_RUNNER_IDLE_MS = '500'
+  await withRunnerSocket(socket => {
+    createInterface({ input: socket }).on('line', line => {
+      const packet = JSON.parse(line)
+      const send = (value: object) => socket.write(JSON.stringify(value) + '\n')
+      if (packet.kind === 'init') {
+        initializations++
+        send(runnerCapabilities)
+        return
+      }
+      const reply = () => send({ kind: 'resolve_result', reqId: packet.reqId, ok: true,
+        url: `https://cdn.example/${packet.musicInfo.songmid}.mp3` })
+      if (packet.musicInfo.songmid === 'slow') first.resolve()
+      else if (packet.musicInfo.songmid === 'healthy') second.resolve(reply)
+      else reply()
+    })
+  }, async () => {
+    context.mock.timers.enable({ apis: ['setTimeout'] })
+    const timedOut = assert.rejects(resolveSocketTrack('slow'), /resolve timed out/)
+    await first.promise
+    context.mock.timers.tick(5000)
+    const healthy = resolveSocketTrack('healthy')
+    const reply = await second.promise
+    context.mock.timers.tick(15_000)
+    await timedOut
+    reply()
+    assert.equal((await healthy).url, 'https://cdn.example/healthy.mp3')
+    assert.equal((await resolveSocketTrack('next')).url, 'https://cdn.example/next.mp3')
+    assert.equal(initializations, 1)
+  })
+})
+
+test('transport loss rebuilds once and concurrent retrying tracks share the replacement', async () => {
+  const started = [] as string[]
+  const retried = [] as string[]
+  let scriptDownloads = 0
+  globalThis.fetch = (async () => {
+    scriptDownloads++
+    return new Response('fixture')
+  }) as typeof fetch
+  await withRunnerSocket((socket, connection) => {
+    createInterface({ input: socket }).on('line', line => {
+      const packet = JSON.parse(line)
+      const send = (value: object) => socket.write(JSON.stringify(value) + '\n')
+      if (packet.kind === 'init') {
+        send(runnerCapabilities)
+        return
+      }
+      const mid = packet.musicInfo.songmid
+      if (connection === 1) {
+        started.push(mid)
+        if (started.length === 2) socket.destroy()
+      } else {
+        retried.push(mid)
+        send({ kind: 'resolve_result', reqId: packet.reqId, ok: true, url: `https://cdn.example/${mid}.mp3` })
+      }
+    })
+  }, async () => {
+    const resolved = await Promise.all([resolveSocketTrack('one'), resolveSocketTrack('two')])
+    assert.deepEqual(resolved.map(result => result.url), ['https://cdn.example/one.mp3', 'https://cdn.example/two.mp3'])
+    assert.deepEqual(started.sort(), ['one', 'two'])
+    assert.deepEqual(retried.sort(), ['one', 'two'])
+    assert.equal(scriptDownloads, 1)
+  })
 })

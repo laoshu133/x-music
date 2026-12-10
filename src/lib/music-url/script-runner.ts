@@ -17,6 +17,7 @@ const defaultMaxAgeMs = 30 * 60 * 1000
 const needleUserAgent = 'Needle/3.2.0 (Node.js ' + process.version + '; ' + process.platform + ' ' + process.arch + ')'
 const allowedForwardHeaders = new Set(['content-type', 'accept', 'user-agent'])
 const safeResponseHeaders = ['content-type', 'cache-control', 'content-length', 'date', 'etag']
+const relayMethods = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'])
 
 interface ScriptSourceCapability {
   type?: string
@@ -61,6 +62,8 @@ export class LxScriptUnavailableError extends Error {
   }
 }
 
+class LxScriptSessionError extends Error {}
+
 class LxScriptRunnerSession {
   readonly scriptUrl: string
   readonly origin: string
@@ -68,7 +71,7 @@ class LxScriptRunnerSession {
   readonly createdAt = Date.now()
   readonly expiresAt: number
   sources: Record<string, ScriptSourceCapability> = {}
-  dead = false
+  private closedError: Error | undefined
 
   private readonly transport: RunnerTransport
   private readonly pendingResolves = new Map<number, PendingResolve>()
@@ -90,15 +93,20 @@ class LxScriptRunnerSession {
       'GET /script/lxmusic',
       'POST /lx/init',
       'POST /lx/url',
+      ...additionalAllowedRoutes(sourceUrl),
     ])
     this.transport = transport
     this.idleMs = idleMs
     this.expiresAt = this.createdAt + maxAgeMs
   }
 
+  get dead(): boolean {
+    return this.closedError !== undefined
+  }
+
   touch(): void {
     if (this.idleTimer) clearTimeout(this.idleTimer)
-    if (this.dead) return
+    if (this.dead || this.pendingResolves.size > 0) return
     this.idleTimer = setTimeout(() => {
       this.destroy('idle_timeout')
     }, this.idleMs)
@@ -112,8 +120,15 @@ class LxScriptRunnerSession {
   }
 
   send(packet: Record<string, unknown>): void {
-    if (this.dead || !this.transport.output.writable) return
-    this.transport.output.write(JSON.stringify(packet) + '\n')
+    if (this.dead) return
+    if (!this.transport.output.writable) {
+      this.destroy('transport_not_writable', true)
+      return
+    }
+    const line = JSON.stringify(packet) + '\n'
+    this.transport.output.write(line, error => {
+      if (error) this.destroy('transport_write_failed', true)
+    })
   }
 
   resolveTrack(
@@ -121,8 +136,7 @@ class LxScriptRunnerSession {
     musicInfo: MusicInfo,
     quality: MusicQuality,
   ): Promise<string> {
-    if (this.dead) return Promise.reject(new Error('LX script runner session is closed'))
-    this.touch()
+    if (this.closedError) return Promise.reject(this.closedError)
     const reqId = ++this.resolveSeq
     const songId = candidate.source === 'tx' ? readNumericSongId(musicInfo.raw) : undefined
     const matchedSong = candidate.platformSong
@@ -132,6 +146,7 @@ class LxScriptRunnerSession {
     return new Promise<string>((resolvePromise, rejectPromise) => {
       const timer = setTimeout(() => {
         this.pendingResolves.delete(reqId)
+        this.touch()
         rejectPromise(new Error('LX script runner resolve timed out'))
       }, resolveTimeoutMs)
       timer.unref()
@@ -141,6 +156,7 @@ class LxScriptRunnerSession {
         reject: rejectPromise,
         timer,
       })
+      this.touch()
 
       this.send({
         kind: 'resolve',
@@ -186,9 +202,11 @@ class LxScriptRunnerSession {
     pending.reject(new Error(message))
   }
 
-  destroy(reason: string): void {
+  destroy(reason: string, transportFailed = false): void {
     if (this.dead) return
-    this.dead = true
+    const message = `LX script runner closed: ${reason}`
+    const error = transportFailed ? new LxScriptSessionError(message) : new Error(message)
+    this.closedError = error
     if (this.idleTimer) {
       clearTimeout(this.idleTimer)
       this.idleTimer = undefined
@@ -196,7 +214,7 @@ class LxScriptRunnerSession {
     for (const [reqId, pending] of this.pendingResolves) {
       this.pendingResolves.delete(reqId)
       clearTimeout(pending.timer)
-      pending.reject(new Error(`LX script runner closed: ${reason}`))
+      pending.reject(error)
     }
     this.transport.close()
   }
@@ -222,14 +240,9 @@ export async function resolveMusicUrlViaScript(
     const url = await session.resolveTrack(candidate, musicInfo, quality)
     return { url }
   } catch (error) {
-    if (error instanceof LxScriptUnavailableError) throw error
-    // Session may have expired or crashed; fetch fresh script, rebuild once, and retry.
-    if (activeSession === session) {
-      activeSession.destroy('retry_after_failure')
-      activeSession = undefined
-    } else {
-      session.destroy('retry_after_failure')
-    }
+    if (!(error instanceof LxScriptSessionError)) throw error
+    // Transport failures already closed this session. Concurrent callers share the replacement.
+    if (activeSession === session) activeSession = undefined
     session = await getOrCreateSession(scriptUrl)
     if (!session.supports(candidate.source, quality)) {
       throw new LxScriptUnavailableError(`LX script does not support ${candidate.source} ${quality}`)
@@ -335,16 +348,18 @@ async function startSession(
       rejectSession(new Error(message))
     }
 
-    transport.onClose(reason => {
+    const handleClose = (reason: string) => {
       if (!settled) {
         failInit(`LX script runner exited before init (${reason})`)
       } else {
-        session.destroy(reason)
+        session.destroy(reason, true)
         if (activeSession === session) activeSession = undefined
       }
-    })
+    }
+    transport.onClose(handleClose)
 
     const rl = createInterface({ input: transport.input })
+    rl.on('error', () => handleClose('transport_read_failed'))
     rl.on('line', line => {
       let packet: RunnerOutputPacket
       try {
@@ -425,6 +440,12 @@ async function proxyScriptHttpRequest(
   const routeKey = target ? `${method} ${target.pathname}` : ''
 
   if (!target || target.origin !== session.origin || !session.allowedRoutes.has(routeKey)) {
+    console.warn(JSON.stringify({
+      event: 'lx_script_request_blocked',
+      reason: 'blocked_by_allowlist',
+      method: relayMethods.has(method) ? method : 'OTHER',
+      detail: !target ? 'invalid_url' : target.origin !== session.origin ? 'origin_mismatch' : 'route_not_allowed',
+    }))
     session.send({ kind: 'http_response', id: packet.id, failed: true, error: 'blocked_by_allowlist' })
     return
   }
@@ -478,6 +499,22 @@ async function proxyScriptHttpRequest(
       error: error instanceof Error ? error.message.slice(0, 120) : 'transport_error',
     })
   }
+}
+
+function additionalAllowedRoutes(sourceUrl: URL): string[] {
+  const configured = process.env.LX_SCRIPT_RUNNER_ALLOWED_ROUTES?.trim()
+  if (!configured) return []
+  const routes: string[] = []
+  for (const entry of configured.split(/[,\n]/)) {
+    const match = /^([A-Z]+)\s+(\/[^\s?#\\]*)$/i.exec(entry.trim())
+    if (!match) continue
+    const [, configuredMethod, path] = match
+    const method = configuredMethod.toUpperCase()
+    if (!relayMethods.has(method) || path.startsWith('//')) continue
+    const target = URL.parse(path, sourceUrl.origin)
+    if (target?.origin === sourceUrl.origin && target.pathname === path) routes.push(`${method} ${path}`)
+  }
+  return routes
 }
 
 function encodeBody(method: string, packet: HttpRequestPacket): string | undefined {
