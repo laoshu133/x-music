@@ -1,8 +1,5 @@
 import { spawn } from 'node:child_process'
 import { constants, createCipheriv, createHash, publicEncrypt, randomBytes } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { parseArgs, promisify } from 'node:util'
@@ -18,31 +15,6 @@ const knownPayloadFields = new Set(['code', 'data', 'msg', 'message', 'success',
   'token', 'session', 'sessionId', 'timestamp', 'version', 'source', 'musicId', 'quality',
   'expires', 'expiresAt', 'expireAt', 'expiresIn', 'ttl', 'ekey'])
 const safeResponseHeaders = ['content-type', 'cache-control', 'content-length', 'date', 'etag']
-const electronFixture = `
-  if (!(document instanceof Document) || !Object.isFrozen(lx) || !Object.isFrozen(lx.EVENT_NAMES)
-      || [typeof process, typeof require, typeof Buffer].some(value => value !== 'undefined')
-      || typeof crypto.getRandomValues !== 'function' || typeof TextEncoder !== 'function') {
-    throw new Error('Renderer fixture failed')
-  }
-  lx.on('request', async ({ info }) => {
-    const data = lx.utils.buffer.from(info.musicInfo.songmid)
-    const compressed = await lx.utils.zlib.deflate(data)
-    if (lx.utils.buffer.bufToString(await lx.utils.zlib.inflate(compressed), 'utf8') !== info.musicInfo.songmid) {
-      throw new Error('Buffer fixture failed')
-    }
-    return new Promise((resolve, reject) => {
-      lx.request('https://fixture.invalid/lx/url', { method: 'POST', body: { id: info.musicInfo.songmid } }, (error, response, body) => {
-        if (error || response.statusCode !== 200 || lx.utils.crypto.randomBytes(4).length !== 4
-            || lx.utils.crypto.md5('test') !== '098f6bcd4621d373cade4e832627b4f6') {
-          return reject(new Error('Bridge fixture failed'))
-        }
-        resolve(body.url)
-      })
-    })
-  })
-  lx.send('inited', { sources: { tx: { type: 'music', actions: ['musicUrl'], qualitys: ['320k'] } } })
-`
-
 const writeJson = (stream, value) => stream.write(JSON.stringify(value) + '\n')
 const log = (event, details = {}) => writeJson(process.stdout, { ts: new Date().toISOString(), event, ...details })
 
@@ -66,8 +38,6 @@ async function probe() {
     'idle-ms': { type: 'string', default: '0' },
     'between-ms': { type: 'string', default: '0' },
     'image': { type: 'string', default: defaultImage },
-    'electron-bin': { type: 'string' },
-    'electron-fixture': { type: 'boolean' },
     'media-host': { type: 'string', multiple: true },
     'allow-http-media': { type: 'boolean' },
     'verify-tracks': { type: 'boolean' },
@@ -80,20 +50,12 @@ async function probe() {
     process.stdout.write(
       'node --env-file=.env scripts/probe-lx-source.mjs --songmid MID [--songmid MID] [--song-id ID] [--quality 320k] [--repeat COUNT] [--idle-ms MS] [--between-ms MS] [--media-host HOST] [--image IMAGE] [--compare-ua init|url] [--trace]\n'
       + 'Add --verify-tracks with at least two distinct MIDs and an expected music CDN in --media-host.\n'
-      + 'Use --electron-bin PATH for a native Chromium renderer with the same HTTP relay.\n'
-      + 'Use --electron-bin PATH --electron-fixture for the offline bridge check.\n'
       + 'Repeat --media-host for multiple expected CDNs. Use --allow-http-media to check these hosts over HTTP.\n'
       + 'node --env-file=.env scripts/probe-lx-source.mjs --server-init\n',
     )
     return
   }
-  const fixture = options['electron-fixture']
-  if (fixture && (!options['electron-bin'] || options['server-init'] || options['compare-ua'] || options['media-host'])) {
-    log('probe_failed', { reason: 'invalid_fixture_options' })
-    process.exitCode = 1
-    return
-  }
-  const source = fixture ? new URL('https://fixture.invalid/script/lxmusic') : httpsUrl(process.env.LX_MUSIC_SOURCE_SCRIPT)
+  const source = httpsUrl(process.env.LX_MUSIC_SOURCE_SCRIPT)
   if (!source) {
     log('probe_failed', { reason: 'missing_or_invalid_LX_MUSIC_SOURCE_SCRIPT' })
     process.exitCode = 1
@@ -104,7 +66,7 @@ async function probe() {
     return
   }
 
-  const songmids = options.songmid ?? (fixture ? ['FIXTURETRACK01', 'FIXTURETRACK02'] : [])
+  const songmids = options.songmid ?? []
   const repeat = options.repeat === undefined ? songmids.length : Number(options.repeat)
   const idleMs = Number(options['idle-ms'])
   const betweenMs = Number(options['between-ms'])
@@ -127,18 +89,14 @@ async function probe() {
     return
   }
 
-  const script = fixture ? Buffer.from(electronFixture) : await downloadSource(source)
+  const script = await downloadSource(source)
   log('script_fingerprint', {
     bytes: script.length,
     fingerprint: createHash('sha256').update(script).digest('hex').slice(0, 16),
   })
   const { isKnownProviderNotice } = await import('../src/lib/music-url/provider-notice.ts')
   const timeoutSec = Math.min(180, Math.ceil((idleMs + betweenMs * Math.max(0, repeat - 1)) / 1000) + 30)
-  const electronProfile = options['electron-bin'] ? await mkdtemp(join(tmpdir(), 'xmusic-electron-')) : undefined
-  const runner = electronProfile ? spawn(resolve(options['electron-bin']), [
-    fileURLToPath(new URL('./lx-electron-probe/main.cjs', import.meta.url)),
-    '--user-data-dir=' + electronProfile,
-  ], { stdio: ['pipe', 'pipe', 'ignore'], env: {} }) : spawn('docker', [
+  const runner = spawn('docker', [
     'run', '--rm', '-i', '--network', 'none', '--read-only', '--cap-drop', 'ALL',
     '--security-opt', 'no-new-privileges', '--user', '65534:65534', '--pids-limit', '32', '--memory', '256m',
     '--mount', 'type=bind,src=' + fileURLToPath(import.meta.url) + ',dst=/probe.mjs,readonly',
@@ -178,17 +136,7 @@ async function probe() {
       const packet = JSON.parse(line)
       if (packet.kind === 'request') {
         requests++
-        if (fixture) {
-          const id = packet.data?.id
-          if (packet.url === 'https://fixture.invalid/lx/url' && packet.method === 'POST' && songmids.includes(id)) {
-            const raw = Buffer.from(JSON.stringify({ url: 'https://fixture.invalid/' + id + '.mp3' })).toString('base64')
-            writeJson(runner.stdin, { id: packet.id, status: 200, statusText: 'OK', raw, headers: {} })
-          } else {
-            writeJson(runner.stdin, { id: packet.id, failed: true })
-          }
-        } else {
-          await forwardRequest(packet, source.origin, compareUa, requests, phase, runner.stdin)
-        }
+        await forwardRequest(packet, source.origin, compareUa, requests, phase, runner.stdin)
       } else if (packet.kind === 'init') {
         phase = 'ready'
         log('source_ready', {
@@ -265,7 +213,6 @@ async function probe() {
     runner.stdin.end()
     if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGKILL')
     await exit
-    if (electronProfile) await rm(electronProfile, { recursive: true, force: true })
   }
 }
 

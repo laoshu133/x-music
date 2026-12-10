@@ -1,6 +1,8 @@
 .git
 .next
 node_modules
+scripts/lx-obscura/node_modules
+scripts/lx-obscura/bridge.js
 data
 coverage
 dist
@@ -11,4 +13,3 @@ tsconfig.tsbuildinfo
 .env.local
 scripts/probe-lx-source.mjs
 scripts/probe-lx-desktop.mjs
-scripts/lx-electron-probe

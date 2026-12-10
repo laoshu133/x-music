@@ -8,7 +8,9 @@ attempts end immediately and wait 60 seconds before retrying the same
 configuration. For a configured LX script URL (`/script/lxmusic` or `.js`),
 HTTP 404 or 410 from the legacy endpoint switches that process to the script
 runner. Subsequent requests reuse the downloaded script and the initialized
-session. Web and Worker initialize lazily and manage separate sessions.
+session. Web and Worker initialize lazily and manage separate sessions. A
+transport failure rebuilds the session once. Individual track failures and
+timeouts leave other requests on that session running.
 
 The Compose stack runs Obscura 0.2.9 `no-render` in a dedicated nonroot
 container with no network and a read-only root filesystem. Web and Worker
@@ -18,6 +20,16 @@ blocks redirects. A configured socket selects Obscura. Standalone installs
 without `LX_SCRIPT_RUNNER_SOCKET` use the existing Node 24 permission-limited
 runner. See [Dockerfile.lx-obscura](../Dockerfile.lx-obscura) and the
 [Compose service](../docker-compose.yml).
+
+`LX_SCRIPT_RUNNER_ALLOWED_ROUTES` accepts comma-separated entries such as
+`GET /lx/status, POST /lx/refresh`. Entries match exact paths on the configured
+script origin. A blocked request records `lx_script_request_blocked` with its
+method and reason. The log omits the request URL and credentials.
+
+The container's health check sends a Unix socket ping, then waits for Obscura
+to respond to `Browser.getVersion`. Script sessions use CDP binding events to
+receive results. Closing a script session sends `Target.closeTarget` before
+closing its WebSocket.
 
 Check `docker compose ps lx-obscura web worker` and look for
 `music_url_script_runner_fallback` and `music_url_script_resolved` in the Web
@@ -59,13 +71,12 @@ cannot identify which runtime differences caused that response.
   Both projects document limits on running untrusted scripts.
   [jsdom](https://github.com/jsdom/jsdom#executing-scripts) · [Happy DOM security](https://github.com/capricorn86/happy-dom/blob/master/SECURITY.md)
 
-A separate Electron test app can reuse its native DOM and `contextBridge`
-with a small `lx` fixture. For a playback baseline, use the installed LX
-Desktop and compare the media for two tracks with the same source and quality.
+For a playback baseline, use the installed LX Desktop and compare the media
+for two tracks with the same source and quality.
 
-The macOS [desktop probe](../scripts/probe-lx-desktop.mjs) uses the standalone
-mode in `@wdio/electron-service`. It launches the installed app with a
-temporary profile and checks its hidden source window. For each requested
+The macOS [desktop probe](../scripts/probe-lx-desktop.mjs) is a local comparison
+tool using the standalone mode in `@wdio/electron-service`. It launches the
+installed app with a temporary profile and checks its hidden source window. For each requested
 track, it reports the media host, duration, known-notice match, and whether
 the media path was reused across tracks. Use `--configured-source` to import
 the exact script URL configured for XMusic into the temporary profile.
@@ -111,71 +122,9 @@ request and response headers. These measurements describe the localhost
 fixture. The native v4 transport and its relationship to the media response
 still require independent measurement.
 
-### Run the standalone Electron comparison
-
-The standalone probe starts Electron 43.8.13 with a temporary profile,
-a sandboxed renderer and an `lx` preload. It uses the same HTTP relay as the
-Docker VM probe. The renderer sends its requests to the relay through IPC.
-
-On macOS, install Electron in a temporary npm directory and run the offline
-bridge fixture followed by the v4 playback check.
-
-```sh
-lx_electron_dir=$(mktemp -d)
-npm install --prefix "$lx_electron_dir" --save-exact electron@43.8.13
-node "$lx_electron_dir/node_modules/electron/install.js"
-lx_electron_bin="$lx_electron_dir/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron"
-
-node scripts/probe-lx-source.mjs --electron-bin "$lx_electron_bin" --electron-fixture --trace
-node --env-file=.env scripts/probe-lx-source.mjs \
-  --electron-bin "$lx_electron_bin" --songmid 003j8LMm293ttj --songmid 000vRmU843tv0b \
-  --quality 320k --verify-tracks --allow-http-media \
-  --media-host ws6.stream.qqmusic.qq.com --media-host aqqmusic.tc.qq.com
-```
-
-The offline fixture checks native DOM objects, frozen bridge objects, crypto,
-buffer and compression utilities, and request callbacks. The v4 run returned
-two distinct QQ media URLs and distinct audio samples. Both CDNs returned
-HTTP 206 with audio at offsets 0 and 65,536. The source script and its API
-requests still use HTTPS. `--allow-http-media` applies to playback verification
-for the listed CDN hosts. Without it, the probe reports `http_media_url`.
-The standalone Electron result narrows the difference to the execution host
-or bridge. The probe still uses the same relay as the Node VM comparison.
-
-### Run the probe as a Linux arm64 container
-
-The probe image uses Debian slim and the Electron binary in two modes. The
-parent runs the existing probe with Electron's bundled Node.js. The child
-runs a sandboxed Chromium renderer with Ozone headless. The seccomp profile
-derives from [Moby's default](https://github.com/moby/profiles/blob/main/seccomp/default.json)
-and enables the namespace and chroot calls needed by Chromium in OrbStack.
-
-```sh
-lx_archive_dir=$(mktemp -d)
-curl -fsSL \
-  https://github.com/electron/electron/releases/download/v43.8.13/electron-v43.8.13-linux-arm64.zip \
-  -o "$lx_archive_dir/electron-linux-arm64.zip"
-docker build --platform linux/arm64 -f Dockerfile.lx-electron \
-  --build-context "electron-archive=$lx_archive_dir" -t x-music-electron-probe:arm64 .
-docker run --rm --network none --cap-drop ALL \
-  --security-opt no-new-privileges \
-  --security-opt "seccomp=$PWD/scripts/lx-electron-probe/seccomp.json" \
-  x-music-electron-probe:arm64 --electron-fixture --trace
-```
-
-The build verifies the Electron archive against the SHA-256 checksum from the
-pinned Electron npm package. For the live check, run with networking, pass
-`LX_MUSIC_SOURCE_SCRIPT` as the sole source configuration, and use the two
-MIDs and `--verify-tracks` from the macOS example. OrbStack returned media
-from `aqqmusic.tc.qq.com` and `wx.music.tc.qq.com`, so include both, alongside
-`ws6.stream.qqmusic.qq.com`, as expected CDN hosts. The v4 sandboxed headless
-probe returned HTTP 206 audio at offsets 0 and 65,536 for both tracks with
-distinct audio samples. The image is a one-shot probe and measured 849 MB
-with `docker image inspect`.
-
 ### Lightweight engines on Linux arm64
 
-These measurements use M4 OrbStack and the `DISK USAGE` and `CONTENT SIZE`
+These historical measurements use M4 OrbStack and the `DISK USAGE` and `CONTENT SIZE`
 columns from `docker image ls`. Each probe image includes the components
 needed to run its `lx` bridge. The official Obscura image alone measured
 373 MB on disk and reported 103 MB of content.
@@ -215,6 +164,8 @@ follow LX Desktop 2.12.7. XMusic stores the sorted matches in SQLite and uses
 the same order when the cache is warm. `LX_MUSIC_SOURCE_ORDER` changes the
 order for tied matches and supplied alternate IDs. The configured LX provider
 handles audio URL resolution. Song metadata search uses the platform endpoints.
+The resource cache cleanup job also removes expired and unusable candidate
+records.
 
 A purchase notice is rejected and cools down the affected platform for 60
 seconds. Attempts on other platforms can continue. A retired direct endpoint

@@ -1,9 +1,0 @@
-**
-!scripts/
-!scripts/probe-lx-source.mjs
-!scripts/lx-electron-probe/
-!scripts/lx-electron-probe/*.cjs
-!src/
-!src/lib/
-!src/lib/music-url/
-!src/lib/music-url/provider-notice.ts
