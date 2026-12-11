@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { isKnownProviderNotice } from '../src/lib/music-url/provider-notice.ts'
+import { isKnownProviderNotice } from '../../src/lib/music-url/provider-notice.ts'
 
 const { values: options } = parseArgs({ options: {
   'wdio-prefix': { type: 'string' },
@@ -18,7 +18,7 @@ const { values: options } = parseArgs({ options: {
 } })
 
 if (options.help) {
-  console.log('node [--env-file=.env] scripts/probe-lx-desktop.mjs --wdio-prefix DIR [--app PATH] [--profile PATH] [--configured-source] [--songmid QQ_MID ...] [--kuwo-id ID ...]')
+  console.log('node [--env-file=.env] scripts/diagnostics/probe-lx-desktop.mjs --wdio-prefix DIR [--app PATH] [--profile PATH] [--configured-source] [--songmid QQ_MID ...] [--kuwo-id ID ...]')
 } else {
   try {
     await probe()

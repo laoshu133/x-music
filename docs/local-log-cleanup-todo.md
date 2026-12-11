@@ -128,7 +128,7 @@ These appear to be normal operational logs rather than temporary optimization/de
 ## Remaining Optional Cleanup
 
 - Consider removing worker per-job `claimed`/`completed` success lines only if production volume becomes excessive.
-- Keep `scripts/cleanup-emby-duplicate-audio.ts` output as part of the CLI contract.
+- Keep `scripts/ops/cleanup-emby-duplicate-audio.ts` output as part of the CLI contract.
 - Keep non-success HTTP request/response logs, with successful request logging opt-in only.
 
 ## Completed Hygiene

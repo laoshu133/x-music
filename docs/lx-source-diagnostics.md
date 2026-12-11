@@ -18,7 +18,7 @@ connect over `/run/lx/runner.sock` and relay only the allowlisted same-origin
 script requests. The relay preserves the source script's User-Agent and
 blocks redirects. A configured socket selects Obscura. Standalone installs
 without `LX_SCRIPT_RUNNER_SOCKET` use the existing Node 24 permission-limited
-runner. See [Dockerfile.lx-obscura](../Dockerfile.lx-obscura) and the
+runner. See [Obscura Dockerfile](../services/lx-obscura/Dockerfile) and the
 [Compose service](../docker-compose.yml).
 
 `LX_SCRIPT_RUNNER_ALLOWED_ROUTES` accepts comma-separated entries such as
@@ -74,7 +74,7 @@ cannot identify which runtime differences caused that response.
 For a playback baseline, use the installed LX Desktop and compare the media
 for two tracks with the same source and quality.
 
-The macOS [desktop probe](../scripts/probe-lx-desktop.mjs) is a local comparison
+The macOS [desktop probe](../scripts/diagnostics/probe-lx-desktop.mjs) is a local comparison
 tool using the standalone mode in `@wdio/electron-service`. It launches the
 installed app with a temporary profile and checks its hidden source window. For each requested
 track, it reports the media host, duration, known-notice match, and whether
@@ -86,7 +86,7 @@ Compare the resulting script fingerprint with the Docker probe.
 lx_wdio_dir=$(mktemp -d)
 ELECTRON_SKIP_BINARY_DOWNLOAD=1 npm install --prefix "$lx_wdio_dir" \
   --save-exact @wdio/electron-service@10.4.1
-node --env-file=.env scripts/probe-lx-desktop.mjs \
+node --env-file=.env scripts/diagnostics/probe-lx-desktop.mjs \
   --wdio-prefix "$lx_wdio_dir" --configured-source \
   --songmid 003j8LMm293ttj --songmid 000vRmU843tv0b \
   --kuwo-id 74462 --kuwo-id 562627810
@@ -203,7 +203,7 @@ LX_MUSIC_SOURCE_SCRIPT value in your local .env, or pass it through the
 environment. Use the QQ song MID from the failure you are investigating.
 
 ```sh
-node --env-file=.env scripts/probe-lx-source.mjs \
+node --env-file=.env scripts/diagnostics/probe-lx-source.mjs \
   --songmid '<QQ song MID>' \
   --quality 320k | tee /tmp/xmusic-lx-probe.jsonl
 ```
@@ -253,7 +253,7 @@ object and the configured `x-api-key` to the same origin. It runs without Docker
 and does not load the script.
 
 ```sh
-node --env-file=.env scripts/probe-lx-source.mjs --server-init
+node --env-file=.env scripts/diagnostics/probe-lx-source.mjs --server-init
 ```
 
 Keep the song, quality, and source fixed across the baseline and both LX Desktop
@@ -261,8 +261,8 @@ controls. Each `--compare-ua` value switches a single route to Node's default UA
 and leaves the script-generated request body intact.
 
 ```sh
-node --env-file=.env scripts/probe-lx-source.mjs --songmid '<QQ song MID>' --quality 320k --compare-ua init
-node --env-file=.env scripts/probe-lx-source.mjs --songmid '<QQ song MID>' --quality 320k --compare-ua url
+node --env-file=.env scripts/diagnostics/probe-lx-source.mjs --songmid '<QQ song MID>' --quality 320k --compare-ua init
+node --env-file=.env scripts/diagnostics/probe-lx-source.mjs --songmid '<QQ song MID>' --quality 320k --compare-ua url
 ```
 
 On 2026-12-03, the configured source returned HTTP 426 from the key-only

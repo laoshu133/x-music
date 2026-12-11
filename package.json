@@ -9,6 +9,10 @@
     "build": "next build",
     "start": "next start -p 8098",
     "worker": "tsx --tsconfig tsconfig.json src/worker/index.ts",
+    "ops:cleanup-emby-duplicate-audio": "tsx scripts/ops/cleanup-emby-duplicate-audio.ts",
+    "ops:replay-failed-emby-syncs": "tsx scripts/ops/replay-failed-emby-syncs.ts",
+    "diagnostics:lx-source": "node --env-file-if-exists=.env scripts/diagnostics/probe-lx-source.mjs",
+    "diagnostics:lx-desktop": "node --env-file-if-exists=.env scripts/diagnostics/probe-lx-desktop.mjs",
     "lint": "next lint",
     "typecheck": "tsc --noEmit",
     "test": "npm run typecheck && node --test --import tsx --import ./tests/setup-env.mjs tests/*.test.ts tests/*.test.mjs"

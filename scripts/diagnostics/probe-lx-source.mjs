@@ -48,10 +48,10 @@ async function probe() {
   } })
   if (options.help) {
     process.stdout.write(
-      'node --env-file=.env scripts/probe-lx-source.mjs --songmid MID [--songmid MID] [--song-id ID] [--quality 320k] [--repeat COUNT] [--idle-ms MS] [--between-ms MS] [--media-host HOST] [--image IMAGE] [--compare-ua init|url] [--trace]\n'
+      'node --env-file=.env scripts/diagnostics/probe-lx-source.mjs --songmid MID [--songmid MID] [--song-id ID] [--quality 320k] [--repeat COUNT] [--idle-ms MS] [--between-ms MS] [--media-host HOST] [--image IMAGE] [--compare-ua init|url] [--trace]\n'
       + 'Add --verify-tracks with at least two distinct MIDs and an expected music CDN in --media-host.\n'
       + 'Repeat --media-host for multiple expected CDNs. Use --allow-http-media to check these hosts over HTTP.\n'
-      + 'node --env-file=.env scripts/probe-lx-source.mjs --server-init\n',
+      + 'node --env-file=.env scripts/diagnostics/probe-lx-source.mjs --server-init\n',
     )
     return
   }
@@ -94,7 +94,7 @@ async function probe() {
     bytes: script.length,
     fingerprint: createHash('sha256').update(script).digest('hex').slice(0, 16),
   })
-  const { isKnownProviderNotice } = await import('../src/lib/music-url/provider-notice.ts')
+  const { isKnownProviderNotice } = await import('../../src/lib/music-url/provider-notice.ts')
   const timeoutSec = Math.min(180, Math.ceil((idleMs + betweenMs * Math.max(0, repeat - 1)) / 1000) + 30)
   const runner = spawn('docker', [
     'run', '--rm', '-i', '--network', 'none', '--read-only', '--cap-drop', 'ALL',

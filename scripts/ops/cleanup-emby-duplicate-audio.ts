@@ -1,7 +1,7 @@
-import '../src/lib/config'
-import { db } from '../src/lib/db'
-import { getAccountByEmbyUsername, listAccounts, type AccountRecord } from '../src/lib/db/accounts'
-import { embyAuthorizationHeader } from '../src/lib/emby/auth'
+import '../../src/lib/config'
+import { db } from '../../src/lib/db'
+import { getAccountByEmbyUsername, listAccounts, type AccountRecord } from '../../src/lib/db/accounts'
+import { embyAuthorizationHeader } from '../../src/lib/emby/auth'
 
 interface EmbyItem {
   Id?: string
@@ -105,7 +105,7 @@ async function main(): Promise<void> {
 
 function printHelp(): void {
   console.log(`Usage:
-  npx tsx scripts/cleanup-emby-duplicate-audio.ts [--apply] [--all] [--limit=N]
+  npx tsx scripts/ops/cleanup-emby-duplicate-audio.ts [--apply] [--all] [--limit=N]
 
 Defaults to dry-run and only considers items known to be managed by XMusic:
   - remote_mappings entries in XMusic database
