@@ -46,10 +46,7 @@ services:
         condition: service_healthy
 
   lx-obscura:
-    image: x-music-lx-obscura:latest
-    build:
-      context: .
-      dockerfile: Dockerfile.lx-obscura
+    image: ${LX_OBSCURA_IMAGE:-ghcr.io/laoshu133/x-music-lx-obscura:0.2.9}
     restart: unless-stopped
     init: true
     network_mode: none

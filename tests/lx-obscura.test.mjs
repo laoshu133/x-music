@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import test from 'node:test'
-import { serveSession } from '../scripts/lx-obscura/service.mjs'
+import { serveSession } from '../services/lx-obscura/service.mjs'
 
 async function withSession(context, handle, run, options) {
   const commands = []

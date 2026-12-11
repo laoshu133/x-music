@@ -4,7 +4,7 @@
 .env.local
 .next
 node_modules
-scripts/lx-obscura/bridge.js
+services/lx-obscura/bridge.js
 npm-debug.log*
 data
 coverage
