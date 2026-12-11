@@ -42,6 +42,11 @@ npm run typecheck
 npm test
 ```
 
+The maintenance commands `npm run ops:cleanup-emby-duplicate-audio` and
+`npm run ops:replay-failed-emby-syncs` preview changes by default. Use
+`npm run diagnostics:lx-source -- --help` or `npm run diagnostics:lx-desktop -- --help`
+to see the probe options.
+
 ## Docker Compose
 
 ```bash
@@ -49,11 +54,23 @@ cp .env.example .env
 docker compose up --build
 ```
 
-Compose starts three services:
+Compose starts four services:
 
 - `web`: Next.js UI, APIs, and Emby gateway on port `8098`.
-- `worker`: SQLite job poller for cache, tagging, and Emby sync jobs.
+- `worker`: SQLite job poller for cache, tagging, resource/candidate cleanup, and Emby sync jobs.
+- `lx-obscura`: isolated Obscura 0.2.9 (`no-render`) sidecar container (`network_mode: none`, `read_only: true`, nonroot) that runs LX source scripts when the legacy direct endpoint is retired, communicating with `web` and `worker` over the shared `/run/lx/runner.sock` Unix socket volume (`lx-runner`). Compose uses the GHCR image by default.
 - `ampcast`: bundled ampcast web player on port `8000`, used by XMusic's same-origin `/@player` proxy.
+
+To build and use the sidecar locally, run these commands from the project root.
+
+```sh
+docker build -t x-music-lx-obscura:local services/lx-obscura
+LX_OBSCURA_IMAGE=x-music-lx-obscura:local docker compose up --build
+```
+
+The standalone build runs the bridge tests. To build another upstream release,
+pass `OBSCURA_VERSION` and the release archive's architecture-specific
+`OBSCURA_SHA256` as build arguments. See the [sidecar Dockerfile](services/lx-obscura/Dockerfile).
 
 XMusic uses the internal player URL `http://ampcast:8000/` by default, so the
 embedded player no longer depends on the public `https://ampcast.app/` service.
@@ -77,7 +94,7 @@ For Emby sync jobs, configure the upstream Emby music library or WebDAV target
 so it can see the same final organized music path layout produced under
 XMusic's shared data directory.
 
-All services share `./data`:
+Web and Worker share the application data directory:
 
 ```text
 data/
@@ -124,6 +141,11 @@ Required:
 
 Optional:
 
+- `LX_SCRIPT_RUNNER_SOCKET`: Unix domain socket path for the isolated `lx-obscura` runner (set to `/run/lx/runner.sock` in Docker Compose). When omitted in standalone installs, XMusic falls back to a local Node 24 `--permission` subprocess runner.
+- `LX_OBSCURA_IMAGE`: optional Compose sidecar image override. The default is `ghcr.io/laoshu133/x-music-lx-obscura:0.2.9`.
+- `LX_SCRIPT_RUNNER_ALLOWED_ROUTES`: optional comma-separated extra same-origin routes allowed through the LX script HTTP relay (for example `GET /lx/status, POST /lx/refresh`).
+- `LX_MUSIC_SOURCE_ORDER`: optional comma/whitespace-separated platform priority list for cross-platform fallback matching (defaults to `kw`, `kg`, `wy`, `mg`).
+- `X_MUSIC_SESSION_MAX_AGE_DAYS`: optional positive integer for Web login sessions, with a default of 90 days. Authenticated requests extend the database session, and API responses refresh the browser cookie.
 - `DATABASE_URL`: SQLite database URL, default `file:./data/app.sqlite`.
 - `MUSIC_DATA_DIR`: shared music data root, default `./data`.
 - `PORT`: production/server port, default deployment value `8098`; local `npm run dev` uses `3004`.
@@ -145,7 +167,7 @@ Optional:
 - Next.js serves the UI, API routes, and Emby-compatible gateway.
 - The worker handles queued jobs using SQLite-backed job rows.
 - QQ Music private APIs are used conservatively and must be treated as unstable.
-- XMusic statically parses LX source settings and sends the configured HTTP requests. [Local LX source diagnostics](docs/lx-source-diagnostics.md) covers reproducing changes with the desktop callback interface.
+- XMusic statically parses LX source settings and sends the configured HTTP requests; when a configured script URL's legacy endpoint returns HTTP 404/410, each process lazily switches to the isolated LX script runner (`lx-obscura` sidecar over UDS in Docker Compose, or Node 24 `--permission` subprocess locally) with same-origin allowlisted HTTP relay and cross-platform candidate matching (expired candidate cache records are pruned by the cleanup worker). See [Local LX source diagnostics](docs/lx-source-diagnostics.md) for architecture details and troubleshooting.
 - Upstream Emby URL, API key, WebDAV DSN, and proxy timeout are per-user settings managed from the UI. Player-facing passwords and random revocable tokens are maintained locally by XMusic.
 - `user_id` is the ownership key for sessions, favorites, history, mappings, and user jobs. QQ UIN is retained only in each user's QQ authorization and QQ protocol calls.
 - QQ authorization expiry does not sign the XMusic user out. Personal music and Emby features return `QQ_AUTH_REQUIRED` until that user refreshes authorization.

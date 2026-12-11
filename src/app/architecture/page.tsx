@@ -44,12 +44,13 @@ const moduleGroups = [
 const flows = [
   ['登录', 'QQ 扫码或 Cookie 导入后，XMusic 建立本地账号，绑定或创建受限的上游 Emby 用户。'],
   ['浏览', '播放器访问根路径的 Emby 风格接口，网关把上游 Emby 真实音乐和 QQ 虚拟内容合并成统一列表。'],
-  ['播放', '虚拟歌曲请求先查本地缓存，未命中时通过 LX 源解析 QQ 音频地址，并边播边写入缓存。'],
+  ['播放', '非加密音频通过 LX 源解析后以 302 直链返回播放器，加密音频在本地缓存并流式解密；必要时回退到隔离的 lx-obscura 运行器解析并做跨平台候选匹配。'],
   ['归档', '后台任务完成下载、标签、封面、歌词和路径整理后，可触发上游 Emby 扫描并建立远端映射。'],
 ]
 
 const guarantees = [
   '浏览器不会接触 LX 源脚本地址、上游 Emby API Key 等服务端凭据。',
+  '第三方 LX 源脚本运行在无网络、只读根文件系统的 lx-obscura 隔离容器中，所有出网请求均经宿主 UDS 同源白名单中继。',
   '播放器侧只使用 XMusic 生成或维护的本地 Emby 账号密码。',
   '上游 Emby 账号默认限制在音乐库内，关闭频道、远程控制和共享设备控制。',
   'QQ 虚拟 ID 在收藏、歌单、专辑等入口保持稳定，减少客户端重复曲目。',
@@ -127,8 +128,8 @@ export default function ArchitecturePage() {
             </div>
             <div className="architecture-node">
               <RadioTower size={24} />
-              <strong>LX 源脚本</strong>
-              <span>服务端解析可播放音频地址</span>
+              <strong>LX 源 / lx-obscura</strong>
+              <span>无网隔离运行器 + UDS 同源白名单解析</span>
             </div>
             <div className="architecture-node">
               <Cloud size={24} />
@@ -192,8 +193,9 @@ export default function ArchitecturePage() {
               <h2>运行模型</h2>
             </div>
             <p>
-              Web 服务负责同步请求、网关响应和管理 UI；worker 负责轮询 SQLite 任务队列。
-              两者共享数据库与 data 目录，因此 Docker Compose 和本地开发都保持同一套文件布局。
+              Web 服务负责同步请求、网关响应和管理 UI；worker 负责轮询 SQLite 任务队列与缓存/候选记录清理；
+              lx-obscura 作为无网只读 sidecar 容器，通过共享 Unix Socket 为 Web 与 worker 提供隔离的 LX 脚本解析能力。
+              Web 与 worker 共享数据库和 data 目录，Docker Compose 与本地开发保持一致的数据布局。
             </p>
           </article>
         </section>
