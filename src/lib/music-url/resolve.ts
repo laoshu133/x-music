@@ -128,6 +128,8 @@ export const resolveMusicUrl = async (
   const attempts: Array<{ quality: MusicQuality; error: string; source?: string; musicId?: string }> = []
   let providerNotice: MusicUrlEndpointGoneError | undefined
   const scriptSource = isLxScriptUrl(scriptUrl)
+  // Script credentials configure the LX session. A legacy /music/url API may not exist.
+  const useObscura = scriptSource && Boolean(process.env.LX_SCRIPT_RUNNER_SOCKET?.trim())
   const sourceOrder = configuredSourceOrder().filter(source => !config.qualities || config.qualities.has(source))
 
   for await (const candidate of musicUrlCandidates(musicInfo, sourceOrder)) {
@@ -139,7 +141,7 @@ export const resolveMusicUrl = async (
       continue
     }
     try {
-      const { viaScriptRunner, ...resolved } = scriptSource && retiredDirectScriptUrl === scriptUrl
+      const { viaScriptRunner, ...resolved } = useObscura || (scriptSource && retiredDirectScriptUrl === scriptUrl)
         ? await requestMusicUrlFromScriptRunner(scriptUrl, candidate, musicInfo, quality, config.rawScript)
         : await requestMusicUrlWithScriptFallback(scriptUrl, scriptSource, config, candidate, musicInfo, quality)
       const mediaUrl = new URL(resolved.url)

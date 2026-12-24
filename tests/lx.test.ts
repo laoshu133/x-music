@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { writeFileSync, unlinkSync } from 'node:fs'
 import test from 'node:test'
 import { GET, POST, HEAD } from '../src/app/api/lx/music/[...path]/route'
+import { bindQQAuthorization } from '../src/lib/db/accounts'
+import { rememberVirtualSong } from '../src/lib/emby/virtual-store'
 import { createUser } from '../src/lib/db/users'
 import { db } from '../src/lib/db'
 import { ensureTrack, upsertTrackFileStatus } from '../src/lib/cache/store'
@@ -70,4 +72,28 @@ test('LX returns local and QQ songs, scoped URLs, HEAD and byte ranges', async t
   assert.equal((await GET(new Request(expired))).status, 401)
   assert.equal((await GET(new Request(base + 'stream?ticket=invalid'))).status, 401)
   assert.equal(db.prepare('SELECT 1 FROM player_tokens').get(), undefined)
+})
+
+test('uncached LX Range GET resolves through Emby and returns the media redirect', async t => {
+  const { user, playerPassword } = await account
+  bindQQAuthorization(user.id, 'uin=o700009; qm_keyst=test-key')
+  const songInfo = { source: 'tx' as const, songmid: 'uncached', name: 'Sample', singer: 'Test', types: [{ type: '320k' }] }
+  rememberVirtualSong(songInfo)
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://source.example/music/url?key=fixture'
+  t.after(() => { delete process.env.LX_MUSIC_SOURCE_SCRIPT })
+  const requests: unknown[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (new URL(url).hostname !== 'source.example') return Response.json({})
+    requests.push(JSON.parse(String(init.body)))
+    return Response.json({ url: 'https://cdn.example/sample.mp3' })
+  })
+  const issued = await POST(new Request(base + 'url', {
+    method: 'POST', headers: { 'x-user-name': username, 'x-user-token': playerPassword },
+    body: JSON.stringify({ songInfo, quality: '320k' }),
+  }))
+  const { url } = await issued.json()
+  const response = await GET(new Request(url, { headers: { range: 'bytes=1-4096' } }))
+  assert.equal(response.status, 302)
+  assert.equal(response.headers.get('location'), 'https://cdn.example/sample.mp3')
+  assert.deepEqual(requests, [{ source: 'tx', musicId: 'uncached', quality: '320k' }])
 })

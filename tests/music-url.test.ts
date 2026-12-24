@@ -513,7 +513,7 @@ test('resolveMusicUrl falls back to isolated script runner on 410 and shares one
   assert.equal(paths.filter(path => path === '/music/url').length <= 2, true)
 })
 
-test('a missing direct endpoint uses the configured Obscura socket and secures QQ CDN URLs', async () => {
+test('configured Obscura executes script sources without probing the forbidden legacy endpoint', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'lx-'))
   const socketPath = join(directory, 'lx.sock')
   const script = 'const API_URL = "https://script-socket.example"; const API_KEY = "stub";'
@@ -551,7 +551,7 @@ test('a missing direct endpoint uses the configured Obscura socket and secures Q
       const path = new URL(String(url)).pathname
       paths.push(path)
       if (path === '/script/lxmusic') return new Response(script)
-      if (path === '/music/url') return new Response('Endpoint missing', { status: 404 })
+      if (path === '/music/url') return new Response('Forbidden', { status: 403 })
       assert.equal(path, '/lx/url')
       assert.equal(new Headers(options?.headers).get('user-agent'), 'LX Desktop')
       return Response.json({ ok: true })
@@ -562,7 +562,7 @@ test('a missing direct endpoint uses the configured Obscura socket and secures Q
     assert.equal(first.url, 'https://wx.music.tc.qq.com/1.mp3?token=fixture')
     assert.equal(second.url, 'https://wx.music.tc.qq.com/2.mp3?token=fixture')
     assert.deepEqual(received, ['init', 'resolve', 'http_response', 'resolve', 'http_response'])
-    assert.deepEqual(paths, ['/script/lxmusic', '/music/url', '/lx/url', '/lx/url'])
+    assert.deepEqual(paths, ['/script/lxmusic', '/lx/url', '/lx/url'])
   } finally {
     shutdownLxScriptRunner()
     await new Promise<void>(resolve => server.close(() => resolve()))
@@ -719,7 +719,7 @@ test('isolated script runner reuses downloaded script text from readLxSourceConf
     const parsed = new URL(String(url))
     paths.push(parsed.pathname)
     if (parsed.pathname === '/script/lxmusic') return new Response(mockScript, { status: 200 })
-    if (parsed.pathname === '/music/url') return new Response('gone', { status: 410 })
+    if (parsed.pathname === '/music/url') return new Response('missing', { status: 404 })
     if (parsed.pathname === '/lx/init') return Response.json({ ok: true })
     if (parsed.pathname === '/lx/url') {
       const body = JSON.parse(String(init?.body ?? '{}')) as { songmid?: string }
@@ -859,4 +859,19 @@ test('the resource cache worker deletes expired and unusable candidate records o
   } finally {
     db.prepare('DELETE FROM app_settings WHERE key = ?').run(unrelated)
   }
+})
+
+test('explicit API sources keep direct authentication with Obscura configured', async () => {
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://direct.example/music/url?key=fixture'
+  process.env.LX_SCRIPT_RUNNER_SOCKET = '/nonexistent/unused.sock'
+  const paths: string[] = []
+  globalThis.fetch = async url => {
+    const parsed = new URL(String(url))
+    if (parsed.hostname !== 'direct.example') return emptyPlatformSearch(parsed.hostname) ?? new Response(null, { status: 404 })
+    paths.push(parsed.pathname)
+    return new Response('Forbidden', { status: 403 })
+  }
+  await assert.rejects(resolveMusicUrl(song, '320k'), (error: unknown) =>
+    error instanceof MusicUrlResolveError && error.attempts[0].error.includes('403'))
+  assert.deepEqual(paths, ['/music/url'])
 })

@@ -2,10 +2,12 @@
 
 The production player, Emby gateway, and archive worker share
 [resolveMusicUrl](../src/lib/music-url/resolve.ts). It reads the configured
-direct API URL or parses the script for literal settings, then builds the HTTP
-request in XMusic. When a direct `/music/url` setting returns HTTP 410,
+direct API URL or parses the script for literal settings. With
+`LX_SCRIPT_RUNNER_SOCKET` set, script sources go straight to Obscura using
+the downloaded script. This avoids assuming a legacy `/music/url` exists
+on a script host. Direct API configurations still use HTTP even with a socket. When a direct `/music/url` setting returns HTTP 410,
 attempts end immediately and wait 60 seconds before retrying the same
-configuration. For a configured LX script URL (`/script/lxmusic` or `.js`),
+configuration. Without a socket, for a configured LX script URL (`/script/lxmusic` or `.js`),
 HTTP 404 or 410 from the legacy endpoint switches that process to the script
 runner. Subsequent requests reuse the downloaded script and the initialized
 session. Web and Worker initialize lazily and manage separate sessions. A
@@ -32,7 +34,7 @@ receive results. Closing a script session sends `Target.closeTarget` before
 closing its WebSocket.
 
 Check `docker compose ps lx-obscura web worker` and look for
-`music_url_script_runner_fallback` and `music_url_script_resolved` in the Web
+`music_url_script_resolved` in the Web
 and Worker logs. The success event records the runner and media hostname.
 The resolver rejects the provider's known notice and upgrades HTTP URLs for
 `aqqmusic.tc.qq.com` and `wx.music.tc.qq.com` to HTTPS. Use the distinct-track
