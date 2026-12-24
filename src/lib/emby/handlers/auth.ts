@@ -102,12 +102,15 @@ export function localItemCounts() {
   }
 }
 
+export function authenticatePlayer(username: string, password: string): AccountRecord | undefined {
+  const account = username.trim() && password ? getAccountByEmbyUsername(username.trim()) : undefined
+  return account?.status === 'active' && password === account.embyPassword ? account : undefined
+}
+
 export async function handleAuthenticateByName(request: Request): Promise<Response> {
   const credentials = await readAuthenticateCredentials(request)
-  const username = credentials.username.trim()
-  const password = credentials.password
-  const account = getAccountByEmbyUsername(username)
-  if (!account || password !== account.embyPassword) {
+  const account = authenticatePlayer(credentials.username, credentials.password)
+  if (!account) {
     return Response.json({ error: 'Invalid username or password' }, { status: 401 })
   }
 
@@ -175,6 +178,10 @@ export async function authorizeLocalRequest(request: Request): Promise<AccountRe
   if (!token) return undefined
   const account = findAccountByAccessToken(token)
   if (!account) return undefined
+  return authorizePlayerRequest(request, account)
+}
+
+export async function authorizePlayerRequest(request: Request, account: AccountRecord) {
   markAccountActive(account.userId)
   const verified = await requireActiveQQAccount(account)
   if (verified) authorizedAccountByRequest.set(request, verified)

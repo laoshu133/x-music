@@ -34,7 +34,7 @@ export const streamLocalFile = async (filePath: string, request: Request): Promi
   const contentType = contentTypeFromPath(filePath)
 
   if (!range) {
-    return new Response(Readable.toWeb(fs.createReadStream(filePath)) as BodyInit, {
+    return new Response(request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(filePath)) as BodyInit, {
       status: 200,
       headers: {
         'content-type': contentType,
@@ -56,7 +56,7 @@ export const streamLocalFile = async (filePath: string, request: Request): Promi
   }
 
   const { start, end } = parsedRange
-  return new Response(Readable.toWeb(fs.createReadStream(filePath, { start, end })) as BodyInit, {
+  return new Response(request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(filePath, { start, end })) as BodyInit, {
     status: 206,
     headers: {
       'content-type': contentType,
