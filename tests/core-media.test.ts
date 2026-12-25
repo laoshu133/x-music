@@ -140,3 +140,13 @@ test('a fallback session cannot suppress archival for another session or be clea
   await streamTrack(request(), song, account, 'flac', context)
   assert.equal(isWebdavFallback(account, song.songmid, context), false)
 })
+
+test('existing WebDAV OGG is served under its own media type when FLAC and MP3 are absent', async t => {
+  delete process.env.LX_MUSIC_SOURCE_SCRIPT
+  t.mock.method(globalThis, 'fetch', async (url: URL) =>
+    String(url).endsWith('.ogg') ? new Response(null, { headers: { 'content-length': '42' } }) : new Response(null, { status: 404 }))
+  const head = await streamTrack(request('HEAD'), song, account, 'flac')
+  assert.equal(head.status, 200)
+  assert.equal(head.headers.get('content-type'), 'audio/ogg')
+  assert.equal(head.headers.get('content-length'), '42')
+})

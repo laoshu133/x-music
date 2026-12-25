@@ -27,3 +27,19 @@ test('history stays local, keeps over 100 plays and queues only one refresh per 
   assert.equal(count(), 3)
   assert.equal(fetch.mock.callCount(), 0)
 })
+
+test('QQ rejection keeps local history and marks activation as partially successful', async t => {
+  const { processJob } = await import('@/worker/index')
+  const { createJob, getJob } = await import('@/lib/jobs')
+  saveQQLoginCookie('uin=o700004; qm_keyst=test-key')
+  const account = getAccountByQQ('700004')!
+  db.prepare("UPDATE jobs SET status='completed'").run()
+  const count = () => db.prepare('SELECT count(*) FROM play_events').pluck().get()
+  const before = count()
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 0, req: { code: 1000 } }))
+  const job = createJob({ type: 'library.refresh', userId: account.userId, payload: { binding: account.qqUin } })
+  assert.equal(await processJob('library.refresh'), true)
+  assert.equal(getJob(job.id)?.status, 'warning')
+  assert.match(getJob(job.id)?.error ?? '', /QQ 1000/)
+  assert.equal(count(), before)
+})

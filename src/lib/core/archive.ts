@@ -22,7 +22,7 @@ export interface ArchiveTrackJobPayload {
   songmid: string
   musicInfo: MusicInfo
   preferredQuality?: MusicQuality
-  reason: 'playback_completed' | 'favorite' | 'manual' | 'background'
+  reason: 'playback_completed' | 'manual'
   playlistId?: string
   target: string
 }
@@ -142,8 +142,10 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
     const flac = await dav.inspect(paths.flac)
     const mp3 = await dav.inspect(paths.mp3)
     if (flac && !mp3) return
-    const old = mp3 && (await verifyExisting(dav, mp3, dir, song))
-    if (old && (!old.bitrate || !old.codec?.includes('Layer 3'))) throw new Error('Unknown existing MP3 quality')
+    const ogg = !mp3 && !flac ? await dav.inspect(paths.ogg) : undefined
+    const existing = mp3 ?? ogg
+    const old = existing && (await verifyExisting(dav, existing, dir, song))
+    if (mp3 && old && (!old.bitrate || !old.codec?.includes('Layer 3'))) throw new Error('Unknown existing MP3 quality')
     if (flac && mp3) {
       const best = await verifyExisting(dav, flac, dir, song)
       if (best.codec !== 'FLAC' || flac.size <= mp3.size || (await dav.inspect(paths.flac))?.etag !== flac.etag)
@@ -152,9 +154,9 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
       await dav.remove(mp3)
       return
     }
-    const audio = await download(song, dir, old?.bitrate ?? 0)
+    const audio = await download(song, dir, ogg ? Infinity : old?.bitrate ?? 0)
     if (!audio) {
-      if (mp3) return
+      if (existing) return
       throw new Error('No usable archive audio')
     }
     const tagged = await createTaggingProvider().tagFile({
@@ -168,7 +170,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
       albumId: song.albumId,
     })
     const lossless = audio.quality === 'flac'
-    if (mp3 && (await stat(tagged.finalPath)).size <= mp3.size) return
+    if (existing && (await stat(tagged.finalPath)).size <= existing.size) return
     assertTarget()
     const latest = await dav.inspect(paths.flac)
     if (latest) throw new Error('Concurrent archive detected')
@@ -180,9 +182,9 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
     }
     assertTarget()
     await dav.publish(tagged.finalPath, lossless ? paths.flac : paths.mp3, lossless ? undefined : mp3)
-    if (mp3 && lossless) {
+    if (existing && lossless) {
       assertTarget()
-      await dav.remove(mp3)
+      await dav.remove(existing)
     }
   }).catch(() => {
     throw new Error('Archive failed: check source, destination conflicts and WebDAV permissions')

@@ -62,7 +62,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
         <MetricCard icon={RefreshCw} label="等待" value={String(summary.queued)} detail={`${summary.running} 进行中`} tone={summary.queued ? 'warn' : 'ok'} />
         <MetricCard icon={CheckCircle2} label="已完成" value={String(summary.completed)} detail={`共 ${summary.total} 条记录`} tone="ok" />
         <MetricCard icon={Activity} label="近 24 小时失败" value={String(summary.recentFailed)} detail={`更早失败 ${summary.failed - summary.recentFailed} 条`} tone={summary.recentFailed ? 'bad' : 'ok'} />
-        <MetricCard icon={AlertTriangle} label="维护告警" value={String(summary.warnings)} detail={summary.warnings ? '本地已安装，更新未完成' : '暂无告警'} tone={summary.warnings ? 'warn' : 'ok'} />
+        <MetricCard icon={AlertTriangle} label="任务告警" value={String(summary.warnings)} detail={summary.warnings ? '部分任务未完整执行' : '暂无告警'} tone={summary.warnings ? 'warn' : 'ok'} />
       </section>
       <div className="toolbar job-tools">
         <select aria-label="按任务状态筛选" value={filter} disabled={busy} onChange={e => load(e.target.value, 0)}>

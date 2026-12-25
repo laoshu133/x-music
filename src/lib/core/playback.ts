@@ -153,14 +153,16 @@ export async function streamTrack(
     try {
       const dav = new Webdav(account.webdavDsn)
       const paths = mediaPaths(song)
-      for (const quality of (rate || preferred !== 'flac' ? ['320k', 'flac'] : ['flac', '320k']) as MusicQuality[]) {
+      const files = rate || preferred !== 'flac'
+        ? [paths.mp3, paths.flac, paths.ogg] : [paths.flac, paths.mp3, paths.ogg]
+      for (const file of files) {
         request.signal.throwIfAborted()
-        const flac = quality === 'flac'
-        const transcode = rate && (flac || rate < 320)
+        const quality = file === paths.flac ? 'flac' : '320k'
+        const transcode = rate && (file !== paths.mp3 || rate < 320)
         const input = transcode
           ? new Request('http://internal/audio', { method: head ? 'HEAD' : 'GET', signal: request.signal })
           : request
-        const response = await dav.read(flac ? paths.flac : paths.mp3, input)
+        const response = await dav.read(file, input)
         if (!response) continue
         return finish(transcode && response.ok ? await mp3(request, response, rate!) : response, quality, true)
       }

@@ -40,6 +40,7 @@ export function mediaPaths(song: Pick<MusicInfo, 'singer' | 'albumName' | 'name'
     directory,
     flac: base + '.flac',
     mp3: base + '.mp3',
+    ogg: base + '.ogg',
     lyrics: base + '.lrc',
     covers: ['jpg', 'jpeg', 'png'].map((ext) => directory + '/cover.' + ext),
   }

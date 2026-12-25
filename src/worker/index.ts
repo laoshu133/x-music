@@ -48,7 +48,9 @@ async function execute(job: JobRow) {
         skipJob(job.id, '帐号授权已变更')
         return
       }
-      await Promise.all([activatePlayHistory(account), preloadMusicResources(account)])
+      const [warning] = await Promise.all([activatePlayHistory(account), preloadMusicResources(account)])
+      if (warning) db.prepare(`UPDATE jobs SET status='warning',error=?,updated_at=CURRENT_TIMESTAMP
+        WHERE id=? AND status='running' AND attempts=?`).run(warning, job.id, job.attempts)
       return
     }
     case 'storage.cleanup':

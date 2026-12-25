@@ -194,7 +194,9 @@ async function handleLocalMusicLibraryItemsRequest(
     if (lists) items.push(...playlists.map(playlistToEmbyItem))
   }
 
-  const sorted = sortLocalLibraryItems(items, url)
+  const preservePlaylistOrder = requestedTypes.size === 1 && requestedTypes.has('playlist')
+    && !url.searchParams.get('SortBy') && !url.searchParams.get('sortBy')
+  const sorted = preservePlaylistOrder ? items : sortLocalLibraryItems(items, url)
   return pagedItemsResponse(prependPinnedRecommendationItems(sorted), page, sorted.length)
 }
 

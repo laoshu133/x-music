@@ -4,6 +4,7 @@ import { getAccountByUserId, type AccountRecord } from '@/lib/db/accounts'
 import { addEvent, currentBinding, historyEvents, matchingEvent } from '@/lib/db/play-events'
 import { getQQPlayHistory, resolveNumericSongId, syncQQPlayHistory } from '@/lib/qq/history'
 import { mapQQSong } from '@/lib/qq/mapper'
+import { QQMusicError } from '@/lib/qq/http'
 import { getQQSongDetail } from '@/lib/qq/song'
 import { logServiceEvent } from '@/lib/request-log'
 import type { MusicInfo, MusicQuality, PlayHistoryRecord } from '@/lib/types'
@@ -114,7 +115,11 @@ export async function activatePlayHistory(account: AccountRecord) {
   try {
     const result = await importHistory(account, 100)
     logServiceEvent('history_imported', { userId: account.userId, ...result })
-  } catch {
-    logServiceEvent('history_import_failed', { userId: account.userId, reason: 'qq_read_or_merge_failed' }, 'error')
+  } catch (error) {
+    const payload = error instanceof QQMusicError ? error.payload as { requestCode?: number; historyCode?: number } : undefined
+    const code = payload?.historyCode ?? payload?.requestCode
+    const detail = Number.isSafeInteger(code) ? '（QQ ' + code + '）' : ''
+    logServiceEvent('history_import_failed', { userId: account.userId, reason: 'qq_read_or_merge_failed', code }, 'error')
+    return '最近播放拉取失败' + detail + '，已保留本地历史'
   }
 }
