@@ -1,3 +1,4 @@
+import { recoverStaleTrackFiles } from '@/lib/cache/store'
 import { appConfig } from '@/lib/config'
 import { db } from '@/lib/db'
 import { processOneArchiveTrackJob } from '@/lib/archive/track'
@@ -12,6 +13,7 @@ import {
   failExhaustedQueuedJobs,
   clearStaleRunningJobs,
   requeueJob,
+  serializeJobError,
 } from '@/lib/jobs'
 import { processOneWebdavSyncJob } from '@/lib/webdav/sync-worker'
 import { reconcilePendingWebdavTrackSyncs } from '@/lib/webdav/sync'
@@ -53,7 +55,7 @@ async function processTagJob(): Promise<boolean> {
 
   if (!job) return false
 
-  console.log(`claimed tag job ${job.id} for ${job.payload.rawPath}`)
+  console.log(`claimed tag job ${job.id} for file #${job.payload.trackFileId}`)
 
   try {
     const result = await taggingProvider.tagFile(job.payload)
@@ -80,12 +82,12 @@ async function processTagJob(): Promise<boolean> {
     }).catch((cleanupError: unknown) => {
       console.warn(
         `failed to clean inbox file for track file ${job.payload.trackFileId}: ${
-          cleanupError instanceof Error ? cleanupError.message : String(cleanupError)
+          serializeJobError(cleanupError)
         }`,
       )
     })
     completeJob(job.id)
-    console.log(`completed tag job ${job.id}: ${result.finalPath}`)
+    console.log(`completed tag job ${job.id}`)
   } catch (error) {
     if (job.attempts >= maxAttempts) {
       db.prepare(`
@@ -99,10 +101,10 @@ async function processTagJob(): Promise<boolean> {
         trackFileId: job.payload.trackFileId,
       })
       failJob(job.id, error)
-      console.error(`failed tag job ${job.id}`, error)
+      console.error(`failed tag job ${job.id}`, serializeJobError(error))
     } else {
       requeueJob(job.id, error, maxAttempts)
-      console.warn(`requeued tag job ${job.id}`, error)
+      console.warn(`requeued tag job ${job.id}`, serializeJobError(error))
     }
   }
 
@@ -186,7 +188,6 @@ export async function processWorkerTick(processors: WorkerTickProcessors = {}): 
 
 async function main(): Promise<void> {
   ensureJobsTable()
-  enqueueRefreshUmCryptoJob({ reason: 'startup' })
   const cleared = clearStaleRunningJobs({
     olderThanSeconds: staleRunningJobSeconds,
     maxAttempts,
@@ -207,7 +208,13 @@ async function main(): Promise<void> {
     console.log(`reconciled WebDAV sync requests: ${JSON.stringify(reconciled)}`)
   }
 
+  let nextMaintenance = 0
   while (!stopping) {
+    if (Date.now() >= nextMaintenance) {
+      recoverStaleTrackFiles()
+      enqueueRefreshUmCryptoJob({ reason: 'scheduled' })
+      nextMaintenance = Date.now() + 5 * 60_000
+    }
     const didWork = await processWorkerTick()
     if (!didWork) await sleep(pollIntervalMs)
   }

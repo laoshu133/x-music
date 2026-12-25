@@ -1,6 +1,6 @@
 import { cleanupTrackCache } from '@/lib/cache/track-cache-cleanup'
 import { db } from '@/lib/db'
-import { claimJobById, claimNextJob, completeJob, createJob, failJob, requeueJob } from '@/lib/jobs'
+import { claimJobById, claimNextJob, completeJob, createJob, failJob, requeueJob, serializeJobError } from '@/lib/jobs'
 
 export interface CleanupTrackCacheJobPayload {
   reason: 'scheduled'
@@ -40,10 +40,10 @@ export async function processOneCleanupTrackCacheJob(maxAttempts = 3): Promise<b
   } catch (error) {
     if (job.attempts >= maxAttempts) {
       failJob(job.id, error)
-      console.error(`failed track cache cleanup job ${job.id}`, error)
+      console.error(`failed track cache cleanup job ${job.id}`, serializeJobError(error))
     } else {
       requeueJob(job.id, error, maxAttempts)
-      console.warn(`requeued track cache cleanup job ${job.id}`, error)
+      console.warn(`requeued track cache cleanup job ${job.id}`, serializeJobError(error))
     }
   }
 

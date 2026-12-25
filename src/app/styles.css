@@ -1999,6 +1999,7 @@ button.user-row.active {
   background: var(--accent-soft);
 }
 
+.status-badge.warning,
 .status-badge.queued {
   border-color: rgba(167, 102, 20, 0.45);
   color: var(--amber);
@@ -2731,4 +2732,31 @@ button.user-row.active {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
   }
+}
+
+.job-tools {
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.job-tools select {
+  width: auto;
+  min-height: 32px;
+}
+.job-tools input, .job-line input {
+  width: 15px;
+  height: 15px;
+  min-height: 0;
+  padding: 0;
+  vertical-align: middle;
+  accent-color: var(--accent-strong);
+}
+.job-line { position: relative; min-width: 650px; }
+.job-line > input { position: absolute; left: 9px; top: 50%; transform: translateY(-50%); }
+.jobs-table .job-row { padding-left: 38px; min-width: 650px; }
+.job-row small {
+  display: block;
+  margin-top: 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--muted);
 }

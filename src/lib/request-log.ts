@@ -1,3 +1,5 @@
+import { publicJobError } from './jobs/errors'
+
 export type RequestSource = 'local' | 'upstream'
 
 const SENSITIVE_QUERY_KEYS = new Set([
@@ -160,5 +162,6 @@ function writeRequestLog(payload: Record<string, unknown>, level: 'info' | 'erro
       ...payload,
     }).filter(([, value]) => value !== undefined && value !== ''),
   )
-  console[level](JSON.stringify(cleaned))
+  console[level](JSON.stringify(cleaned, (key, value) =>
+    typeof value === 'string' && /^(error|message|cause|reason)$/i.test(key) ? publicJobError(value) : value))
 }

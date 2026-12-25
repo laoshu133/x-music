@@ -282,7 +282,7 @@ function hasActiveWebdavSyncJob(userId: string, trackId: number): boolean {
   `).get(userId, row.songmid))
 }
 
-function hasReadyLocalMediaForWebdav(trackId: number): boolean {
+export function hasReadyLocalMediaForWebdav(trackId: number): boolean {
   const rows = db.prepare(`
     SELECT final_path AS finalPath
     FROM track_files

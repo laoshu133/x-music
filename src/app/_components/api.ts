@@ -82,8 +82,8 @@ export interface HealthStatus {
   }
   database: { ok: boolean; tracks?: number; trackFiles?: number; playEvents?: number; error?: string }
   cache: Record<string, { path: string; exists: boolean; writable: boolean; isDirectory: boolean; entries: number; error?: string }>
-  jobs: { byStatus: Record<string, number>; byType?: Record<string, Record<string, number>>; total: number; queued: number; running: number; completed: number; failed: number }
-  favorites: { favoriteCount: number; pendingCount: number; failedCount: number }
+  jobs: { recentFailed: number; warnings: number; byStatus: Record<string, number>; byType?: Record<string, Record<string, number>>; total: number; queued: number; running: number; completed: number; failed: number }
+  favorites: { favoriteCount: number; pendingCount: number; failedCount: number; recentFailed?: number }
   resourceCache: { total: number; totalBytes: number; byType: Record<string, { count: number; bytes: number }> }
   audioCache: {
     total: number
@@ -99,7 +99,7 @@ export interface HealthStatus {
     missing: number
   }
   sync: {
-    jobs: Record<string, { total: number; queued: number; running: number; completed: number; failed: number }>
+    jobs: Record<string, { recentFailed?: number; total: number; queued: number; running: number; completed: number; failed: number }>
     recentFailures: Array<{ id: number; type: string; error: string; updatedAt: string }>
     webdav: { uploaded: number; skippedExisting: number }
   }
@@ -117,7 +117,7 @@ export interface FavoriteStatusSyncResult extends FavoriteStatusSummary {
 }
 
 export interface JobsResult {
-  summary: HealthStatus['jobs']
+  summary: Omit<HealthStatus['jobs'], 'byStatus'>
   items: JobItem[]
 }
 
@@ -188,6 +188,7 @@ export type UserFavorites = UserDetail['favorites']
 export type UserPlays = { page: number; limit: number; total: number; items: UserTrackItem[] }
 
 export interface JobItem {
+  group: string
   id: number
   type: string
   status: string

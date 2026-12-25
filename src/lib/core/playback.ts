@@ -172,6 +172,7 @@ async function resolvePlayableUpstreamResponse(
     upsertTrackFileStatus(track.id, quality, 'resolving_url')
     try {
       const resolved = await resolveMusicUrl(musicInfo, quality)
+      if (resolved.quality !== quality) upsertTrackFileStatus(track.id, quality, 'uncached')
       if (encryptedQQRequiresKey && isEncryptedQQAudioFileName(resolved.url)) {
         const message = 'Skipped encrypted QQ audio because a previous encrypted quality already required a local QQ Music key'
         attempts.push({ quality, error: message })
@@ -186,9 +187,7 @@ async function resolvePlayableUpstreamResponse(
         return undefined
       }
       if (!isEncryptedQQAudioFileName(resolved.url)) {
-        upsertTrackFileStatus(track.id, resolved.quality, 'failed', {
-          error: 'Redirected to non-encrypted upstream without local cache',
-        })
+        upsertTrackFileStatus(track.id, resolved.quality, 'redirected')
         return {
           url: resolved.url,
           quality: resolved.quality,
@@ -214,7 +213,6 @@ async function resolvePlayableUpstreamResponse(
         completion,
       }
     } catch (error) {
-      if (error instanceof MusicUrlConfigError) throw error
       const message = musicUrlErrorMessage(error)
       if (error instanceof MusicUrlResolveError) {
         attempts.push(...error.attempts)
@@ -222,7 +220,7 @@ async function resolvePlayableUpstreamResponse(
         attempts.push({ quality, error: message })
       }
       upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
-      if (error instanceof MusicUrlEndpointGoneError) throw error
+      if (error instanceof MusicUrlConfigError || error instanceof MusicUrlEndpointGoneError) throw error
       if (isMusicUrlUnavailableError(error) || isMusicUrlUnavailableMessage(message)) {
         markUnplayableQuality(musicInfo, quality, unplayableReason(error) ?? message)
       }

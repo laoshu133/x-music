@@ -97,7 +97,7 @@ export const getPlayableTrackFile = (source: OnlineSource, songmid: string, qual
     FROM track_files tf
     INNER JOIN tracks t ON t.id = tf.track_id
     WHERE t.source = ? AND t.songmid = ? AND tf.quality = ?
-      AND tf.status IN ('ready', 'tagging', 'cached_raw', 'failed')
+      AND tf.status IN ('ready', 'tagging', 'cached_raw', 'failed', 'redirected', 'uncached')
     ORDER BY
       CASE tf.status
         WHEN 'ready' THEN 0
@@ -149,6 +149,15 @@ export const isPlayableAudioPath = (filePath: string): boolean => {
   return isPlayableAudioFileName(filePath) && fs.existsSync(filePath)
 }
 
+export function recoverStaleTrackFiles(seconds = Number(process.env.TRACK_FILE_ACTIVE_STALE_SECONDS ?? 900)) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return 0
+  return db.prepare(`
+    UPDATE track_files SET status='uncached', error=NULL
+    WHERE status IN ('resolving_url','streaming_and_caching')
+      AND julianday(updated_at) < julianday('now', ?)
+  `).run('-' + seconds + ' seconds').changes
+}
+
 export const hasActiveTrackFile = (
   source: OnlineSource,
   songmid: string,
@@ -162,9 +171,7 @@ export const hasActiveTrackFile = (
   if (staleAfterSeconds > 0) {
     db.prepare(`
       UPDATE track_files
-      SET status = 'failed',
-          error = @error,
-          updated_at = CURRENT_TIMESTAMP
+      SET status = 'uncached', error = NULL
       WHERE id IN (
         SELECT tf.id
         FROM track_files tf
@@ -180,7 +187,6 @@ export const hasActiveTrackFile = (
       songmid,
       ...Object.fromEntries(qualities.map((quality, index) => [`quality${index}`, quality])),
       staleAge: `-${staleAfterSeconds} seconds`,
-      error: `Recovered stale active track file after ${staleAfterSeconds} seconds`,
     })
   }
 
@@ -221,6 +227,8 @@ export const upsertTrackFileStatus = (
       tagged_at = COALESCE(excluded.tagged_at, track_files.tagged_at),
       error = excluded.error,
       updated_at = excluded.updated_at
+    WHERE NOT (excluded.status IN ('redirected','resolving_url','uncached')
+      AND track_files.status IN ('ready','tagging','cached_raw','streaming_and_caching'))
   `).run({
     trackId,
     quality,

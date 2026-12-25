@@ -192,19 +192,21 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       })
     }
   }
-  const loadJobs = () => run(s => setJobs(s), () => fetchJson<JobsResult>('/api/jobs?limit=100'))
+  const [jobFilter, setJobFilter] = useState('')
+  const [jobOffset, setJobOffset] = useState(0)
+  const loadJobs = (status = jobFilter, offset = jobOffset) => {
+    setJobFilter(status)
+    setJobOffset(offset)
+    return run(s => setJobs(s), () => fetchJson<JobsResult>(`/api/jobs?limit=100&status=${status}&offset=${offset}`))
+  }
   const clearJobs = async (status: 'failed' | 'completed') => {
-    setMessage('')
-    setJobs({ loading: true, error: '', data: null })
+    if (!window.confirm(`确定永久删除全部${status === 'failed' ? '失败' : '完成'}记录？此操作无法撤销。`)) return
     try {
-      setJobs({
-        loading: false,
-        error: '',
-        data: await fetchJson<JobsResult>(`/api/jobs?status=${status}`, { method: 'DELETE' }),
-      })
+      await fetchJson(`/api/jobs?status=${status}`, { method: 'DELETE' })
+      await loadJobs('', 0)
       setMessage(status === 'failed' ? '已清空失败任务' : '已清空完成任务')
     } catch (error) {
-      setJobs({ loading: false, error: error instanceof Error ? error.message : String(error), data: null })
+      setMessage(error instanceof Error ? error.message : String(error))
     }
   }
   const loadUsers = () => run(s => setUsers(s), () => fetchJson<UsersResult>('/api/admin/users'))
@@ -591,7 +593,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
                   <button className="secondary-button compact-button" onClick={() => clearJobs('completed')} disabled={jobs.loading || !jobs.data?.summary.completed}>
                     <Trash2 size={15} />清空已完成
                   </button>
-                  <IconButton label="刷新" onClick={loadJobs} disabled={jobs.loading}><RefreshCw size={16} /></IconButton>
+                  <IconButton label="刷新" onClick={() => loadJobs()} disabled={jobs.loading}><RefreshCw size={16} /></IconButton>
                 </>
               ) : null}
               {view === 'users' ? (
@@ -686,7 +688,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
         {view === 'jobs' && (
           <section className="workspace">
             <Status state={jobs} />
-            {jobs.data ? <JobsPanel jobs={jobs.data} /> : null}
+            {jobs.data ? <JobsPanel jobs={jobs.data} filter={jobFilter} offset={jobOffset} load={loadJobs} onMessage={setMessage} /> : null}
           </section>
         )}
 

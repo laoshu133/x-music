@@ -65,6 +65,9 @@ export interface ResolvedMusicUrl {
 
 export type TrackFileStatus =
   | 'missing'
+  | 'redirected'
+  | 'evicted'
+  | 'uncached'
   | 'resolving_url'
   | 'streaming_and_caching'
   | 'cached_raw'

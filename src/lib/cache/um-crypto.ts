@@ -130,7 +130,7 @@ async function loadCommonJsModuleFromFile(filePath: string): Promise<UmCryptoMod
 }
 
 async function fetchPackageMetadata(): Promise<NpmPackageMetadata> {
-  const response = await fetch(packageMetadataUrl, { cache: 'no-store' })
+  const response = await fetch(packageMetadataUrl, { cache: 'no-store', signal: AbortSignal.timeout(10_000) })
   if (!response.ok) throw new Error(`UM crypto package lookup failed with ${response.status}`)
   return response.json() as Promise<NpmPackageMetadata>
 }
@@ -164,7 +164,7 @@ async function installPackage(
   }
 }
 
-async function findBestInstalledUmCrypto(): Promise<{ version: string; loaderPath: string } | undefined> {
+export async function findBestInstalledUmCrypto(): Promise<{ version: string; loaderPath: string } | undefined> {
   const entries = await readdir(packageRoot(), { withFileTypes: true }).catch(() => [])
   const installed = (await Promise.all(entries
     .filter(entry => entry.isDirectory())
@@ -179,7 +179,7 @@ async function findBestInstalledUmCrypto(): Promise<{ version: string; loaderPat
 }
 
 async function downloadFile(url: string, outputPath: string): Promise<void> {
-  const response = await fetch(url, { cache: 'no-store' })
+  const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(30_000) })
   if (!response.ok) throw new Error(`UM crypto package download failed with ${response.status}`)
   await writeFile(outputPath, Buffer.from(await response.arrayBuffer()))
 }

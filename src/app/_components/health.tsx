@@ -22,7 +22,8 @@ export function HealthPanel({
   const archiveJob = health.sync.jobs.archive_track ?? emptyJobMetrics()
   const webdavSyncJob = health.sync.jobs.sync_webdav_track ?? emptyJobMetrics()
   const tagJob = health.sync.jobs.tag_track_file ?? emptyJobMetrics()
-  const hasJobPressure = archiveJob.failed + webdavSyncJob.failed + tagJob.failed > 0
+  const recentFailed = health.jobs.recentFailed
+  const hasJobPressure = recentFailed > 0
   const hasQueuedJobs = archiveJob.queued + webdavSyncJob.queued + tagJob.queued > 0
   const accountLabel = health.account.qqNickname ?? (health.account.qqUin ? `QQ ${health.account.qqUin}` : '未登录')
   const pipelineTone = hasJobPressure ? 'bad' : hasQueuedJobs ? 'warn' : 'ok'
@@ -45,7 +46,7 @@ export function HealthPanel({
         <MetricCard icon={UserRound} label="QQ 授权" value={qqAuthLabel(health.account.qqAuthState)} detail={accountLabel} tone={health.account.qqAuthState === 'active' ? 'ok' : 'bad'} />
         <MetricCard icon={KeyRound} label="音源" value={health.config.missing.length ? '未配置' : '可用'} detail={health.config.missing.length ? '请检查设置' : undefined} tone={health.config.missing.length ? 'bad' : 'ok'} />
         <MetricCard icon={MonitorPlay} label="WebDAV 存储" value={health.account.webdavConfigured ? '已配置' : '未配置'} detail="Emby / Subsonic" tone={health.account.webdavConfigured ? 'ok' : 'warn'} />
-        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${archiveJob.queued + webdavSyncJob.queued + tagJob.queued} 等待 · ${archiveJob.failed + webdavSyncJob.failed + tagJob.failed} 失败`} tone={pipelineTone} />
+        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${archiveJob.queued + webdavSyncJob.queued + tagJob.queued} 等待 · 24 小时内 ${recentFailed} 失败`} tone={pipelineTone} />
       </section>
 
       <section className="ops-grid">
@@ -123,7 +124,7 @@ export function HealthPanel({
             <div>
               <span>同步失败</span>
               <strong>{health.favorites.failedCount}</strong>
-              <small>{health.favorites.failedCount ? '请查看任务' : '无需处理'}</small>
+              <small>{health.favorites.failedCount ? `近 24 小时 ${health.favorites.recentFailed ?? 0} 条 · 本地状态保留` : '无需处理'}</small>
             </div>
           </div>
         </article>
@@ -150,6 +151,11 @@ export function HealthPanel({
               <span>歌词 / 封面</span>
               <strong>{health.audioCache.lyrics + health.audioCache.covers}</strong>
               <small>{health.audioCache.lyrics} 份歌词 · {health.audioCache.covers} 张封面</small>
+            </div>
+            <div>
+              <span>直连 / 已清理</span>
+              <strong>{health.audioCache.byStatus.redirected ?? 0} / {health.audioCache.byStatus.evicted ?? 0}</strong>
+              <small>未计入缓存异常</small>
             </div>
             <div>
               <span>异常缓存</span>

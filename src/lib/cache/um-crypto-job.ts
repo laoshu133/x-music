@@ -6,15 +6,21 @@ import {
   createJob,
   failJob,
   requeueJob,
+  serializeJobError,
 } from '@/lib/jobs'
-import { refreshUmCrypto } from './um-crypto'
+import { refreshUmCrypto, findBestInstalledUmCrypto } from './um-crypto'
 
 export interface RefreshUmCryptoJobPayload {
-  reason: 'startup' | 'manual'
+  reason: 'startup' | 'manual' | 'scheduled'
   scheduledAt: string
 }
 
 export function enqueueRefreshUmCryptoJob(input: { reason: RefreshUmCryptoJobPayload['reason'] }): void {
+  if (input.reason !== 'manual' && db.prepare(`
+    SELECT 1 FROM jobs WHERE type='refresh_um_crypto'
+      AND datetime(updated_at) > datetime('now', CASE WHEN error LIKE '%403%' THEN '-3 days' ELSE '-1 day' END)
+      AND id=(SELECT MAX(id) FROM jobs WHERE type='refresh_um_crypto')
+  `).get()) return
   const existing = db.prepare(`
     SELECT id
     FROM jobs
@@ -40,21 +46,28 @@ export async function processOneRefreshUmCryptoJob(maxAttempts: number): Promise
   })
   if (!job) return false
 
-  try {
-    const result = await refreshUmCrypto()
-    completeJob(job.id)
-    console.log(`completed UM crypto refresh job ${job.id}: ${result.status} ${result.version} ${result.path}`)
-  } catch (error) {
-    if (job.attempts >= maxAttempts) {
-      failJob(job.id, error)
-      console.error(`failed UM crypto refresh job ${job.id}`, error)
-    } else {
-      requeueJob(job.id, error, maxAttempts)
-      console.warn(`requeued UM crypto refresh job ${job.id}`, error)
-    }
-  }
-
+  await runRefresh(job, maxAttempts, false)
   return true
+}
+
+async function runRefresh(job: { id: number; attempts: number }, maxAttempts: number, propagate: boolean) {
+  try {
+    await refreshUmCrypto()
+    completeJob(job.id)
+  } catch (error) {
+    const message = serializeJobError(error)
+    const permanent = /failed with (401|403|404)\b/.test(message)
+    if (!permanent && job.attempts < maxAttempts) {
+      requeueJob(job.id, error, maxAttempts)
+    } else if (await findBestInstalledUmCrypto().catch(() => undefined)) {
+      db.prepare(`UPDATE jobs SET status='warning', error=?, next_run_at=NULL,
+        updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(message, job.id)
+    } else {
+      failJob(job.id, error)
+    }
+    console.warn('Dependency update', job.id, message)
+    if (propagate) throw error
+  }
 }
 
 export async function processRefreshUmCryptoJobById(jobId: number): Promise<void> {
@@ -66,16 +79,5 @@ export async function processRefreshUmCryptoJobById(jobId: number): Promise<void
   })
   if (!job) return
 
-  try {
-    const result = await refreshUmCrypto()
-    completeJob(job.id)
-    console.log(`completed UM crypto refresh job ${job.id}: ${result.status} ${result.version} ${result.path}`)
-  } catch (error) {
-    if (job.attempts >= maxAttempts) {
-      failJob(job.id, error)
-    } else {
-      requeueJob(job.id, error, maxAttempts)
-    }
-    throw error
-  }
+  await runRefresh(job, maxAttempts, true)
 }

@@ -873,7 +873,7 @@ test('track cache cleanup removes old failed track files and clears database pat
       status: string
       finalPath?: string | null
     }
-    assert.equal(row.status, 'missing')
+    assert.equal(row.status, 'evicted')
     assert.equal(row.finalPath, null)
   } finally {
     rmSync(path.join(appConfig.musicDir, 'Cleanup Failed Artist'), { recursive: true, force: true })
@@ -914,7 +914,7 @@ test('track cache cleanup prunes oldest ready media when cache exceeds size limi
       status: string
       finalPath?: string | null
     }
-    assert.equal(oldRow.status, 'missing')
+    assert.equal(oldRow.status, 'evicted')
     assert.equal(oldRow.finalPath, null)
     assert.equal(newRow.status, 'ready')
     assert.equal(newRow.finalPath, newPath)
@@ -1268,7 +1268,7 @@ exports.detectAudioType = () => ({ audioType: 'mp3', needMore: false });
     }), true)
     assert.equal(archiveDownloads, 1)
 
-    enqueueRefreshUmCryptoJob({ reason: 'startup' })
+    enqueueRefreshUmCryptoJob({ reason: 'manual' })
     assert.equal(await processWorkerTick({
       scheduleCleanupResourceCacheJob: false,
       scheduleQQAuthSweep: false,
@@ -1309,7 +1309,7 @@ async function createUmCryptoPackage(input: {
   return readFileSync(input.archivePath)
 }
 
-test('WebDAV sync job fails unsupported audio containers without scanning Emby', async () => {
+test('WebDAV sync job skips unsupported audio containers without scanning Emby', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_UNSUPPORTED_${Date.now()}`
   const rawPath = `/tmp/x-music-${songmid}.mgg`
@@ -1334,7 +1334,7 @@ test('WebDAV sync job fails unsupported audio containers without scanning Emby',
 
     assert.equal(await processOneWebdavSyncJob(1), true)
     const job = getJob(created.id)
-    assert.equal(job?.status, 'failed')
+    assert.equal(job?.status, 'skipped')
     assert.match(job?.error ?? '', /not syncable to WebDAV/)
     assert.deepEqual(requests, [])
   } finally {

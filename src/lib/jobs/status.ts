@@ -17,6 +17,8 @@ interface JobRecord {
 }
 
 export interface JobSummary {
+  recentFailed: number
+  warnings: number
   total: number
   queued: number
   running: number
@@ -28,6 +30,7 @@ export interface JobSummary {
 export function listJobs(input: {
   status?: JobStatus | string
   type?: string
+  offset?: number
   limit?: number
 } = {}): JobRow[] {
   const clauses: string[] = []
@@ -52,13 +55,15 @@ export function listJobs(input: {
         WHEN 'running' THEN 0
         WHEN 'queued' THEN 1
         WHEN 'failed' THEN 2
-        WHEN 'completed' THEN 3
-        ELSE 4
+        WHEN 'warning' THEN 3
+        WHEN 'skipped' THEN 4
+        WHEN 'completed' THEN 5
+        ELSE 6
       END,
       updated_at DESC,
       id DESC
-    LIMIT @limit
-  `).all({ ...params, limit }) as JobRecord[]
+    LIMIT @limit OFFSET @offset
+  `).all({ ...params, limit, offset: input.offset ?? 0 }) as JobRecord[]
 
   return rows.map(parseJobRecord)
 }
@@ -75,12 +80,15 @@ export function getJobDetail(id: number): JobRow | null {
 
 export function getJobSummary(): JobSummary {
   const rows = db.prepare(`
-    SELECT type, status, COUNT(*) AS count
+    SELECT type, status, COUNT(*) AS count,
+      SUM(datetime(updated_at) >= datetime('now','-24 hours')) AS recent
     FROM jobs
     GROUP BY type, status
-  `).all() as Array<{ type: string; status: string; count: number }>
+  `).all() as Array<{ type: string; status: string; count: number; recent: number }>
 
   const summary: JobSummary = {
+    recentFailed: 0,
+    warnings: 0,
     total: 0,
     queued: 0,
     running: 0,
@@ -90,6 +98,8 @@ export function getJobSummary(): JobSummary {
   }
 
   for (const row of rows) {
+    if (row.status === 'failed') summary.recentFailed += row.recent
+    if (row.status === 'warning') summary.warnings += row.count
     summary.total += row.count
     if (row.status === 'queued') summary.queued += row.count
     if (row.status === 'running') summary.running += row.count

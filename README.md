@@ -172,7 +172,7 @@ Optional:
 ## Architecture Notes
 
 - Next.js serves the UI, API routes, and Emby and Subsonic gateways.
-- The worker handles queued jobs using SQLite-backed job rows.
+- The worker handles queued jobs using SQLite-backed job rows. See [task operations and recovery](docs/task-operations.md).
 - QQ Music private APIs are used conservatively and must be treated as unstable.
 - With the Obscura socket configured, script sources go directly to the isolated runner. Direct API sources retain their configured authentication. See [source diagnostics](docs/lx-source-diagnostics.md).
 - XMusic manages player authentication locally. WebDAV credentials are stored per user and masked in settings responses.

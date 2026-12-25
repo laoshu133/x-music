@@ -59,12 +59,12 @@ export async function cleanupTrackCache(options: CleanupTrackCacheOptions = {}):
 
   const result: CleanupTrackCacheResult = { deleted: 0, bytes: 0, byReason: {} }
   for (const candidate of candidates.values()) {
-    await rm(candidate.filePath, { force: true }).catch(() => undefined)
+    if (candidate.reason !== 'missing_track_file_record') await rm(candidate.filePath, { force: true })
     updateResult(result, candidate.reason, candidate.size)
     if (candidate.trackFileId && candidate.columns?.length) {
       updateTrackFileAfterDelete(candidate)
     } else {
-      clearTrackFilePathReferences(candidate.filePath, candidate.reason)
+      clearTrackFilePathReferences(candidate.filePath)
     }
     await pruneEmptyDirectory(path.dirname(candidate.filePath)).catch(() => undefined)
   }
@@ -207,18 +207,19 @@ async function listFiles(directory: string): Promise<string[]> {
   return result
 }
 
-function clearTrackFilePathReferences(filePath: string, reason: string): void {
+function clearTrackFilePathReferences(filePath: string): void {
   for (const column of ['raw_path', 'final_path', 'lyrics_path', 'cover_path']) {
     db.prepare(`
       UPDATE track_files
       SET ${column} = NULL,
-          status = 'missing',
-          error = @error,
+          status = CASE WHEN @invalidate AND (@raw=0 OR final_path IS NULL) THEN 'evicted' ELSE status END,
+          error = CASE WHEN @invalidate AND (@raw=0 OR final_path IS NULL) THEN NULL ELSE error END,
           updated_at = CURRENT_TIMESTAMP
       WHERE ${column} = @filePath
     `).run({
       filePath,
-      error: `Local cache file removed by cleanup: ${reason}`,
+      raw: column === 'raw_path' ? 1 : 0,
+      invalidate: column === 'final_path' || column === 'raw_path' ? 1 : 0,
     })
   }
 }
@@ -229,14 +230,17 @@ function updateTrackFileAfterDelete(candidate: FileCandidate): void {
   db.prepare(`
     UPDATE track_files
     SET ${columns.map(column => `${column} = NULL`).join(', ')},
-        status = CASE WHEN @markMissing THEN 'missing' ELSE status END,
-        error = CASE WHEN @markMissing THEN @error ELSE error END,
+        status = CASE WHEN @markMissing AND (@raw=0 OR final_path IS NULL) THEN @status ELSE status END,
+        error = CASE WHEN @markMissing AND (@raw=0 OR final_path IS NULL) THEN @error ELSE error END,
         updated_at = CURRENT_TIMESTAMP
-    WHERE id = @id
+    WHERE id = @id AND ${columns.map(column => `${column} = @filePath`).join(' AND ')}
   `).run({
     id: candidate.trackFileId,
-    markMissing: candidate.markMissing ? 1 : 0,
-    error: `Local cache file removed by cleanup: ${candidate.reason}`,
+    filePath: candidate.filePath,
+    raw: columns.includes('raw_path') ? 1 : 0,
+    markMissing: candidate.markMissing && columns.some(c => c === 'final_path' || c === 'raw_path') ? 1 : 0,
+    status: candidate.reason === 'missing_track_file_record' ? 'missing' : 'evicted',
+    error: candidate.reason === 'missing_track_file_record' ? 'Cached file is missing on disk' : null,
   })
 }
 

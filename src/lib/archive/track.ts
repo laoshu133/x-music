@@ -93,6 +93,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
     try {
       upsertTrackFileStatus(track.id, quality, 'resolving_url')
       const resolved = await resolveMusicUrl(musicInfo, quality)
+      if (resolved.quality !== quality) upsertTrackFileStatus(track.id, quality, 'uncached')
       const { response, completion } = await createUpstreamTeeResponse(
         resolved.url,
         track,

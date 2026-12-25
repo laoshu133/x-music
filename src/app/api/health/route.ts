@@ -5,6 +5,7 @@ import { listResourceCacheSummary } from '@/lib/cache/resources'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime } from '@/lib/db/time'
 import { getFavoriteSummary } from '@/lib/db/favorites'
+import { publicJobError } from '@/lib/jobs/errors'
 import { getJobSummary } from '@/lib/jobs/status'
 import { getCurrentAccount } from '@/lib/session'
 import type { AccountRecord } from '@/lib/db/accounts'
@@ -138,6 +139,8 @@ const getJobStatus = () => {
       completed: summary.completed,
       failed: summary.failed,
     },
+    recentFailed: summary.recentFailed,
+    warnings: summary.warnings,
     byType: summary.byType,
     total: summary.total,
     queued: summary.queued,
@@ -154,6 +157,8 @@ const emptyJobStatus = () => ({
     completed: 0,
     failed: 0,
   },
+  recentFailed: 0,
+  warnings: 0,
   byType: {},
   total: 0,
   queued: 0,
@@ -247,26 +252,29 @@ const getJobTypeStatus = (type: string, isAdmin: boolean, account: AccountRecord
     params.userId = account.userId
   }
   const rows = db.prepare(`
-    SELECT status, COUNT(*) AS count
+    SELECT status, COUNT(*) AS count, SUM(datetime(updated_at)>=datetime('now','-24 hours')) AS recent
     FROM jobs
     WHERE ${clauses.join(' AND ')}
     GROUP BY status
-  `).all(params) as Array<{ status: string; count: number }>
+  `).all(params) as Array<{ status: string; count: number; recent: number }>
 
-  const result = { total: 0, queued: 0, running: 0, completed: 0, failed: 0 }
+  const result = { recentFailed: 0, total: 0, queued: 0, running: 0, completed: 0, failed: 0 }
   for (const row of rows) {
     result.total += row.count
     if (row.status === 'queued') result.queued += row.count
     if (row.status === 'running') result.running += row.count
     if (row.status === 'completed') result.completed += row.count
-    if (row.status === 'failed') result.failed += row.count
+    if (row.status === 'failed') {
+      result.failed += row.count
+      result.recentFailed += row.recent
+    }
   }
   return result
 }
 
 const recentJobFailures = (account: AccountRecord | undefined) => {
   const params: Record<string, unknown> = {}
-  const clauses = ["status = 'failed'"]
+  const clauses = ["status = 'failed'", "datetime(updated_at) >= datetime('now','-24 hours')"]
   if (account?.userId) {
     clauses.push('(user_id = @userId OR scope = \'global\')')
     params.userId = account.userId
@@ -281,7 +289,7 @@ const recentJobFailures = (account: AccountRecord | undefined) => {
   return rows.map(row => ({
     id: row.id,
     type: row.type,
-    error: row.error ?? '',
+    error: publicJobError(row.error ?? ''),
     updatedAt: normalizeDbDateTime(row.updatedAt),
   }))
 }

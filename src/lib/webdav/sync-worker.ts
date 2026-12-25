@@ -3,7 +3,7 @@ import { getPlayableTrackFile, isPlayableAudioFileName, isPlayableAudioPath, mar
 import { appConfig } from '@/lib/config'
 import { getAccountByUserId, type AccountRecord } from '@/lib/db/accounts'
 import path from 'node:path'
-import { claimJobById, claimNextJob, completeJob, failJob, requeueJob, type JobRow } from '@/lib/jobs'
+import { claimJobById, claimNextJob, completeJob, failJob, skipJob, requeueJob, type JobRow } from '@/lib/jobs'
 import { qualityFallbacks } from '@/lib/music-url/resolve'
 import { highestAvailableQuality } from '@/lib/quality'
 import type { SyncWebdavTrackJobPayload } from './sync'
@@ -90,7 +90,7 @@ async function processClaimedWebdavSyncJob(
       return
     }
     if (!account.webdavDsn || account.status !== 'active') {
-      failJob(job.id, 'WebDAV storage is not configured for an active account')
+      skipJob(job.id, 'WebDAV storage is not configured for an active account')
       return
     }
     const row = await waitForCachedMedia(job.payload, {
@@ -98,7 +98,7 @@ async function processClaimedWebdavSyncJob(
       pollIntervalMs: options.cachePollIntervalMs,
     })
     if (row?.unsupportedPath) {
-      failJob(job.id, `Cached file format is not syncable to WebDAV: ${row.unsupportedPath}`)
+      skipJob(job.id, 'Cached file format is not syncable to WebDAV')
       return
     }
     const mediaPath = row?.finalPath ?? row?.rawPath

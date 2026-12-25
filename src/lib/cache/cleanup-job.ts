@@ -1,6 +1,6 @@
 import { cleanupResourceCache } from '@/lib/cache/resources'
 import { db } from '@/lib/db'
-import { claimJobById, claimNextJob, completeJob, createJob, failJob, requeueJob } from '@/lib/jobs'
+import { claimJobById, claimNextJob, completeJob, createJob, failJob, requeueJob, serializeJobError } from '@/lib/jobs'
 import { cleanExpiredMusicUrlCandidates } from '@/lib/music-url/candidates'
 
 export interface CleanupResourceCacheJobPayload {
@@ -39,10 +39,10 @@ export async function processOneCleanupResourceCacheJob(maxAttempts = 3): Promis
   } catch (error) {
     if (job.attempts >= maxAttempts) {
       failJob(job.id, error)
-      console.error(`failed resource cache cleanup job ${job.id}`, error)
+      console.error(`failed resource cache cleanup job ${job.id}`, serializeJobError(error))
     } else {
       requeueJob(job.id, error, maxAttempts)
-      console.warn(`requeued resource cache cleanup job ${job.id}`, error)
+      console.warn(`requeued resource cache cleanup job ${job.id}`, serializeJobError(error))
     }
   }
 

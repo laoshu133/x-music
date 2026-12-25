@@ -1,3 +1,4 @@
+import { migrateTaskHistory } from './task-migration'
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
@@ -40,6 +41,10 @@ export const db = withDatabaseInitLock(() => {
     UPDATE jobs SET type='sync_webdav_track' WHERE type='sync_emby_track';
     UPDATE sync_events SET type='webdav' WHERE type='emby_webdav';
   `)
+  const tools = path.join(appConfig.toolsDir, 'um-crypto')
+  const installed = fs.existsSync(tools) && fs.readdirSync(tools).some(version =>
+    fs.existsSync(path.join(tools, version, 'package/dist/loader-inline.js')))
+  migrateTaskHistory(database, installed)
   if (process.env.NODE_ENV === 'test') createLegacyTestView(database)
   database.prepare(`
     INSERT INTO app_meta (key, value, updated_at)

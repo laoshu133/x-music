@@ -1,8 +1,9 @@
+import { publicJobError } from './errors'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeNullableDbDateTime } from '@/lib/db/time'
 import { encryptSecret } from '@/lib/security'
 
-export type JobStatus = 'queued' | 'running' | 'completed' | 'failed'
+export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'warning' | 'ignored' | 'archived' | 'recovered' | 'skipped'
 
 export type JobType = 'archive_track' | 'tag_track_file' | 'sync_webdav_track' | 'cleanup_resource_cache' | 'cleanup_track_cache' | 'refresh_um_crypto'
 
@@ -205,14 +206,23 @@ export function claimJobById<TPayload = unknown>(
 export function completeJob(id: number): void {
   ensureJobsTable()
 
-  db.prepare(`
-    UPDATE jobs
-    SET status = 'completed',
-        error = NULL,
-        next_run_at = NULL,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = @id
-  `).run({ id })
+  db.transaction(() => {
+    db.prepare(`UPDATE jobs SET status='completed', error=NULL, next_run_at=NULL,
+      updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(id)
+    db.prepare(`UPDATE jobs AS prior SET status='recovered'
+      WHERE prior.status IN ('failed','warning','skipped') AND prior.id < ?
+        AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=? AND prior.type=j.type AND prior.user_id IS j.user_id
+          AND (j.type IN ('refresh_um_crypto','cleanup_track_cache','cleanup_resource_cache')
+            OR (j.type='tag_track_file' AND json_extract(prior.payload_json,'$.trackFileId')=json_extract(j.payload_json,'$.trackFileId'))
+            OR (j.type IN ('archive_track','sync_webdav_track')
+              AND json_extract(prior.payload_json,'$.source')=json_extract(j.payload_json,'$.source')
+              AND json_extract(prior.payload_json,'$.songmid')=json_extract(j.payload_json,'$.songmid'))))`).run(id,id)
+  })()
+}
+
+export function skipJob(id: number, reason: string) {
+  db.prepare(`UPDATE jobs SET status='skipped',error=?,next_run_at=NULL,updated_at=CURRENT_TIMESTAMP
+    WHERE id=? AND status='running'`).run(publicJobError(reason), id)
 }
 
 export function failJob(id: number, error: unknown): void {
@@ -282,7 +292,7 @@ function describeError(error: Error | Record<string, unknown>): string {
 }
 
 function truncateError(value: string): string {
-  return value.length > 2000 ? `${value.slice(0, 1997)}...` : value
+  return publicJobError(value)
 }
 
 export function clearStaleRunningJobs(options: ClearStaleJobsOptions): StaleRunningJobsResult {

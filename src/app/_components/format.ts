@@ -3,6 +3,9 @@ export function jobTypeLabel(type: string): string {
   if (type === 'archive_track') return '歌曲归档'
   if (type === 'sync_webdav_track') return 'WebDAV 归档'
   if (type === 'tag_track_file') return '标签整理'
+  if (type === 'refresh_um_crypto') return 'UM Crypto 更新'
+  if (type === 'cleanup_track_cache') return '音频缓存清理'
+  if (type === 'cleanup_resource_cache') return '资源缓存清理'
   return type
 }
 

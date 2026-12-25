@@ -367,8 +367,8 @@ test('play API redirects non-encrypted LX CDN URLs instead of proxying first pla
       INNER JOIN tracks t ON t.id = tf.track_id
       WHERE t.source = 'tx' AND t.songmid = ? AND tf.quality = '320k'
     `).get(songmid) as { status: string; error: string | null } | undefined
-    assert.equal(row?.status, 'failed')
-    assert.equal(row?.error, 'Redirected to non-encrypted upstream without local cache')
+    assert.equal(row?.status, 'redirected')
+    assert.equal(row?.error, null)
   } finally {
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
   }

@@ -16,7 +16,7 @@ export interface FavoriteRecord extends MusicInfo {
   updatedAt: string
 }
 
-export interface FavoriteSummary { favoriteCount: number; pendingCount: number; failedCount: number }
+export interface FavoriteSummary { favoriteCount: number; pendingCount: number; failedCount: number; recentFailed: number }
 export interface FavoriteSyncResult { synced: number; failed: number; total: number; errors: Array<{ songmid: string; error: string }> }
 export interface FavoriteSyncFailureResult {
   record?: FavoriteRecord
@@ -240,10 +240,11 @@ export const getFavoriteSummary = (userId: string): FavoriteSummary => {
   const row = db.prepare(`
     SELECT SUM(desired_state = 'favorite') AS favorite_count,
            SUM(sync_state = 'pending') AS pending_count,
-           SUM(sync_state = 'failed') AS failed_count
+           SUM(sync_state = 'failed') AS failed_count,
+           SUM(sync_state = 'failed' AND datetime(updated_at)>=datetime('now','-24 hours')) AS recent
     FROM user_favorites WHERE user_id = ?
-  `).get(userId) as { favorite_count: number | null; pending_count: number | null; failed_count: number | null }
-  return { favoriteCount: row.favorite_count ?? 0, pendingCount: row.pending_count ?? 0, failedCount: row.failed_count ?? 0 }
+  `).get(userId) as { favorite_count: number | null; pending_count: number | null; failed_count: number | null; recent: number | null }
+  return { favoriteCount: row.favorite_count ?? 0, pendingCount: row.pending_count ?? 0, failedCount: row.failed_count ?? 0, recentFailed: row.recent ?? 0 }
 }
 
 function getFavoriteRecord(userId: string, source: OnlineSource, songmid: string): FavoriteRecord | undefined {
