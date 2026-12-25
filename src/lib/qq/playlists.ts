@@ -2,7 +2,7 @@ import { requireQQLoginState } from './account'
 import { buildQQFavoriteComm } from './favorites'
 import type { QQPlaylistDetail } from '@/lib/types'
 import { decodeHtml } from './format'
-import { qqGet, QQMusicError, qqSignedEncryptedPost } from './http'
+import { qqGet, QQMusicError, qqSignedEncryptedPost, qqSignedPost } from './http'
 import { compactSongs, mapQQPlaylistDetailInfo, type QQSong } from './mapper'
 
 type QQPlaylistDetailResponse = {
@@ -82,7 +82,7 @@ export async function getQQPlaylistDetail(idOrUrl: string, cookie?: string): Pro
 type WriteResult = { tid?: number | string; dirId?: number; dirName?: string }
 type WriteResponse = { code: number; req_0?: { code: number; data?: { retCode?: number; result?: WriteResult } } }
 
-export async function writeQQPlaylist(cookie: string, method: 'AddPlaylist' | 'DelPlaylist' | 'AddSonglist' | 'DelSonglist',
+export async function writeQQPlaylist(cookie: string, method: 'AddPlaylist' | 'EditPlaylist' | 'DelPlaylist' | 'AddSonglist' | 'DelSonglist',
   param: Record<string, unknown>) {
   const login = requireQQLoginState({ cookie })
   const detail = method.endsWith('Songlist')
@@ -95,8 +95,41 @@ export async function writeQQPlaylist(cookie: string, method: 'AddPlaylist' | 'D
     throw new QQMusicError('QQ playlist write rejected', 502)
   }
   const result = item.data.result
-  if (!detail && (!result?.dirId || (method === 'DelPlaylist' && result.dirId !== param.dirId))) {
+  if (!detail && method !== 'EditPlaylist' && (!result?.dirId || (method === 'DelPlaylist' && result.dirId !== param.dirId))) {
     throw new QQMusicError('QQ playlist change not confirmed', 502)
   }
   return result
+}
+
+type Directory = {
+  id: number | string; dirid: number; host_uin?: number; encrypt_uin?: string
+  title: string; desc: string; picurl: string; picurl2: string; dir_show: number
+  vec_tagid?: number[]; tag?: { id: number }[]
+}
+
+export async function getQQPlaylistMetadata(cookie: string, id: string, dirId: number) {
+  const login = requireQQLoginState({ cookie })
+  const { g_tk } = buildQQFavoriteComm(login)
+  const response = await qqSignedPost<{
+    code: number; req?: { code: number; data?: { dirinfo?: Directory } }
+  }>({
+    comm: { ct: 24, cv: 4747474, uin: login.uin, g_tk, authst: login.qqmusicKey },
+    req: {
+      module: 'music.srfDissInfo.aiDissInfo', method: 'uniform_get_Dissinfo',
+      param: { dirid: dirId, optype: 3, tag: 1, userinfo: 0, pic_dpi: 300 },
+    },
+  }, { headers: { cookie: login.cookie }, signal: AbortSignal.timeout(10000) })
+  const d = response.req?.data?.dirinfo
+  const tags = Array.isArray(d?.tag) ? d.tag.map(t => t.id) : undefined
+  const ids = d?.vec_tagid?.length ? d.vec_tagid : tags ?? d?.vec_tagid
+  if (response.code !== 0 || response.req?.code !== 0 || !d || String(d.id) !== id || d.dirid !== dirId ||
+    (!d.host_uin && !d.encrypt_uin) || (d.host_uin && String(d.host_uin) !== login.uin) ||
+    (d.encrypt_uin && d.encrypt_uin !== login.encryptedUin) ||
+    typeof d.title !== 'string' || !d.title.trim() || typeof d.desc !== 'string' ||
+    typeof d.picurl !== 'string' || typeof d.picurl2 !== 'string' || !Number.isSafeInteger(d.dir_show) ||
+    !Array.isArray(ids) || ids.some(tag => !Number.isSafeInteger(tag) || tag <= 0) ||
+    (tags?.length && tags.join(',') !== ids.join(','))) {
+    throw new QQMusicError('QQ playlist metadata could not be verified', 502)
+  }
+  return { name: d.title, comment: d.desc, image: d.picurl, image2: d.picurl2, tags: ids.join(','), visibility: d.dir_show }
 }

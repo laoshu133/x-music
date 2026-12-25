@@ -74,8 +74,13 @@ export async function handlePlaylistMutationRequest(request: Request, path: stri
     (request.method === 'DELETE' && (!remove.length || add.length))) {
     return Response.json({ error: 'Invalid playlist parameters' }, { status: 400 })
   }
-  if ((!create && !items) || (request.method !== 'DELETE' && remove.length) ||
-    body.IsPublic || query.get('IsPublic') === 'true' || body.Overview) {
+  const metadata = !create && !items && request.method === 'POST'
+  if (metadata && ((name !== undefined && typeof name !== 'string') ||
+    (body.Overview !== undefined && typeof body.Overview !== 'string') || add.length || remove.length)) {
+    return Response.json({ error: 'Invalid playlist metadata' }, { status: 400 })
+  }
+  if ((!create && !items && !metadata) || (request.method !== 'DELETE' && remove.length) ||
+    body.IsPublic || query.get('IsPublic') === 'true' || (!metadata && body.Overview)) {
     return playlistMutationError(new PlaylistError('unsupported'))
   }
   try {
@@ -87,7 +92,8 @@ export async function handlePlaylistMutationRequest(request: Request, path: stri
       songs.push(stored.song)
     }
     const id = await editPlaylist(account, {
-      id: ref?.kind === 'qq-playlist' ? ref.id : undefined, name, add: songs, remove: remove.map(Number),
+      id: ref?.kind === 'qq-playlist' ? ref.id : undefined, name: metadata || create ? name : undefined,
+      comment: metadata ? body.Overview : undefined, add: songs, remove: remove.map(Number),
     })
     return create ? Response.json({ Id: playlistVirtualId(id) }) : new Response(null, { status: 204 })
   } catch (error) {

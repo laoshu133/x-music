@@ -138,6 +138,10 @@ test('Subsonic creates an owned QQ list, Emby edits and deletes it, and mismatch
   let exists = false
   let added = false
   let owner = account.qqUin
+  let title = 'Fixture'
+  let desc = 'Keep'
+  let confirm = true
+  let directoryId = 23
   const writes: string[] = []
   t.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
     if (String(input).includes('disstid=450')) return Response.json({ code: 0, cdlist: [{
@@ -149,7 +153,11 @@ test('Subsonic creates an owned QQ list, Emby edits and deletes it, and mismatch
       if (method === 'AddPlaylist') exists = true
       else {
         assert.equal(param.dirId, 23)
-        if (method === 'DelPlaylist') exists = false
+        if (method === 'EditPlaylist') {
+          assert.deepEqual(param, { dirId: 23, mask: 95, dirNewName: 'Renamed', dirNewDesc: param.dirNewDesc,
+            dirNewPicUrl: 'cover', dirNewPicUrl2: 'large', dirNewtaglist: '3,8', dirShow: 0 })
+          if (confirm) { title = param.dirNewName; desc = param.dirNewDesc }
+        } else if (method === 'DelPlaylist') exists = false
         else {
           assert.equal(param.v_songInfo[0].songId, 45)
           added = method === 'AddSonglist'
@@ -158,17 +166,36 @@ test('Subsonic creates an owned QQ list, Emby edits and deletes it, and mismatch
       return Response.json({ code: 0, req_0: { code: 0, data: { retCode: 0, result: { dirId: 23, tid: 450 } } } })
     }
     const req = JSON.parse(String(init.body)).req
+    if (req.method === 'uniform_get_Dissinfo') return Response.json({ code: 0, req: { code: 0, data: { dirinfo: {
+      id: 450, dirid: directoryId, host_uin: 0, encrypt_uin: 'unit-user', title, desc, picurl: 'cover', picurl2: 'large',
+      vec_tagid: [3, 8], dir_show: 0,
+    } } } })
     const data = req.method === 'GetPlaylistByUin'
-      ? { v_playlist: exists ? [{ tid: 450, dirId: 23, dirName: 'Fixture', uin: owner }] : [] } : { v_list: [] }
+      ? { v_playlist: exists ? [{ tid: 450, dirId: 23, dirName: title, desc, uin: owner }] : [] } : { v_list: [] }
     return Response.json({ code: 0, req: { code: 0, data } })
   })
   const created = await sonic('createPlaylist', { name: 'Fixture', songId: songVirtualId(song) })
   assert.equal(created.playlist.songCount, 1)
   assert.equal(created.playlist.owner, user.username)
-  const rename = await sonic('updatePlaylist', { playlistId: 'qq_450', name: 'Unsupported rename' })
-  assert.equal(rename.error.code, 50)
-  assert.match(rename.error.message, /Unsupported/)
   const key = playlistVirtualId('450')
+  const update = (comment: string) => dispatchPlayerRequest(new Request('https://local/Items/' + key, {
+    method: 'POST', headers: { 'X-Emby-Token': token, 'content-type': 'application/json' },
+    body: JSON.stringify({ Overview: comment }),
+  }))
+  directoryId = 24
+  assert.equal((await update('Wrong ID')).status, 502)
+  directoryId = 23
+  owner = second.qqUin
+  assert.equal((await update('Wrong user')).status, 403)
+  owner = account.qqUin
+  assert.equal((await sonic('updatePlaylist', { playlistId: 'qq_450', name: 'Renamed' })).status, 'ok')
+  assert.equal(desc, 'Keep')
+  assert.equal((await update('New')).status, 204)
+  const changed = (await sonic('getPlaylist', { id: 'qq_450' })).playlist
+  assert.equal(changed.comment, 'New')
+  assert.equal(changed.name, 'Renamed')
+  confirm = false
+  assert.equal((await update('Not saved')).status, 502)
   const path = '/Playlists/' + key + '/Items'
   assert.equal((await emby(path + '?EntryIds=0', 'DELETE')).status, 204)
   assert.equal((await sonic('getPlaylist', { id: 'qq_450' })).playlist.songCount, 0)
@@ -178,7 +205,7 @@ test('Subsonic creates an owned QQ list, Emby edits and deletes it, and mismatch
   owner = account.qqUin
   assert.equal((await emby('/Items/Delete?Ids=' + key, 'POST')).status, 204)
   assert.equal((await sonic('getPlaylist', { id: 'qq_450' })).error.code, 70)
-  assert.deepEqual(writes, ['AddPlaylist', 'AddSonglist', 'DelSonglist', 'AddSonglist', 'DelPlaylist'])
+  assert.deepEqual(writes, ['AddPlaylist', 'AddSonglist', 'EditPlaylist', 'EditPlaylist', 'EditPlaylist', 'DelSonglist', 'AddSonglist', 'DelPlaylist'])
 })
 
 test('Emby favorite changes require QQ verification and update Subsonic without a second collection read', async t => {

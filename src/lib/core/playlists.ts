@@ -2,7 +2,7 @@ import type { AccountRecord } from '@/lib/db/accounts'
 import type { MusicInfo } from '@/lib/types'
 import { readQQSongId } from '@/lib/qq/lyrics'
 import { getQQSongDetail } from '@/lib/qq/song'
-import { writeQQPlaylist } from '@/lib/qq/playlists'
+import { getQQPlaylistMetadata, writeQQPlaylist } from '@/lib/qq/playlists'
 import type { UserPlaylist } from '@/lib/qq/user'
 import { PlaylistError } from './playlist-scope'
 import { ownedLists, readDetail } from './playlist-source'
@@ -32,7 +32,8 @@ async function songInfo(song: MusicInfo) {
 
 export function editPlaylist(account: AccountRecord, edit: Edit) {
   return serializeWrite(account, async () => {
-    if (edit.comment !== undefined || (edit.id && edit.replace)) throw new PlaylistError('unsupported')
+    if ((!edit.id && edit.comment !== undefined) || (edit.id && edit.replace) ||
+      (edit.name !== undefined && !edit.name.trim())) throw new PlaylistError('unsupported')
     if (edit.id !== undefined && !/^[1-9]\d*$/.test(edit.id)) throw new PlaylistError('missing')
     let id = edit.id
     let dirId: number | undefined
@@ -41,7 +42,7 @@ export function editPlaylist(account: AccountRecord, edit: Edit) {
       const info = (await ownedLists(account, 'foreground', true)).find(item => item.id === id)
       if (!editable(info)) throw new PlaylistError('readonly')
       dirId = info!.dirId
-      if (edit.name !== undefined && edit.name !== info!.name) throw new PlaylistError('unsupported')
+
       if (edit.remove?.length) {
         const { songs } = await readDetail(account, id, 'foreground', true)
         remove = edit.remove.map(i => {
@@ -52,13 +53,33 @@ export function editPlaylist(account: AccountRecord, edit: Edit) {
     } else if (!edit.name?.trim() || edit.delete || edit.remove?.length) throw new PlaylistError('missing')
     const add = await Promise.all((edit.add ?? []).map(songInfo))
     const del = await Promise.all(remove.map(songInfo))
-    if (id && !edit.delete && !add.length && !del.length) throw new PlaylistError('unsupported')
+    const metadata = edit.name !== undefined || edit.comment !== undefined
+    if (id && !metadata && !edit.delete && !add.length && !del.length) throw new PlaylistError('unsupported')
     const write = (method: Parameters<typeof writeQQPlaylist>[1], param: Record<string, unknown>) =>
       schedule(() => writeQQPlaylist(account.qqCookie, method, param))
     try {
       if (edit.delete) {
         await write('DelPlaylist', { dirId })
         return id!
+      }
+      if (id && dirId && metadata) {
+        // QQ replaces the entire directory record. Never use cached or client-supplied ancillary fields.
+        const playlistId = id
+        const directory = dirId
+        const read = () => schedule(() => getQQPlaylistMetadata(account.qqCookie, playlistId, directory))
+        const before = await read()
+        const name = edit.name?.trim() ?? before.name
+        const comment = edit.comment ?? before.comment
+        if (name !== before.name || comment !== before.comment) {
+          await write('EditPlaylist', {
+            dirId, mask: 95, dirNewName: name, dirNewDesc: comment,
+            dirNewPicUrl: before.image, dirNewPicUrl2: before.image2,
+            dirNewtaglist: before.tags, dirShow: before.visibility,
+          })
+          const after = await read()
+          if (after.name !== name || after.comment !== comment || after.visibility !== before.visibility ||
+            after.tags !== before.tags) throw Error('QQ playlist edit not confirmed')
+        }
       }
       if (!id) {
         const result = await write('AddPlaylist', { dirName: edit.name!.trim() })
