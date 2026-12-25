@@ -200,12 +200,23 @@ test('Subsonic creates an owned QQ list, Emby edits and deletes it, and mismatch
   assert.equal((await emby(path + '?EntryIds=0', 'DELETE')).status, 204)
   assert.equal((await sonic('getPlaylist', { id: 'qq_450' })).playlist.songCount, 0)
   assert.equal((await emby(path + '?Ids=' + songVirtualId(song), 'POST')).status, 204)
+  const count = async () => (await (await emby(path, 'GET')).json()).TotalRecordCount
+  assert.equal(await count(), 1)
+  const edit = (fields: Record<string, string>) => sonic('updatePlaylist', { playlistId: 'qq_450', ...fields })
+  assert.equal((await edit({ songIndexToRemove: '1' })).error.code, 70)
+  assert.equal((await edit({ songIndexToRemove: '0' })).status, 'ok')
+  assert.equal(await count(), 0)
+  assert.equal((await edit({ songIdToAdd: songVirtualId(song) })).status, 'ok')
+  assert.equal(await count(), 1)
   owner = second.qqUin
+  assert.equal((await edit({ songIndexToRemove: '0' })).error.code, 50)
+  assert.equal((await edit({ songIdToAdd: songVirtualId(song) })).error.code, 50)
   assert.equal((await emby('/Items/Delete?Ids=' + key, 'POST')).status, 403)
   owner = account.qqUin
   assert.equal((await emby('/Items/Delete?Ids=' + key, 'POST')).status, 204)
   assert.equal((await sonic('getPlaylist', { id: 'qq_450' })).error.code, 70)
-  assert.deepEqual(writes, ['AddPlaylist', 'AddSonglist', 'EditPlaylist', 'EditPlaylist', 'EditPlaylist', 'DelSonglist', 'AddSonglist', 'DelPlaylist'])
+  assert.deepEqual(writes, ['AddPlaylist', 'AddSonglist', 'EditPlaylist', 'EditPlaylist', 'EditPlaylist', 'DelSonglist', 'AddSonglist',
+    'DelSonglist', 'AddSonglist', 'DelPlaylist'])
 })
 
 test('Emby favorite changes require QQ verification and update Subsonic without a second collection read', async t => {
