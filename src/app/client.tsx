@@ -123,10 +123,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   })
 
   const mobileAuthorizeUrl = '/auth/mobile/start'
-  const [playerService, setPlayerService] = useState<'subsonic' | 'emby'>('subsonic')
-  const embyAvailable = Boolean(account.data?.qq?.authorized)
-  const activeService = embyAvailable ? playerService : 'subsonic'
-  const playerPath = activeService === 'emby' ? EMBEDDED_PLAYER_AUTO_INIT_PATH + '?service=emby' : EMBEDDED_PLAYER_AUTO_INIT_PATH
   const connectionInfo: ConnectionInfo = {
     server: browserOrigin,
     username: accountEmbyConfig.data?.username ?? account.data?.emby?.username ?? '',
@@ -346,7 +342,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     await run(s => setAccount(s), async () => {
       await fetchJson<{ loggedIn: false }>('/api/account', { method: 'DELETE' })
       disconnectAmpcast()
-      setPlayerService('subsonic')
       setAccountEmbyConfig(emptyState())
       setEmbyPasswordDraft('')
       setWebdavDraft('')
@@ -580,19 +575,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
             <h2>{view === 'home' ? '绑定 QQ 音乐' : headingFor(view)}</h2>
             <div className="toolbar content-header-actions">
               {view === 'player' ? (
-                <>
-                  {!embyAvailable && <button className="ghost-button" onClick={() => openView('home')}>绑定 QQ 后可用 Emby</button>}
-                  <div className="player-protocol" role="group" aria-label="播放器协议">
-                    {(['subsonic', 'emby'] as const).map(service => (
-                      <button key={service} type="button" aria-pressed={activeService === service}
-                        disabled={service === 'emby' && !embyAvailable}
-                        onClick={() => setPlayerService(service)}>
-                        {service === 'subsonic' ? 'OpenSubsonic' : 'Emby'}
-                      </button>
-                    ))}
-                  </div>
-                  <a className="secondary-button compact-button" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={15} />新窗口打开</a>
-                </>
+                <a className="secondary-button compact-button" href={EMBEDDED_PLAYER_AUTO_INIT_PATH} target="_blank" rel="noreferrer"><ExternalLink size={15} />新窗口打开</a>
               ) : null}
               {view === 'config' ? (
                 <IconButton label="刷新" onClick={() => loadViewData('config')} disabled={adminConfig.loading || accountEmbyConfig.loading}><RefreshCw size={16} /></IconButton>
@@ -661,7 +644,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 
         {view === 'player' && (
           <section className="workspace">
-            <PlayerPanel key={playerPath} playerPath={playerPath} />
+            <PlayerPanel />
           </section>
         )}
 
@@ -730,11 +713,11 @@ function isViewVisible(view: View, account?: AccountState | null): boolean {
   return true
 }
 
-function PlayerPanel({ playerPath }: { playerPath: string }) {
+function PlayerPanel() {
   return (
     <div className="player-layout">
       <section className="ampcast-panel">
-        <iframe title="ampcast" src={playerPath} />
+        <iframe title="ampcast" src={EMBEDDED_PLAYER_AUTO_INIT_PATH} />
       </section>
     </div>
   )

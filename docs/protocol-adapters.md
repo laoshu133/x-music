@@ -2,7 +2,7 @@
 
 ## 当前接入方式
 
-客户端使用同一服务器根地址和播放器账号。保留 Emby 根路径及 `/emby`，保留 Subsonic 1.16.1 的 `/rest/{method}` 和 `.view`。内置 [ampcast 0.9.31](ampcast.md) 默认使用 OpenSubsonic，选择 Emby 可切换协议。第三方客户端见 [Subsonic 接入说明](subsonic.md)。
+客户端使用同一服务器根地址和播放器账号。保留 Emby 根路径及 `/emby`，保留 Subsonic 1.16.1 的 `/rest/{method}` 和 `.view`。内置 [ampcast 0.9.31](ampcast.md) 默认使用 OpenSubsonic。第三方客户端见 [Subsonic 接入说明](subsonic.md)。
 
 ```text
 ampcast / TrackFerry / 其他客户端
@@ -45,5 +45,5 @@ Subsonic 私人歌单支持编辑。Emby 可按原顺序只读浏览同一份歌
 
 1. 老 Emby token、Narjo 歌词请求、TrackFerry 盐值登录和密码登录有效。未授权、错误凭据和跨账号访问有负例。
 2. 两种协议通过同一首歌的稳定 ID 完成检索、封面、歌词、播放、收藏和历史验证。使用模拟音源或本地测试文件，检查 HEAD、GET、Range、失效归档回退和凭据隔离。
-3. 检查 ampcast 登录、刷新、切换账号、搜索、推荐、私人歌单编辑及播放。浏览器中不得保存明文播放器密码。用户可继续选择 Emby。
+3. 检查 ampcast 登录、刷新、切换账号、搜索、推荐、私人歌单编辑及播放。浏览器中不得保存明文播放器密码。首页、播放器和新窗口均应使用默认入口。
 4. 运行类型检查、全量测试和生产构建。文档和页面只列已验证功能，标记需要实际客户端复测的部分。

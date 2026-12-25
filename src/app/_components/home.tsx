@@ -85,11 +85,10 @@ export function HomePanel({
       <section className="home-banner">
         <div className="home-banner-copy">
           <h2>在浏览器里听歌</h2>
-          <p>ampcast 默认通过 OpenSubsonic 连接当前账号。遇到兼容问题，可切换到 Emby。</p>
+          <p>打开 ampcast 即可使用当前账号听歌，无需再次登录。</p>
         </div>
         <div className="toolbar">
           <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开 ampcast</a>
-          <a className="secondary-button" href={playerPath + '?service=emby'} target="_blank" rel="noreferrer">使用 Emby</a>
         </div>
       </section>
       <section className="connect-panel">
