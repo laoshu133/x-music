@@ -15,7 +15,7 @@ RUN DATABASE_URL=file:/tmp/x-music-build.sqlite \
 
 FROM node:24-alpine AS runner
 WORKDIR /app
-RUN apk add --no-cache tzdata
+RUN apk add --no-cache tzdata ffmpeg
 ENV NODE_ENV=production
 ENV TZ=Asia/Shanghai
 COPY --from=builder /app/.next/standalone ./

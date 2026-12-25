@@ -16,8 +16,6 @@ import {
   isPlaylistItemsMutation,
   isPlaylistItemsRequest,
   isSimilarItemsRequest,
-  isSubsonicGetSongRequest,
-  isSubsonicLyricsRequest,
   isSubtitleStreamRequest,
   isUserRequest,
   isUserViewsRequest,
@@ -44,7 +42,7 @@ import { handleItemsDeleteRequest, handlePlaylistItemsMutationRequest } from './
 import { handleImageRequest } from './images'
 import { handleItemsRequest, handleCollectionRequest, handleItemRequest, handleSimilarItemsRequest } from './library'
 import { handlePlaybackReportRequest, handlePlaybackInfoRequest, handleAudioRequest } from './playback'
-import { handleLyricsRequest, handleSubsonicGetSongRequest, handleSubsonicLyricsRequest, handleSubtitleStreamRequest } from './lyrics'
+import { handleLyricsRequest, handleSubtitleStreamRequest } from './lyrics'
 
 type LocalRouteContext = {
   request: Request
@@ -246,16 +244,6 @@ const LOCAL_ROUTES: LocalRoute[] = [
     name: 'lyrics',
     match: ({ request, embyPath }) => request.method === 'GET' && isLyricsRequest(embyPath),
     handle: ({ request, embyPath }) => handleLyricsRequest(request, embyPath),
-  },
-  {
-    name: 'subsonic-get-song',
-    match: ({ request, embyPath }) => request.method === 'GET' && isSubsonicGetSongRequest(embyPath),
-    handle: ({ request }) => handleSubsonicGetSongRequest(request),
-  },
-  {
-    name: 'subsonic-lyrics',
-    match: ({ request, embyPath }) => request.method === 'GET' && isSubsonicLyricsRequest(embyPath),
-    handle: ({ request }) => handleSubsonicLyricsRequest(request),
   },
   {
     name: 'items',

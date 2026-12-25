@@ -220,3 +220,22 @@ CREATE TABLE IF NOT EXISTS resource_cache (
 
 CREATE INDEX IF NOT EXISTS idx_resource_cache_source_type
   ON resource_cache(source, resource_type, updated_at);
+
+CREATE TABLE IF NOT EXISTS subsonic_playlists (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  songs_json TEXT NOT NULL,
+  created TEXT NOT NULL,
+  changed TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_subsonic_playlists_user ON subsonic_playlists(user_id);
+
+CREATE TABLE IF NOT EXISTS subsonic_stars (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  item_id TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK(kind IN ('album','artist')),
+  item_json TEXT NOT NULL,
+  starred TEXT NOT NULL,
+  PRIMARY KEY(user_id, item_id)
+);

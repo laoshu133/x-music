@@ -7,19 +7,16 @@ import { getQQLyrics } from '@/lib/qq'
 import type { MusicInfo } from '@/lib/types'
 import { enqueuePendingEmbyTrackSyncs } from '../sync'
 import { logServiceEvent, markRequestSource } from '@/lib/request-log'
-import { songVirtualId } from '../virtual-ids'
 import { fetchEmbyJson, fetchEmbyText } from '../upstream-api'
 import { proxyToUpstreamEmby } from '../upstream-proxy'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { extractNestedItemId, extractSubtitleItemId } from '../local-route-patterns'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { isUsableUpstreamResponse, errorMessage, replaceAudioExtension, intervalToTicks, compactRecord } from './shared'
+import { isUsableUpstreamResponse, errorMessage, replaceAudioExtension } from './shared'
 import {
   accountForUpstreamFallback,
-  subsonicAccountForRequest,
   isAuthorizedLocalRequest,
-  accountForSubsonicRequest,
   unauthorizedResponse,
 } from './auth'
 import {
@@ -29,10 +26,9 @@ import {
   deleteStaleTrackMapping,
   resolveEmbyTrackMapping,
 } from './track-mapping'
-import { preferredSongQuality } from './items'
 
 export async function handleLyricsRequest(request: Request, embyPath: string): Promise<Response | undefined> {
-  if (!await isAuthorizedLocalRequest(request) && !subsonicAccountForRequest(request)) return unauthorizedResponse()
+  if (!await isAuthorizedLocalRequest(request)) return unauthorizedResponse()
   const itemId = extractNestedItemId(embyPath, 'Lyrics')
   const account = accountForUpstreamFallback(request)
   const mapped = itemId ? mappingForExternalTrackItemId(itemId, account) : undefined
@@ -78,36 +74,6 @@ export async function handleLyricsRequest(request: Request, embyPath: string): P
   }), 'local')
 }
 
-export async function handleSubsonicGetSongRequest(request: Request): Promise<Response> {
-  const account = await accountForSubsonicRequest(request)
-  if (!account) return subsonicResponse(request, { error: { code: 40, message: 'Unauthorized' } }, 401)
-  const url = new URL(request.url)
-  const rawId = url.searchParams.get('id') ?? ''
-  const decoded = await resolveSongVirtualId(rawId, account)
-  if (!decoded) return subsonicResponse(request, { error: { code: 70, message: 'Song not found' } }, 404)
-
-  const stored = await loadOrFetchVirtualSong(decoded.songmid, decoded.playlistId)
-  if (!stored) return subsonicResponse(request, { error: { code: 70, message: 'Song not found' } }, 404)
-
-  return subsonicResponse(request, { song: songToSubsonicChild(stored.song) })
-}
-
-export async function handleSubsonicLyricsRequest(request: Request): Promise<Response> {
-  const account = await accountForSubsonicRequest(request)
-  if (!account) return subsonicResponse(request, { error: { code: 40, message: 'Unauthorized' } }, 401)
-  const url = new URL(request.url)
-  const rawId = url.searchParams.get('id') ?? ''
-  const decoded = await resolveSongVirtualId(rawId, account)
-  if (!decoded) return subsonicResponse(request, { lyricsList: { structuredLyrics: [] } })
-
-  const lyrics = await fetchLyrics(decoded.songmid, decoded.playlistId, account, { request, endpoint: 'subsonic_lyrics' })
-  return subsonicResponse(request, {
-    lyricsList: {
-      structuredLyrics: lyrics ? [subsonicStructuredLyrics(lyrics)] : [],
-    },
-  })
-}
-
 export async function handleSubtitleStreamRequest(request: Request, embyPath: string): Promise<Response | undefined> {
   const itemId = extractSubtitleItemId(embyPath)
   const account = accountForUpstreamFallback(request)
@@ -138,7 +104,7 @@ type LyricsDiagnosticContext = {
   endpoint: string
 }
 
-async function fetchLyrics(
+export async function fetchLyrics(
   songmid: string,
   playlistId?: string,
   account?: AccountRecord,
@@ -344,7 +310,7 @@ function normalizeLyrics(value: string): string {
   return value.replace(/\r\n?/g, '\n').trimEnd()
 }
 
-function parseLrcLyrics(value: string): Array<{ Start: number; Text: string }> {
+export function parseLrcLyrics(value: string): Array<{ Start: number; Text: string }> {
   const lines: Array<{ Start: number; Text: string }> = []
   for (const rawLine of normalizeLyrics(value).split('\n')) {
     const matches = [...rawLine.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]/g)]
@@ -400,91 +366,4 @@ function lrcToTrackEvents(value: string): Array<{ Id: string; Text: string; Star
     StartPositionTicks: line.Start,
     EndPositionTicks: lines[index + 1]?.Start ?? line.Start + 30_000_000,
   }))
-}
-
-function subsonicResponse(request: Request, body: Record<string, unknown>, status = 200): Response {
-  const payload = {
-    'subsonic-response': {
-      status: status >= 400 ? 'failed' : 'ok',
-      version: '1.16.1',
-      type: 'x-music',
-      serverVersion: '0.1.0',
-      ...body,
-    },
-  }
-
-  return wantsSubsonicXml(request)
-    ? markRequestSource(new Response(subsonicXml(payload), {
-      status,
-      headers: { 'content-type': 'application/xml; charset=utf-8', 'cache-control': 'no-store' },
-    }), 'local')
-    : markRequestSource(Response.json(payload, { status, headers: { 'cache-control': 'no-store' } }), 'local')
-}
-
-function wantsSubsonicXml(request: Request): boolean {
-  const url = new URL(request.url)
-  const format = (url.searchParams.get('f') ?? url.searchParams.get('format') ?? '').toLowerCase()
-  const accept = request.headers.get('accept')?.toLowerCase() ?? ''
-  return format === 'xml' || (!format && accept.includes('xml') && !accept.includes('json'))
-}
-
-function songToSubsonicChild(song: MusicInfo): Record<string, unknown> {
-  const runtimeTicks = intervalToTicks(song.interval)
-  const duration = runtimeTicks ? Math.round(runtimeTicks / 10_000_000) : undefined
-  return compactRecord({
-    id: songVirtualId(song),
-    title: song.name,
-    artist: song.singer,
-    album: song.albumName,
-    duration,
-    isDir: false,
-    type: 'music',
-    suffix: preferredSongQuality(song) === 'flac' ? 'flac' : 'mp3',
-    contentType: preferredSongQuality(song) === 'flac' ? 'audio/flac' : 'audio/mpeg',
-    path: `/Audio/${encodeURIComponent(songVirtualId(song))}/universal`,
-  })
-}
-
-function subsonicStructuredLyrics(lyrics: string): Record<string, unknown> {
-  return {
-    displayArtist: '',
-    displayTitle: '',
-    lang: 'zho',
-    synced: true,
-    line: parseLrcLyrics(lyrics).map(line => ({
-      start: Math.floor(line.Start / 10_000),
-      value: line.Text,
-    })),
-  }
-}
-
-function subsonicXml(payload: Record<string, unknown>): string {
-  const body = Object.entries(payload).map(([key, value]) => xmlNode(key, value)).join('')
-  return `<?xml version="1.0" encoding="UTF-8"?>${body}`
-}
-
-function xmlNode(key: string, value: unknown): string {
-  if (Array.isArray(value)) return value.map(item => xmlNode(key, item)).join('')
-  if (!value || typeof value !== 'object') return `<${key}>${escapeXml(String(value ?? ''))}</${key}>`
-
-  const attributes: string[] = []
-  const children: string[] = []
-  for (const [childKey, childValue] of Object.entries(value as Record<string, unknown>)) {
-    if (Array.isArray(childValue) || (childValue && typeof childValue === 'object')) {
-      children.push(xmlNode(childKey, childValue))
-    } else if (childValue !== undefined) {
-      attributes.push(`${childKey}="${escapeXml(String(childValue))}"`)
-    }
-  }
-  const open = attributes.length ? `<${key} ${attributes.join(' ')}>` : `<${key}>`
-  return `${open}${children.join('')}</${key}>`
-}
-
-function escapeXml(value: string): string {
-  return value
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&apos;')
 }

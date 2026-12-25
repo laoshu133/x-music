@@ -1,6 +1,7 @@
 export type RequestSource = 'local' | 'upstream'
 
 const SENSITIVE_QUERY_KEYS = new Set([
+  't', 's', 'p',
   'api_key',
   'apikey',
   'access_token',

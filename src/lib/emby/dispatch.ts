@@ -1,3 +1,4 @@
+import { handleSubsonic } from '@/lib/subsonic'
 import { handleLocalEmbyRequest } from './local-handlers'
 import { proxyToUpstreamEmby } from './upstream-proxy'
 import { hasUpstreamEmbyConfigured } from './auth'
@@ -10,6 +11,7 @@ import { QQRecommendationAuthError } from '@/lib/qq/recommendations'
 import { qqMusicErrorResponse } from '@/lib/qq/http'
 
 export async function dispatchEmbyRequest(request: Request, embyPath: string): Promise<Response> {
+  if (/^\/rest\//i.test(embyPath)) return handleSubsonic(request)
   const startedAt = Date.now()
   try {
     const local = await handleLocalEmbyRequest(request, embyPath)

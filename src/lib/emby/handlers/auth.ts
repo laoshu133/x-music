@@ -202,20 +202,8 @@ export function accountForUpstreamFallback(request: Request): AccountRecord | un
   return matched
 }
 
-export function subsonicAccountForRequest(request: Request): AccountRecord | undefined {
-  const username = new URL(request.url).searchParams.get('u')?.trim()
-  if (!username) return undefined
-  const account = getAccountByEmbyUsername(username)
-  if (account) markAccountActive(account.userId)
-  return account
-}
-
 export async function isAuthorizedLocalRequest(request: Request): Promise<boolean> {
   return Boolean(await authorizeLocalRequest(request))
-}
-
-export async function accountForSubsonicRequest(request: Request): Promise<AccountRecord | undefined> {
-  return await authorizeLocalRequest(request) ?? subsonicAccountForRequest(request)
 }
 
 export function unauthorizedResponse(): Response {

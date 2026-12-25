@@ -6,8 +6,6 @@ import {
   isAudioRequest,
   isItemsDeleteRequest,
   isLyricsRequest,
-  isSubsonicGetSongRequest,
-  isSubsonicLyricsRequest,
   isSubtitleStreamRequest,
 } from '@/lib/emby/local-route-patterns'
 import { readClientAccessToken } from '@/lib/emby/client-compat'
@@ -74,10 +72,8 @@ test('emby audio route compatibility accepts Narjo suffixes and Amcfy remote pla
   assert.equal(isAudioRequest(`/Audio/${itemId}/main.m3u8`), true)
 })
 
-test('narjo lyric and subsonic compatibility paths are handled locally', () => {
+test('narjo lyric compatibility paths are handled locally', () => {
   const itemId = 'mix_virtual_song'
   assert.equal(isLyricsRequest(`/Audio/${itemId}/Lyrics`), true)
   assert.equal(isLyricsRequest(`/Items/${itemId}/Lyrics`), true)
-  assert.equal(isSubsonicLyricsRequest('/rest/getLyricsBySongId.view'), true)
-  assert.equal(isSubsonicGetSongRequest('/rest/getSong.view'), true)
 })

@@ -41,14 +41,6 @@ export function isLyricsRequest(path: string): boolean {
     || /^\/Audio\/[^/]+\/Lyrics(?:\/[^/]+)?$/i.test(path)
 }
 
-export function isSubsonicGetSongRequest(path: string): boolean {
-  return pathEquals(path, '/rest/getSong.view')
-}
-
-export function isSubsonicLyricsRequest(path: string): boolean {
-  return pathEquals(path, '/rest/getLyricsBySongId.view')
-}
-
 export function isSubtitleStreamRequest(path: string): boolean {
   return /^\/Items\/[^/]+\/[^/]+\/Subtitles\/\d+(?:\/\d+)?\/Stream\.[^/]+$/i.test(path)
     || /^\/Items\/[^/]+\/Subtitles\/\d+(?:\/\d+)?\/Stream\.[^/]+$/i.test(path)

@@ -5053,7 +5053,7 @@ test('narjo subsonic lyric requests resolve mapped upstream item ids locally', a
       stripOptionalEmbyPrefix('/rest/getLyricsBySongId.view'),
     )
     assert.equal(queryUserLyrics.status, 200)
-    assert.equal(queryUserLyrics.headers.get('x-x-music-source'), 'local')
+    assert.equal((await queryUserLyrics.json())['subsonic-response'].error.code, 40)
 
     const audioLyricsWithoutToken = await dispatchEmbyRequest(
       new Request(`http://local/Audio/${encodeURIComponent(encodeVirtualId({ kind: 'qq-song', songmid }))}/Lyrics?u=QQ999115`, {
@@ -5061,8 +5061,7 @@ test('narjo subsonic lyric requests resolve mapped upstream item ids locally', a
       }),
       stripOptionalEmbyPrefix(`/Audio/${encodeURIComponent(encodeVirtualId({ kind: 'qq-song', songmid }))}/Lyrics`),
     )
-    assert.equal(audioLyricsWithoutToken.status, 200)
-    assert.equal(audioLyricsWithoutToken.headers.get('x-x-music-source'), 'local')
+    assert.equal(audioLyricsWithoutToken.status, 401)
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999115')
     clearQQLoginCookie()
