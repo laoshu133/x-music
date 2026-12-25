@@ -12,7 +12,8 @@ import { QQAuthExpiredError } from '@/lib/qq/auth-state'
 import type { MusicInfo } from '@/lib/types'
 import { artistNames, browse, child, groups, library, search, tags } from './catalog'
 import { stream } from './media'
-import { playlists } from './playlists'
+import { logServiceEvent } from '@/lib/request-log'
+import { playlistArtwork, playlists } from './playlists'
 import { authenticate, envelope, integer, ProtocolError } from './protocol'
 
 function missing(): never { throw new ProtocolError(70, 'Requested item not found') }
@@ -32,8 +33,7 @@ function shuffle<T>(items: T[]) {
   return items
 }
 
-async function dispatch(request: Request, p: URLSearchParams, account: AccountRecord) {
-  const method = new URL(request.url).pathname.split('/').pop()!.replace(/\.view$/i, '')
+async function dispatch(method: string, request: Request, p: URLSearchParams, account: AccountRecord) {
   const id = p.get('id') ?? ''
   const user = account.userId
   const song = (key: string) => resolve(key, account)
@@ -49,7 +49,9 @@ async function dispatch(request: Request, p: URLSearchParams, account: AccountRe
       const track = await song(id)
       return stream(request, p, account, track, mediaLibrary(account, track.songmid).files.get(track.songmid) ?? [], method === 'download')
     }
-    case 'getCoverArt': return getTrackArtwork(request, await song(id), account)
+    case 'getCoverArt':
+      if (/^(pl_|qq_|[a-f0-9]{8}-[a-f0-9-]{27}$)/i.test(id)) return playlistArtwork(request, account, id, song)
+      return getTrackArtwork(request, await song(id), account)
     case 'getLyrics':
     case 'getLyricsBySongId': {
       const title = p.get('title')
@@ -215,6 +217,10 @@ async function dispatch(request: Request, p: URLSearchParams, account: AccountRe
 
 export async function handleSubsonic(request: Request): Promise<Response> {
   const params = new URL(request.url).searchParams
+  const started = Date.now()
+  const method = new URL(request.url).pathname.split('/').pop()!.replace(/\.view$/i, '')
+  let failureCode: number | undefined
+  let entries: number | undefined
   let response: Response
   try {
     if (request.method === 'POST' && request.headers.get('content-type')?.includes('application/x-www-form-urlencoded')) {
@@ -222,12 +228,25 @@ export async function handleSubsonic(request: Request): Promise<Response> {
     }
     const account = await authenticate(request, params)
     if (!account) throw new ProtocolError(40, 'Wrong username or password')
-    const result = await dispatch(request, params, account)
+    const result = await dispatch(method, request, params, account)
+    if ('playlist' in result && result.playlist) entries = result.playlist.entry.length
+    if ('playlists' in result && result.playlists) entries = result.playlists.playlist.length
     response = result instanceof Response ? result : envelope(params, result)
   } catch (error) {
     const failure = error instanceof ProtocolError ? error : error instanceof QQAuthExpiredError
       ? new ProtocolError(50, 'Refresh QQ Music authorization') : new ProtocolError(0, 'Music service unavailable')
+    failureCode = failure.code
     response = envelope(params, { error: { code: failure.code, message: failure.message } })
+  }
+  if (method === 'getPlaylists' || method === 'getPlaylist' ||
+      (method === 'getCoverArt' && /^(pl_|qq_)/.test(params.get('id') ?? ''))) {
+    const client = params.get('c')?.toLowerCase() ?? ''
+    logServiceEvent('subsonic_playlist_request', {
+      method, httpMethod: request.method, client: ['amperfy', 'ampcast', 'xmusiccheck', 'amcfy'].includes(client) ? client : 'other',
+      format: params.get('f')?.toLowerCase() === 'json' ? 'json' : 'xml',
+      pagination: ['offset', 'size', 'songOffset', 'songCount'].filter(key => params.has(key)),
+      status: response.status, failureCode, entries, durationMs: Date.now() - started,
+    })
   }
   response.headers.set('cache-control', 'private, no-store')
   response.headers.set('referrer-policy', 'no-referrer')

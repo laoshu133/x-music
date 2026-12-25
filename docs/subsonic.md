@@ -36,11 +36,17 @@ See [protocol adapters](protocol-adapters.md) for the shared library, credential
 
 The Subsonic client uses `/rest/<method>` and JSON. Its first salted login requests version 1.13.0 and reads the negotiated API version from `ping`. The contract tests use synthetic tracks and mock QQ responses. See the [embedded player guide](ampcast.md) for login, switching accounts and the Emby fallback.
 
-With active QQ authorization, `getPlaylists` includes 每日推荐 (`qq_daily`) and 猜你喜欢 (`qq_guess`). Opening a list loads up to 30 tracks. The detail response supplies the actual count. QQ lists have a separate owner so ampcast keeps editing controls on private lists only. Writes to QQ lists return error 50. Private lists stay private even if a client requests public access. Public links via `createShare` are disabled. `getVideos` and `getInternetRadioStations` return empty collections.
+With active QQ authorization, `getPlaylists` includes 每日推荐 (`qq_daily`) and 猜你喜欢 (`qq_guess`). Recommendations have up to 30 tracks. The signed-in user owns the private view of their QQ lists and recommendations. Only ampcast receives a separate QQ owner because it uses ownership to enable editing. Writes to QQ lists return error 50. Private lists stay private even if a client requests public access. Public links via `createShare` are disabled. `getVideos` and `getInternetRadioStations` return empty collections.
 
 `getStarred2` overlays local changes on QQ favorites. The server remembers QQ-only stars for up to five minutes in the current process after that request. Local changes take precedence during QQ retries. Song, album and artist ratings accept 1–5 and clear with 0.
 
 `scrobble` with `submission=false` reports progress only. Send a millisecond timestamp per song when submitting plays. Repeating a timestamp for the same account and song leaves the play count unchanged. Recent and frequent albums include submitted virtual tracks. After the local transaction commits, XMusic attempts a QQ history update for each new play with active authorization and a numeric QQ song ID. A failed update leaves the local play intact.
+
+## Playlist sync
+
+The XML and JSON list and detail responses include the owner, visibility, duration in seconds, timestamps and song count. QQ dates fall back to the account creation time when unavailable. The detail response returns the full ordered entry list. Its count includes duplicate entries. Album artwork from the first song backs up missing playlist images. Pass the returned coverArt value to getCoverArt with the same account.
+
+QQ snapshots are scoped to the signed-in account and authorization for two minutes. The list checks up to 32 uncached details with four concurrent requests and a three-second preview budget. Cold lists beyond that budget use provider counts until opened. The ampcast adapter loads details on demand. Playlist diagnostics record the method, client category, response format, pagination parameter names, status, count and latency. They omit playlist IDs, credentials and titles.
 
 ## Sync and playback checks
 

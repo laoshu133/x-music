@@ -96,7 +96,14 @@ test('streams, covers, lyrics and downloads use local media with correct wire fo
 test('playlists, stars and submitted scrobbles belong to the authenticated user', async () => {
   const created = await call('createPlaylist', { name: 'List', songId: id })
   const playlistId = created.playlist.id
-  assert.equal((await call('getPlaylists')).playlists.playlist.length, 1)
+  const [item] = (await call('getPlaylists')).playlists.playlist
+  assert.equal(item.owner, u)
+  assert.equal(item.public, false)
+  assert.equal(item.duration, 71)
+  assert.equal(item.coverArt, created.playlist.coverArt)
+  const cover = await GET(new Request(url('getCoverArt', { id: item.coverArt })))
+  assert.equal(cover.status, 200)
+  assert.equal(await cover.text(), 'cover')
   await call('updatePlaylist', { playlistId, songIdToAdd: id })
   assert.equal((await call('getPlaylist', { id: playlistId })).playlist.entry.length, 2)
   await call('updatePlaylist', { playlistId, songIndexToRemove: '0' })
@@ -109,6 +116,7 @@ test('playlists, stars and submitted scrobbles belong to the authenticated user'
   const other = await createUser({ username: 'other_user', password: randomUUID() })
   const otherAuth = { u: other.user.username, t: createHash('md5').update(other.playerPassword + salt).digest('hex') }
   assert.equal((await call('getPlaylist', { ...otherAuth, id: playlistId })).error.code, 70)
+  assert.equal((await call('getCoverArt', { ...otherAuth, id: item.coverArt })).error.code, 70)
   assert.deepEqual((await call('getStarred2', otherAuth)).starred2.song, [])
   await call('deletePlaylist', { id: playlistId })
   await call('unstar', { id, albumId, artistId })
@@ -200,7 +208,7 @@ test('ampcast QQ playlists are scoped, read-only and expose playable stable ids'
     }
     return Response.json({ code: 0, req: { code: 0, data: data[key] } })
   })
-  const lists = (await call('getPlaylists')).playlists.playlist
+  const lists = (await call('getPlaylists', { c: 'ampcast' })).playlists.playlist
   assert.deepEqual(lists.map((p: { name: string }) => p.name), ['每日推荐', '猜你喜欢', 'QQ Test'])
   assert.deepEqual(modules, ['music.musicasset.PlaylistBaseRead'])
   for (const list of lists) {
@@ -208,11 +216,20 @@ test('ampcast QQ playlists are scoped, read-only and expose playable stable ids'
     for (const method of ['createPlaylist', 'updatePlaylist', 'deletePlaylist']) {
       assert.equal((await call(method, { playlistId: list.id, name: 'blocked' })).error.code, 50)
     }
-    const detail = (await call('getPlaylist', { id: list.id })).playlist
+    const detail = (await call('getPlaylist', { id: list.id, c: 'ampcast' })).playlist
     assert.equal(detail.owner, list.owner)
     assert.equal(detail.songCount, detail.entry.length)
     assert.equal(detail.entry[0].title, list.id === 'qq_guess' ? 'Guess' : 'Daily')
     assert.equal((await call('getSong', { id: detail.entry[0].id })).song.title, detail.entry[0].title)
+  }
+  const own = (await call('getPlaylists', { c: 'Amperfy' })).playlists.playlist
+  assert.equal(own.length, 3)
+  for (const row of own) {
+    assert.equal(row.owner, u)
+    assert.equal(row.public, false)
+    assert.ok(row.coverArt)
+    assert.ok(row.songCount > 0)
+    assert.equal((await call('deletePlaylist', { id: row.id, c: 'Amperfy' })).error.code, 50)
   }
   assert.equal((await call('getPlaylist', { id: 'qq_555555' })).error.code, 70)
   const other = await createUser({ username: 'withoutqq', password: randomUUID() })
@@ -323,4 +340,53 @@ test('submitted plays report only for authorized accounts and exact timestamp re
   }
   assert.equal(fetch.mock.callCount(), 1)
   assert.equal((await call('getSong', args)).song.playCount, 1)
+})
+
+test('QQ playlists share exact counts, durations and account-scoped artwork across XML and JSON', async t => {
+  const { user: client, playerPassword } = await createUser({ username: 'playlist_fixture', password: randomUUID() })
+  bindQQAuthorization(client.id, 'uin=o700019; qm_keyst=playlist-test; euin=fixture')
+  const credentials = { c: 'Amperfy', u: client.username, t: createHash('md5').update(playerPassword + salt).digest('hex') }
+  let reads = 0
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const href = String(input)
+    if (href.startsWith('https://y.gtimg.cn/')) {
+      assert.equal(new Headers(init?.headers).has('cookie'), false)
+      return new Response(href.endsWith('fixture.jpg') ? 'playlist' : 'album', { headers: { 'content-type': 'image/jpeg' } })
+    }
+    if (href.includes('disstid=')) {
+      reads++
+      const song = { mid: 'testCover', id: 1011, title: 'A & B', interval: 53, album: { mid: 'fixtureAlbum' } }
+      return Response.json({ code: 0, cdlist: [{ songlist: [song, {}, song] }] })
+    }
+    const module = JSON.parse(String(init?.body)).req.module
+    if (module !== 'music.musicasset.PlaylistBaseRead') throw Error('recommendations offline')
+    return Response.json({ code: 0, req: { code: 0, data: { v_playlist: [
+      { tid: 345, dirName: 'List & One', songNum: 18, picUrl: 'https://y.gtimg.cn/fixture.jpg', updateTime: 1738469106 },
+      { tid: 346, dirName: 'List Two', songNum: 2 },
+    ] } } })
+  })
+  const items = (await call('getPlaylists', credentials)).playlists.playlist
+  const list = items.find((p: { id: string }) => p.id === 'qq_345')
+  assert.equal(list.owner, client.username)
+  assert.equal(list.public, false)
+  assert.equal(list.songCount, 2)
+  assert.equal(list.duration, 106)
+  assert.equal(list.changed, '2025-02-02T04:05:06.000Z')
+  const xml = await POST(new Request(root + 'getPlaylist', { method: 'POST', body: new URLSearchParams({
+    ...auth, ...credentials, id: list.id, f: 'xml',
+  }) }))
+  const text = await xml.text()
+  assert.match(text, /name="List &amp; One" owner="playlist_fixture" public="false"/)
+  assert.match(text, /songCount="2" duration="106"/)
+  assert.equal(text.match(/<entry /g)?.length, 2)
+  const detail = (await call('getPlaylist', { ...credentials, id: list.id })).playlist
+  assert.equal(detail.coverArt, list.coverArt)
+  assert.equal(detail.entry.length, list.songCount)
+  for (const [key, expected] of [[list.coverArt, 'playlist'], ['qq_346', 'album']]) {
+    const response = await GET(new Request(url('getCoverArt', { ...credentials, id: key, size: '200' })))
+    assert.equal(response.headers.get('content-type'), 'image/jpeg')
+    assert.equal(await response.text(), expected)
+  }
+  assert.equal(reads, 2)
+  assert.equal((await call('getCoverArt', { id: list.coverArt })).error.code, 70)
 })

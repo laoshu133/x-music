@@ -43,7 +43,7 @@ export function tags(song: MusicInfo) {
 
 const artistId = (name: string) => 'artist_' + Buffer.from(name).toString('base64url')
 const albumId = (song: MusicInfo) => albumVirtualId(song.albumId || JSON.stringify([song.singer, song.albumName || '']))
-const duration = (song: MusicInfo) => Math.round((intervalToTicks(song.interval) ?? 0) / 10_000_000)
+export const duration = (song: MusicInfo) => Math.round((intervalToTicks(song.interval) ?? 0) / 10_000_000)
 export const artistNames = (song: MusicInfo) => splitArtists(song.singer)
 const mime: Record<string, string> = { mp3: 'audio/mpeg', flac: 'audio/flac', m4a: 'audio/mp4', ogg: 'audio/ogg', wav: 'audio/wav' }
 

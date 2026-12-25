@@ -612,6 +612,7 @@ async function fetchQQUserPlaylists(uin: string, login: QQLoginState): Promise<Q
       cookie: login.cookie,
       referer: 'https://y.qq.com/n/ryqq/',
     },
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   })
 
   if (payload.code !== 0 || payload.req?.code !== 0) {

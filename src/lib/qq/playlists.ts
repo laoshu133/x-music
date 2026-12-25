@@ -46,6 +46,7 @@ export async function getQQPlaylistDetail(idOrUrl: string): Promise<QQPlaylistDe
   const data = await qqGet<QQPlaylistDetailResponse>(
     `https://c.y.qq.com/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg?${params}`,
     {
+      signal: AbortSignal.timeout(10_000),
       headers: {
         referer: `https://y.qq.com/n/yqq/playsquare/${id}.html`,
       },
