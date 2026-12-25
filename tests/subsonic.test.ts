@@ -355,6 +355,9 @@ test('QQ playlists share exact counts, durations and account-scoped artwork acro
     }
     if (href.includes('disstid=')) {
       reads++
+      if (href.includes('disstid=347')) {
+        return Response.json({ code: 0, cdlist: [{ songlist: [], logo: 'https://y.gtimg.cn/fixture.jpg' }] })
+      }
       const song = { mid: 'testCover', id: 1011, title: 'A & B', interval: 53, album: { mid: 'fixtureAlbum' } }
       return Response.json({ code: 0, cdlist: [{ songlist: [song, {}, song] }] })
     }
@@ -363,6 +366,7 @@ test('QQ playlists share exact counts, durations and account-scoped artwork acro
     return Response.json({ code: 0, req: { code: 0, data: { v_playlist: [
       { tid: 345, dirName: 'List & One', songNum: 18, picUrl: 'https://y.gtimg.cn/fixture.jpg', updateTime: 1738469106 },
       { tid: 346, dirName: 'List Two', songNum: 2 },
+      { tid: 347, dirName: 'Empty with logo', songNum: 0 },
     ] } } })
   })
   const items = (await call('getPlaylists', credentials)).playlists.playlist
@@ -382,11 +386,15 @@ test('QQ playlists share exact counts, durations and account-scoped artwork acro
   const detail = (await call('getPlaylist', { ...credentials, id: list.id })).playlist
   assert.equal(detail.coverArt, list.coverArt)
   assert.equal(detail.entry.length, list.songCount)
-  for (const [key, expected] of [[list.coverArt, 'playlist'], ['qq_346', 'album']]) {
+  const empty = items.find((p: { id: string }) => p.id === 'qq_347')
+  assert.equal(empty.songCount, 0)
+  assert.equal(empty.coverArt, 'pl_qq_347')
+  assert.equal((await call('getPlaylist', { ...credentials, id: empty.id })).playlist.coverArt, empty.coverArt)
+  for (const [key, expected] of [[list.coverArt, 'playlist'], ['qq_346', 'album'], [empty.coverArt, 'playlist']]) {
     const response = await GET(new Request(url('getCoverArt', { ...credentials, id: key, size: '200' })))
     assert.equal(response.headers.get('content-type'), 'image/jpeg')
     assert.equal(await response.text(), expected)
   }
-  assert.equal(reads, 2)
+  assert.equal(reads, 3)
   assert.equal((await call('getCoverArt', { id: list.coverArt })).error.code, 70)
 })

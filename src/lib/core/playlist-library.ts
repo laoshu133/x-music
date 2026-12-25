@@ -8,7 +8,7 @@ import { emptyImageResponse, fetchVirtualImageResponse, getTrackArtwork } from '
 import { radioPage } from './playlist-radio'
 import { PlaylistError } from './playlist-scope'
 import {
-  currentSnapshot, previewPlaylists, recommendations, rememberPlaylistSearch, remoteInfo, remotePlaylist, userLists,
+  currentSnapshot, previewPlaylists, recommendations, rememberPlaylistSearch, remoteInfo, remotePlaylist, userLists, type Snapshot,
 } from './playlist-source'
 import { getPrivatePlaylist, listPrivatePlaylists, type PrivatePlaylist } from './playlists'
 import { dedupePlaylists, duration, normalizeText } from './shared'
@@ -66,14 +66,15 @@ function sourceId(ref: RemoteRef) {
   return ref.kind === 'qq-playlist' ? ref.id : ref.kind === 'qq-daily' ? 'daily' : 'guess'
 }
 
-function remoteSummary(account: AccountRecord, id: string, info?: QQPlaylistInfo, songs?: MusicInfo[]): PlaylistSummary {
+function remoteSummary(account: AccountRecord, id: string, info?: QQPlaylistInfo, snapshot?: Snapshot): PlaylistSummary {
+  const songs = snapshot?.songs
   const created = timestamp(info?.time, account.createdAt)
   const rec = recommendations.find(p => p.id === id)
   if (!info && !rec) throw new PlaylistError('missing')
   return {
     ref: info ? { kind: 'qq-playlist', id } : { kind: id === 'daily' ? 'qq-daily' : 'qq-guess' },
     name: info?.name ?? rec!.name, created, changed: created, comment: info?.desc, author: info?.author,
-    playCount: info?.playCount, hasCover: Boolean(info?.img || !songs || songs.length),
+    playCount: info?.playCount, hasCover: Boolean(info?.img || snapshot?.image || !songs || songs.length),
     ...(songs ? stats(songs) : { songCount: Math.max(0, info?.total ?? 0), duration: 0 }),
   }
 }
@@ -88,9 +89,9 @@ export async function listPlaylists(account: AccountRecord, lazy = false) {
   const qq = await userLists(account).catch(() => [])
   const snapshots = await previewPlaylists(account, qq, lazy)
   return [
-    ...recommendations.map(p => remoteSummary(account, p.id, undefined, snapshots.get(p.id)?.songs)),
+    ...recommendations.map(p => remoteSummary(account, p.id, undefined, snapshots.get(p.id))),
     ...local,
-    ...qq.map(p => remoteSummary(account, p.id, p, snapshots.get(p.id)?.songs)),
+    ...qq.map(p => remoteSummary(account, p.id, p, snapshots.get(p.id))),
   ]
 }
 
@@ -101,7 +102,7 @@ export async function searchPlaylists(account: AccountRecord, query: string, lim
   const result = await searchQQPlaylists(query, 1, 50).catch(() => undefined)
   const qq = dedupePlaylists(result?.list ?? []).slice(0, limit)
   rememberPlaylistSearch(account, qq)
-  return [...local, ...qq.map(p => remoteSummary(account, p.id, p, currentSnapshot(account, p.id, p)?.songs))]
+  return [...local, ...qq.map(p => remoteSummary(account, p.id, p, currentSnapshot(account, p.id, p)))]
 }
 
 function privateList(account: AccountRecord, id: string) {
@@ -114,7 +115,7 @@ export async function playlistSummary(account: AccountRecord, ref: PlaylistRef) 
   if (ref.kind === 'private-playlist') return localSummary(privateList(account, ref.id))
   const id = sourceId(ref)
   const info = ref.kind === 'qq-playlist' ? await remoteInfo(account, id) : undefined
-  return remoteSummary(account, id, info, currentSnapshot(account, id, info)?.songs)
+  return remoteSummary(account, id, info, currentSnapshot(account, id, info))
 }
 
 async function privateTrack(account: AccountRecord, id: string) {
@@ -136,9 +137,10 @@ export async function playlistDetail(account: AccountRecord, ref: PlaylistRef) {
     return { summary: localSummary(list, songs), songs }
   }
   const id = sourceId(ref)
-  const { info, songs } = await remotePlaylist(account, id)
+  const snapshot = await remotePlaylist(account, id)
+  const { info, songs } = snapshot
   remember(songs, info?.id)
-  return { summary: remoteSummary(account, id, info, songs), songs }
+  return { summary: remoteSummary(account, id, info, snapshot), songs }
 }
 
 export async function playlistPage(account: AccountRecord, ref: PlaylistRef | Extract<VirtualId, {kind: 'qq-album'}>,

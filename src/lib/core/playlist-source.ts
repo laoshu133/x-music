@@ -12,7 +12,7 @@ export const recommendations = [
   { id: 'guess', name: '猜你喜欢', kind: 'guess' },
 ] as const
 
-type Snapshot = { songs: MusicInfo[]; image?: string }
+export type Snapshot = { songs: MusicInfo[]; image?: string }
 type Item<T> = { expires: number; value: Promise<T>; ready?: T }
 
 // Reuse the same provider snapshot for listing, artwork and detail. Never retain a raw cookie as a key.
