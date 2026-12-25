@@ -2,7 +2,7 @@
 
 ## 打开播放器
 
-- 登录 XMusic 后，侧栏「播放器」和首页「打开 ampcast」默认走 OpenSubsonic。ampcast 中的服务名称显示为 **Subsonic**。未绑定 QQ 时可通过侧栏浏览、播放本地曲库，也可在「设置」查看连接信息和配置 WebDAV。
+- 登录 XMusic 后，侧栏「播放器」和首页「打开播放器」默认走 OpenSubsonic。ampcast 中的服务名称显示为 **Subsonic**。未绑定 QQ 时可通过侧栏浏览、播放本地曲库，也可在「设置」查看连接信息和配置 WebDAV。
 - 首页、侧栏和「新窗口打开」都使用同一个默认入口。Emby 兼容链接仍需有效的 QQ 授权。
 - 第三方播放器填写服务器根地址、用户名和播放器密码。客户端自行拼接 `/rest`，不要把播放器页面地址用作服务器地址。
 - 默认入口和 PWA 启动地址是 `/@player/auto-init`，显式回退用 `/@player/auto-init?service=emby`。旧账号缺少播放器密码时也走 Emby。没有有效 XMusic 会话时跳转到公开的 `/@player`，保留手动连接能力。初始化不触发 QQ 授权刷新。

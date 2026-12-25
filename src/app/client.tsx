@@ -719,7 +719,7 @@ function PlayerPanel() {
   return (
     <div className="player-layout">
       <section className="ampcast-panel">
-        <iframe title="ampcast" src={EMBEDDED_PLAYER_AUTO_INIT_PATH} />
+        <iframe title="播放器" src={EMBEDDED_PLAYER_AUTO_INIT_PATH} />
       </section>
     </div>
   )

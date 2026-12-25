@@ -42,7 +42,7 @@ const moduleGroups = [
 ]
 
 const flows = [
-  ['登录', '两种协议共用播放器密码。ampcast 通过随机盐值令牌登录 Subsonic。Emby 还需有效的 QQ 授权。'],
+  ['登录', '两种协议共用播放器密码。播放器通过随机盐值令牌登录 Subsonic。Emby 还需有效的 QQ 授权。'],
   ['浏览', 'Emby 和 Subsonic 共享本地曲库与当前账号的 WebDAV 归档。关键词搜索还会查询 QQ 音乐。'],
   ['播放', '本地文件和支持 Range 的 WebDAV 文件可分段读取。播放尚未归档的 QQ 歌曲前，服务端会校验 QQ 授权。'],
   ['归档', '配置 WebDAV 后，后台任务整理歌曲、歌词和封面，上传到当前账号的音乐目录并记录相对路径。'],
@@ -65,7 +65,7 @@ export default function ArchitecturePage() {
             <p className="eyebrow">XMusic Architecture</p>
             <h1>OpenSubsonic 与 Emby 共用一个曲库</h1>
             <p>
-              ampcast 默认选择 Subsonic 服务，通过 /rest 访问 Subsonic 1.16.1 接口并查询 OpenSubsonic 扩展。Emby 可从根路径或 /emby 接入。
+              播放器默认使用 Subsonic 服务，通过 /rest 访问 Subsonic 1.16.1 接口并查询 OpenSubsonic 扩展。Emby 可从根路径或 /emby 接入。
             </p>
           </div>
           <Link className="secondary-button" href="/">
@@ -79,7 +79,7 @@ export default function ArchitecturePage() {
             <h2>客户端</h2>
             <div className="architecture-node primary">
               <Headphones size={24} />
-              <strong>ampcast / TrackFerry / Feishin</strong>
+              <strong>播放器 / TrackFerry / Feishin</strong>
               <span>浏览、搜索、播放、收藏</span>
             </div>
             <div className="architecture-node">

@@ -569,8 +569,8 @@ test('ampcast proxy returns friendly unavailable page when upstream fails', asyn
     assert.equal(response.status, 502)
     assert.match(response.headers.get('content-type') ?? '', /text\/html/)
     assert.match(body, /播放器暂时不可用/)
-    assert.match(body, /请检查上游 ampcast 服务状态/)
-    assert.match(body, /http:\/\/ampcast:8000\//)
+    assert.match(body, /请稍后重试，或联系管理员检查播放器服务/)
+    assert.doesNotMatch(body, /ampcast/i)
   } finally {
     globalThis.fetch = originalFetch
     if (originalAmpcastUrl === undefined) delete process.env.AMPCAST_URL

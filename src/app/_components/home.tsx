@@ -85,10 +85,10 @@ export function HomePanel({
       <section className="home-banner">
         <div className="home-banner-copy">
           <h2>在浏览器里听歌</h2>
-          <p>打开 ampcast 即可使用当前账号听歌，无需再次登录。</p>
+          <p>播放器会自动连接当前账号，无需再次登录。</p>
         </div>
         <div className="toolbar">
-          <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开 ampcast</a>
+          <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>
         </div>
       </section>
       <section className="connect-panel">

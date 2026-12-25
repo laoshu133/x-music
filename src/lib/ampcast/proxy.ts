@@ -102,11 +102,11 @@ export async function proxyToAmpcast(request: Request, playerPath: string): Prom
       duplex: body ? 'half' : undefined,
     } as RequestInit & { duplex?: 'half' })
   } catch (error) {
-    return ampcastUnavailableResponse(request, upstreamBaseUrl, error)
+    return ampcastUnavailableResponse(request, error)
   }
 
   if (isPlayerDocumentRequest(request, playerPath, method) && response.status >= 500) {
-    return ampcastUnavailableResponse(request, upstreamBaseUrl, undefined, response.status)
+    return ampcastUnavailableResponse(request, undefined, response.status)
   }
 
   const responseHeaders = responseHeadersForDecodedBody(response.headers)
@@ -377,10 +377,10 @@ function isPlayerDocumentRequest(request: Request, playerPath: string, method: s
   return !accept || accept.includes('text/html') || mode === 'navigate'
 }
 
-function ampcastUnavailableResponse(request: Request, upstreamBaseUrl: URL, error?: unknown, upstreamStatus?: number): Response {
+function ampcastUnavailableResponse(request: Request, error?: unknown, upstreamStatus?: number): Response {
   const status = 502
   if (!isBrowserDocumentRequest(request)) {
-    return new Response('Ampcast upstream is unavailable', {
+    return new Response('Player service is unavailable', {
       status,
       headers: {
         'content-type': 'text/plain; charset=utf-8',
@@ -406,15 +406,13 @@ function ampcastUnavailableResponse(request: Request, upstreamBaseUrl: URL, erro
     main{width:min(620px,calc(100vw - 40px));text-align:left}
     h1{margin:0 0 12px;font-size:28px}
     p{margin:0 0 18px;color:#59616d;line-height:1.6}
-    code{padding:2px 6px;border-radius:6px;background:#eceff3;word-break:break-all}
     a{color:#0f62fe;text-decoration:none;font-weight:600}
   </style>
 </head>
 <body>
   <main>
     <h1>播放器暂时不可用</h1>
-    <p>${escapeHtml(detail)}请检查上游 ampcast 服务状态。</p>
-    <p>当前上游：<code>${escapeHtml(upstreamBaseUrl.toString())}</code></p>
+    <p>${escapeHtml(detail)}请稍后重试，或联系管理员检查播放器服务。</p>
     <a href="/">返回 XMusic 首页</a>
   </main>
 </body>
