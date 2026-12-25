@@ -1,33 +1,17 @@
-import { handleSubsonic } from '@/lib/subsonic'
+import { authorizeLocalRequest } from './handlers/auth'
 import { handleLocalEmbyRequest } from './local-handlers'
-import { proxyToUpstreamEmby } from './upstream-proxy'
-import { hasUpstreamEmbyConfigured } from './auth'
 import { withEmbyCors } from './cors'
 import { logCompletedRequest, logFailedRequest } from '@/lib/request-log'
-import { markAccountActive } from '@/lib/db/accounts'
-import { findAccountByAccessToken, readEmbyAccessToken } from './tokens'
-import { QQAuthExpiredError, qqAuthExpiredResponse, requireActiveQQAccount } from '@/lib/qq/auth-state'
+import { QQAuthExpiredError, qqAuthExpiredResponse } from '@/lib/qq/auth-state'
 import { QQRecommendationAuthError } from '@/lib/qq/recommendations'
 import { qqMusicErrorResponse } from '@/lib/qq/http'
 
 export async function dispatchEmbyRequest(request: Request, embyPath: string): Promise<Response> {
-  if (/^\/rest\//i.test(embyPath)) return handleSubsonic(request)
   const startedAt = Date.now()
   try {
     const local = await handleLocalEmbyRequest(request, embyPath)
-    const account = await activeAccountForRequest(request).catch((error: unknown) => {
-      if (error instanceof QQAuthExpiredError) return error
-      throw error
-    })
-    if (account instanceof QQAuthExpiredError) {
-      const response = withEmbyCors(qqAuthExpiredResponse(account))
-      return logCompletedRequest(request, response, startedAt, { embyPath })
-    }
-    const response = withEmbyCors(local ?? (
-      hasUpstreamEmbyConfigured(account)
-        ? await proxyToUpstreamEmby(request, embyPath)
-        : localOnlyNotFoundResponse(embyPath)
-    ))
+    if (local?.status !== 428) await authorizeLocalRequest(request)
+    const response = withEmbyCors(local ?? localOnlyNotFoundResponse(embyPath))
     return logCompletedRequest(request, response, startedAt, { embyPath })
   } catch (error) {
     if (error instanceof QQAuthExpiredError) {
@@ -50,15 +34,7 @@ export async function dispatchEmbyRequest(request: Request, embyPath: string): P
 function localOnlyNotFoundResponse(embyPath: string): Response {
   return Response.json({
     error: 'Not found',
-    message: 'XMusic local Emby gateway did not handle this path, and no upstream Emby server is configured.',
+    message: 'Unsupported Emby gateway path.',
     path: embyPath,
   }, { status: 404 })
-}
-
-async function activeAccountForRequest(request: Request) {
-  const token = readEmbyAccessToken(request)
-  if (!token) return undefined
-  const account = findAccountByAccessToken(token)
-  if (account) markAccountActive(account.userId)
-  return requireActiveQQAccount(account)
 }

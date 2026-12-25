@@ -84,11 +84,9 @@ Added while debugging Emby/Ampcast/Narjo compatibility and virtual audio fallbac
 
 - `src/lib/emby/local-handlers.ts`
   - Events include:
-    - `external_emby_audio_proxy_failed`
-    - `external_emby_audio_proxy_unusable`
     - `virtual_audio_metadata_missing`
     - `virtual_audio_playback_failed`
-    - `virtual_audio_webdav_fallback_failed`
+    - `virtual_audio_webdav_failed`
     - `virtual_audio_mapped_fallback_proxy_failed`
     - `virtual_audio_mapped_fallback_proxy_unusable`
     - `virtual_audio_quality_failed`
@@ -106,15 +104,15 @@ Added for best-effort background paths where request failures should not break p
   - Logs: `console.debug` for QQ play-history sync skipped, failed, or crashed.
   - Cleanup: keep gated or convert to `logServiceEvent` if it becomes operationally useful.
 
-- `src/lib/emby/master.ts`
+- `src/lib/core/master.ts`
   - Gate: `X_MUSIC_DEBUG_BACKGROUND_SYNC=1`
-  - Logs: `console.debug` for background Emby master/sync decisions.
-  - Cleanup: keep gated while Emby sync behavior is still being tuned.
+  - Logs: `console.debug` for background master cache decisions.
+  - Cleanup: keep gated while WebDAV upload behavior is still being tuned.
 
 - `src/lib/emby/local-handlers.ts`
   - Gate: `X_MUSIC_DEBUG_BACKGROUND_SYNC=1`
   - Helper: `debugBackgroundSync`
-  - Purpose: debug non-blocking Emby sync work triggered from local playback paths.
+  - Purpose: debug non-blocking WebDAV upload work triggered from local playback paths.
   - Cleanup: keep gated or fold into structured service events if needed.
 
 ## Not Currently Marked For Cleanup
@@ -123,12 +121,11 @@ These appear to be normal operational logs rather than temporary optimization/de
 
 - `src/worker/index.ts` worker lifecycle/job logs.
 - `src/lib/cache/*-job.ts` cache cleanup and UM crypto job result logs.
-- `src/lib/tagging/job.ts`, `src/lib/tagging/inline.ts`, and Emby sync warning logs for actual failures.
+- `src/lib/tagging/job.ts`, `src/lib/tagging/inline.ts`, and WebDAV upload warning logs for actual failures.
 
 ## Remaining Optional Cleanup
 
 - Consider removing worker per-job `claimed`/`completed` success lines only if production volume becomes excessive.
-- Keep `scripts/ops/cleanup-emby-duplicate-audio.ts` output as part of the CLI contract.
 - Keep non-success HTTP request/response logs, with successful request logging opt-in only.
 
 ## Completed Hygiene

@@ -88,46 +88,10 @@ export function shouldIncludePlaylistTracks(requestedTypes: Set<string>): boolea
   return requestedTypes.size === 0 || requestedTypes.has('audio') || requestedTypes.has('musicvideo')
 }
 
-export function filterItemsByTypes(items: any[], requestedTypes: Set<string>): any[] {
-  if (requestedTypes.size === 0) return items
-  return items.filter(item => requestedTypes.has(String(item?.Type ?? '').toLowerCase()))
-}
-
 export function matchesSongSearch(song: MusicInfo, searchTerm?: string | null): boolean {
   const normalizedSearchTerm = normalizeText(searchTerm?.trim() ?? '')
   if (!normalizedSearchTerm) return true
   return normalizeText(`${song.name} ${song.singer} ${song.albumName}`).includes(normalizedSearchTerm)
-}
-
-export function hasEquivalentEmbySong(items: any[], song: MusicInfo): boolean {
-  const songName = normalizeText(song.name)
-  const songArtist = normalizeText(song.singer)
-  return items.some(item => {
-    if (String(item?.Type ?? '').toLowerCase() !== 'audio') return false
-    const itemName = normalizeText(String(item?.Name ?? ''))
-    const itemArtist = normalizeText(Array.isArray(item?.Artists) ? item.Artists.join(' ') : String(item?.Artist ?? ''))
-    return itemName === songName && (!songArtist || itemArtist.includes(songArtist) || songArtist.includes(itemArtist))
-  })
-}
-
-export function hasEquivalentEmbyPlaylist(items: any[], name: string): boolean {
-  const normalized = normalizeText(name)
-  return items.some(item => String(item?.Type ?? '').toLowerCase() === 'playlist' && normalizeText(String(item?.Name ?? '')) === normalized)
-}
-
-function hasEquivalentEmbyAlbum(items: any[], name: string): boolean {
-  const normalized = normalizeText(name)
-  return items.some(item => String(item?.Type ?? '').toLowerCase() === 'musicalbum' && normalizeText(String(item?.Name ?? '')) === normalized)
-}
-
-export function hasEquivalentEmbyItem(items: any[], item: any): boolean {
-  const id = String(item?.Id ?? '')
-  const name = normalizeText(String(item?.Name ?? ''))
-  const type = String(item?.Type ?? '').toLowerCase()
-  return items.some(existing => {
-    if (id && String(existing?.Id ?? '') === id) return true
-    return type === String(existing?.Type ?? '').toLowerCase() && name === normalizeText(String(existing?.Name ?? ''))
-  })
 }
 
 function parseFilters(filters: string): Set<string> {

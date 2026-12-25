@@ -7,8 +7,6 @@ export const MAX_EMBY_LIST_LIMIT = 1000
 
 export const QQ_SONG_PAGE_SIZE = 100
 
-export const QQ_SEARCH_SONG_PAGE_SIZE = 50
-
 export const QQ_PLAYLIST_PAGE_SIZE = 50
 
 export const QQ_FAVORITES_MAX_CONCURRENCY = 4
@@ -28,7 +26,5 @@ export const QQ_RECOMMENDATION_POOL_TTL_MS = 60_000
 export const PINNED_RECOMMENDATION_COUNT = 2
 
 export const QQ_FAVORITE_ORDER_BASE_MS = Date.UTC(2099, 0, 1)
-
-export const LOCAL_LIBRARY_CACHE_TTL_MS = 30_000
 
 export const FAVORITE_SORT_TIME = Symbol('favoriteSortTime')

@@ -35,6 +35,11 @@ export const db = withDatabaseInitLock(() => {
 
   database.exec(fs.readFileSync(schemaPath, 'utf8'))
   applyPreservedTableMigrations(database)
+  // Carry forward queued uploads and archived WebDAV paths. Leave legacy server credentials untouched.
+  database.exec(`
+    UPDATE jobs SET type='sync_webdav_track' WHERE type='sync_emby_track';
+    UPDATE sync_events SET type='webdav' WHERE type='emby_webdav';
+  `)
   if (process.env.NODE_ENV === 'test') createLegacyTestView(database)
   database.prepare(`
     INSERT INTO app_meta (key, value, updated_at)
@@ -112,13 +117,9 @@ function createLegacyTestView(database: Database.Database): void {
       q.auth_state AS qq_auth_state,
       q.auth_checked_at AS qq_auth_checked_at,
       q.auth_error AS qq_auth_error,
-      e.upstream_user_id AS emby_user_id,
       u.username AS emby_username,
       '' AS emby_password,
-      e.upstream_access_token AS emby_access_token,
-      e.upstream_dsn AS emby_dsn,
       e.source_webdav_dsn AS emby_source_webdav_dsn,
-      e.proxy_timeout_ms AS emby_proxy_timeout_ms,
       u.last_login_at,
       u.last_login_ip,
       u.last_active_at,
@@ -152,11 +153,7 @@ function createLegacyTestView(database: Database.Database): void {
         updated_at = NEW.updated_at
       WHERE qq_uin = OLD.qq_uin;
       UPDATE user_emby_profiles SET
-        upstream_user_id = NEW.emby_user_id,
-        upstream_access_token = NEW.emby_access_token,
-        upstream_dsn = NEW.emby_dsn,
-        source_webdav_dsn = NEW.emby_source_webdav_dsn,
-        proxy_timeout_ms = NEW.emby_proxy_timeout_ms
+        source_webdav_dsn = NEW.emby_source_webdav_dsn
       WHERE user_id = (SELECT user_id FROM qq_authorizations WHERE qq_uin = OLD.qq_uin);
     END;
 

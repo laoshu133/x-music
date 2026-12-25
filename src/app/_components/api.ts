@@ -29,8 +29,6 @@ export interface AccountState {
     username?: string
     hasPassword?: boolean
     generatedPassword?: string
-    userId?: string
-    hasAccessToken?: boolean
   }
 }
 
@@ -80,10 +78,7 @@ export interface HealthStatus {
     qqAuthCheckedAt?: string
     qqAuthError?: string
     embyGatewayUsername?: string
-    embyConfigured: boolean
-    embyDsnConfigured?: boolean
     webdavConfigured: boolean
-    proxyTimeoutMs?: number
   }
   database: { ok: boolean; tracks?: number; trackFiles?: number; playEvents?: number; error?: string }
   cache: Record<string, { path: string; exists: boolean; writable: boolean; isDirectory: boolean; entries: number; error?: string }>
@@ -114,22 +109,11 @@ export interface HealthStatus {
 
 export interface FavoriteStatusSummary {
   qqTotal: number
-  embyTotal: number
+  localTotal: number
 }
 
 export interface FavoriteStatusSyncResult extends FavoriteStatusSummary {
   changed: number
-  skipped: number
-  failed: number
-  sync: {
-    attempted: number
-    synced: number
-    failed: number
-    skipped: number
-    beforeEmbyTotal: number
-    afterEmbyTotal: number
-    errors: Array<{ songmid: string; error: string }>
-  }
 }
 
 export interface JobsResult {
@@ -149,7 +133,6 @@ export interface UserItem {
   qqUin?: string
   qqNickname?: string
   embyUsername: string
-  embyUserId?: string
   isAdmin: boolean
   playCount: number
   favoriteCount: number
@@ -177,8 +160,6 @@ interface UserDetail {
     encryptedUin?: string
     hasQQMusicKey: boolean
     hasEmbyPassword: boolean
-    hasEmbyAccessToken: boolean
-    embyDsn?: string
     sourceWebdavDsn?: string
   }
   qq: {
@@ -228,27 +209,8 @@ export interface AccountEmbyConfig {
   username: string
   password: string
   hasPassword: boolean
-  dsn?: string
-  maskedDsn?: string
   sourceWebdavDsn?: string
   hasSourceWebdavDsn?: boolean
-  proxyTimeoutMs: number
-  syncRecommended?: boolean
-}
-
-export interface IncrementalEmbySyncResult {
-  favorites: {
-    attempted: number
-    synced: number
-    failed: number
-    skipped: number
-  }
-  playlists: {
-    attempted: number
-    synced: number
-    failed: number
-    skipped: number
-  }
 }
 
 export interface ConnectionInfo {

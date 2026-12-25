@@ -171,7 +171,6 @@ function UserDetailDialog({
             <details className="technical-details">
               <summary>技术信息</summary>
               <dl className="user-info-grid">
-                <div><dt>Emby</dt><dd><span>{profile.data?.account.embyDsn ?? '未配置'}</span></dd></div>
                 <div><dt>WebDAV</dt><dd><span>{profile.data?.account.sourceWebdavDsn ?? '未配置'}</span></dd></div>
                 <div><dt>QQ Key</dt><dd><span>{profile.data?.account.hasQQMusicKey ? '已保存' : '未保存'}</span></dd></div>
                 <div><dt>加密 UIN</dt><dd><span>{profile.data?.account.encryptedUin ?? '-'}</span></dd></div>

@@ -1,7 +1,6 @@
 import { NextResponse } from 'next/server'
 import { listLocalFavorites, setLocalFavorite, setLocalFavoriteSynced } from '@/lib/db/favorites'
 import {
-  getQQFavoriteSongs,
   pullRemoteFavorites,
   QQMusicError,
   qqMusicErrorResponse,
@@ -12,11 +11,10 @@ import {
 } from '@/lib/qq'
 import type { MusicInfo } from '@/lib/types'
 import { getCurrentAccount } from '@/lib/session'
-import { pullEmbyFavorites, pushLocalFavoritesToEmby, syncEmbyFavoritesFromQQList, syncMappedEmbyFavoriteBestEffort } from '@/lib/emby/favorites'
 import { enqueueTrackArchive } from '@/lib/archive/track'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { ensureTrack } from '@/lib/cache/store'
-import { requestUserTrackSync } from '@/lib/emby/sync'
+import { requestUserTrackSync } from '@/lib/webdav/sync'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -57,22 +55,13 @@ export async function GET(request: Request) {
   const account = await getCurrentAccount()
   if (!account) return NextResponse.json({ error: 'Login required', code: 'AUTH_REQUIRED' }, { status: 401 })
   const { searchParams } = new URL(request.url)
-  if (searchParams.get('remote') === 'emby') {
-    try {
-      return NextResponse.json(await pullEmbyFavorites({
-        account,
-        limit: getPositiveInt(searchParams.get('limit'), 200, 500),
-        syncQQ: searchParams.get('syncQQ') !== 'false',
-      }))
-    } catch (error) {
-      return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 502 })
-    }
+  if (searchParams.has('remote') && searchParams.get('remote') !== 'qq') {
+    return NextResponse.json({ error: 'Unsupported favorites source' }, { status: 400 })
   }
-
   if (searchParams.get('remote') !== 'qq') {
     if (searchParams.get('sync') === 'pull') {
       try {
-        return NextResponse.json(await pullQQFavoritesAndSyncEmby(account, searchParams, 100, 200))
+        return NextResponse.json(await pullQQFavorites(account, searchParams, 100, 200))
       } catch (error) {
         return qqMusicErrorResponse(error)
       }
@@ -85,13 +74,13 @@ export async function GET(request: Request) {
   }
 
   try {
-    return NextResponse.json(await pullQQFavoritesAndSyncEmby(account, searchParams, 50, 100))
+    return NextResponse.json(await pullQQFavorites(account, searchParams, 50, 100))
   } catch (error) {
     return qqMusicErrorResponse(error)
   }
 }
 
-async function pullQQFavoritesAndSyncEmby(
+async function pullQQFavorites(
   account: AccountRecord,
   searchParams: URLSearchParams,
   defaultLimit: number,
@@ -103,15 +92,7 @@ async function pullQQFavoritesAndSyncEmby(
     page: getPositiveInt(searchParams.get('page'), 1, 1000),
     limit: getPositiveInt(searchParams.get('limit'), defaultLimit, maxLimit),
   })
-  const embySync = await syncEmbyFavoritesFromQQList({
-    account,
-    qqFavorites: result.list,
-    limit: getPositiveInt(searchParams.get('syncLimit'), 500, 1000),
-  })
-  return {
-    ...result,
-    embySync,
-  }
+  return result
 }
 
 export async function POST(request: Request) {
@@ -124,20 +105,12 @@ export async function POST(request: Request) {
   const url = new URL(request.url)
   const account = await getCurrentAccount()
   if (!account) return NextResponse.json({ error: 'Login required', code: 'AUTH_REQUIRED' }, { status: 401 })
+  if (url.searchParams.has('remote') && url.searchParams.get('remote') !== 'qq') {
+    return NextResponse.json({ error: 'Unsupported favorites source' }, { status: 400 })
+  }
   const favoriteAccount = await refreshAccountForFavorite(account)
   const cookie = favoriteAccount.qqCookie
   if (url.searchParams.get('sync') === 'push') {
-    if (url.searchParams.get('remote') === 'emby') {
-      try {
-        return NextResponse.json(await pushLocalFavoritesToEmby({
-          account,
-          limit: getPositiveInt(url.searchParams.get('limit'), 200, 500),
-        }))
-      } catch (error) {
-        return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 502 })
-      }
-    }
-
     try {
       return NextResponse.json(await syncPendingFavorites({
         userId: account.userId,
@@ -167,9 +140,6 @@ export async function POST(request: Request) {
     let remoteSynced = false
     let remoteError: string | undefined
     let remotePayload: unknown
-    let embySynced = false
-    let embySyncAttempted = false
-    let embyError: string | undefined
     try {
       await setQQFavoriteSong({
         cookie,
@@ -186,10 +156,6 @@ export async function POST(request: Request) {
       remotePayload = error instanceof QQMusicError ? error.payload : undefined
       record = recordFavoriteSyncFailure({ userId: account.userId, record, error }).record ?? record
     }
-    const embySync = await syncMappedEmbyFavoriteBestEffort(account, musicInfo, body.favorite)
-    embySyncAttempted = embySync.attempted
-    embySynced = embySync.synced
-    embyError = embySync.error
 
     return NextResponse.json({
       source: 'local',
@@ -199,9 +165,6 @@ export async function POST(request: Request) {
       remoteSynced,
       remoteError,
       remotePayload,
-      embySyncAttempted,
-      embySynced,
-      embyError,
     })
   }
 
@@ -238,6 +201,9 @@ export async function DELETE(request: Request) {
   const url = new URL(request.url)
   const account = await getCurrentAccount()
   if (!account) return NextResponse.json({ error: 'Login required', code: 'AUTH_REQUIRED' }, { status: 401 })
+  if (url.searchParams.has('remote') && url.searchParams.get('remote') !== 'qq') {
+    return NextResponse.json({ error: 'Unsupported favorites source' }, { status: 400 })
+  }
   const favoriteAccount = await refreshAccountForFavorite(account)
   const cookie = favoriteAccount.qqCookie
   if (url.searchParams.get('remote') !== 'qq') {
@@ -250,9 +216,6 @@ export async function DELETE(request: Request) {
     let remoteSynced = false
     let remoteError: string | undefined
     let remotePayload: unknown
-    let embySynced = false
-    let embySyncAttempted = false
-    let embyError: string | undefined
     try {
       await setQQFavoriteSong({
         cookie,
@@ -269,10 +232,6 @@ export async function DELETE(request: Request) {
       remotePayload = error instanceof QQMusicError ? error.payload : undefined
       record = recordFavoriteSyncFailure({ userId: account.userId, record, error }).record ?? record
     }
-    const embySync = await syncMappedEmbyFavoriteBestEffort(account, musicInfo, false)
-    embySyncAttempted = embySync.attempted
-    embySynced = embySync.synced
-    embyError = embySync.error
 
     return NextResponse.json({
       source: 'local',
@@ -282,9 +241,6 @@ export async function DELETE(request: Request) {
       remoteSynced,
       remoteError,
       remotePayload,
-      embySyncAttempted,
-      embySynced,
-      embyError,
     })
   }
 

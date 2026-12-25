@@ -1,6 +1,6 @@
 import { claimNextJob, completeJob, failJob, requeueJob } from '@/lib/jobs'
-import { enqueuePendingEmbyTrackSyncs } from '@/lib/emby/sync'
-import { processOneEmbySyncJob } from '@/lib/emby/sync-worker'
+import { enqueuePendingWebdavTrackSyncs } from '@/lib/webdav/sync'
+import { processOneWebdavSyncJob } from '@/lib/webdav/sync-worker'
 import { failTagTrackFile, tagTrackFile } from '@/lib/tagging/job'
 import type { TagTrackFileJobPayload } from '@/lib/tagging/types'
 
@@ -21,7 +21,7 @@ async function drainTaggingJobs(): Promise<void> {
 
     try {
       await tagTrackFile(job.payload)
-      enqueuePendingEmbyTrackSyncs({
+      enqueuePendingWebdavTrackSyncs({
         source: job.payload.source,
         songmid: job.payload.songmid,
         name: job.payload.title ?? job.payload.songmid,
@@ -30,8 +30,8 @@ async function drainTaggingJobs(): Promise<void> {
         albumId: job.payload.albumId,
       })
       completeJob(job.id)
-      await processOneEmbySyncJob().catch((error: unknown) => {
-        console.warn('failed inline Emby sync', error)
+      await processOneWebdavSyncJob().catch((error: unknown) => {
+        console.warn('failed inline WebDAV sync', error)
       })
     } catch (error) {
       if (job.attempts >= 3) {

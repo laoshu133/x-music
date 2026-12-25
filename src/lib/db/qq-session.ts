@@ -52,7 +52,7 @@ function legacySummary(account: NonNullable<ReturnType<typeof getAccountByQQ>>, 
     hasEncryptedUin: Boolean(account.encryptedUin),
     hasQQMusicKey: Boolean(account.qqmusicKey),
     nickname: account.qqNickname,
-    emby: { username: account.embyUsername, hasPassword: true, userId: account.embyUserId, hasAccessToken: Boolean(account.embyAccessToken), generatedPassword },
+    emby: { username: account.embyUsername, hasPassword: true, generatedPassword },
   }
 }
 

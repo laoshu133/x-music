@@ -17,7 +17,7 @@ XMusic 过去使用公共歌单搜索近似实现“QQ 每日推荐”，并在�
 
 ## 身份与数据边界
 
-`user_id` 是 XMusic 内唯一的业务所有权键，用于本地播放历史、收藏、Emby 映射和同步任务。
+`user_id` 是 XMusic 内唯一的业务所有权键，用于本地播放历史、收藏、WebDAV 归档记录和任务。
 
 `qq_uin`、QQ Cookie、QQ Music Key 仅存在于当前用户的 `qq_authorizations` 记录和 QQ 协议请求中。客户端不能通过请求参数指定其他 UIN，业务数据表也不能使用 UIN 作为所有权键。
 

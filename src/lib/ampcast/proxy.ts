@@ -1,7 +1,10 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { getCurrentAccount } from '@/lib/session'
+import { appliedKey, ownerKey, recentKey, serviceKeys } from './storage'
 import { getEffectiveSettings } from '@/lib/db/settings'
 import { createLocalAccessToken, localEmbyUserId } from '@/lib/emby/tokens'
 
-const hopByHopHeaders = new Set([
+const excludedUpstreamHeaders = new Set([
   'connection',
   'keep-alive',
   'proxy-authenticate',
@@ -11,6 +14,12 @@ const hopByHopHeaders = new Set([
   'transfer-encoding',
   'upgrade',
   'host',
+  'cookie',
+  'authorization',
+  'x-emby-authorization',
+  'x-emby-token',
+  'referer',
+  'x-mediabrowser-token',
 ])
 
 const decodedBodyHeaders = new Set([
@@ -49,13 +58,11 @@ const defaultHiddenServices = {
   'spotify/new-albums': true,
   airsonic: true,
   ampache: true,
-  emby: false,
   gonic: true,
   ibroadcast: true,
   jellyfin: true,
   navidrome: true,
   plex: true,
-  subsonic: true,
 }
 
 type AmpcastAccount = {
@@ -63,16 +70,7 @@ type AmpcastAccount = {
   embyUsername: string
 }
 
-type AmpcastAutoConnectConfig = {
-  service: 'emby'
-  host: string
-  userName: string
-  userId: string
-  token: string
-  serverId: string
-  libraryId: string
-  libraries: Array<{ id: string; title: string; type: string }>
-}
+type PlayerService = 'subsonic' | 'emby'
 
 export async function proxyToAmpcast(request: Request, playerPath: string): Promise<Response> {
   const settings = getEffectiveSettings()
@@ -81,10 +79,13 @@ export async function proxyToAmpcast(request: Request, playerPath: string): Prom
   const upstreamUrl = new URL(upstreamBaseUrl)
   upstreamUrl.pathname = joinPaths(upstreamBaseUrl.pathname, playerPath)
   upstreamUrl.search = incomingUrl.search
+  for (const key of [...upstreamUrl.searchParams.keys()]) {
+    if (/^(?:u|p|t|s|api_key|token|x-emby-token)$/i.test(key)) upstreamUrl.searchParams.delete(key)
+  }
 
   const headers = new Headers()
   request.headers.forEach((value, key) => {
-    if (!hopByHopHeaders.has(key.toLowerCase())) headers.set(key, value)
+    if (!excludedUpstreamHeaders.has(key.toLowerCase())) headers.set(key, value)
   })
   headers.set('host', upstreamUrl.host)
 
@@ -112,6 +113,7 @@ export async function proxyToAmpcast(request: Request, playerPath: string): Prom
   responseHeaders.delete('content-security-policy')
   responseHeaders.delete('content-security-policy-report-only')
   responseHeaders.delete('x-frame-options')
+  responseHeaders.delete('set-cookie')
 
   if (!shouldRewriteBody(response, method)) {
     return new Response(response.body, {
@@ -122,9 +124,17 @@ export async function proxyToAmpcast(request: Request, playerPath: string): Prom
   }
 
   const bodyText = await response.text()
-  const rewrittenBody = isAmpcastManifestPath(playerPath)
+  let rewrittenBody = isAmpcastManifestPath(playerPath)
     ? rewriteAmpcastManifest(bodyText)
     : rewriteRootRelativeUrls(bodyText)
+  if (response.headers.get('content-type')?.includes('text/html') && /<head[^>]*>/i.test(rewrittenBody)) {
+    const account = await getCurrentAccount({ verifyQQ: false })
+    const owner = account?.status === 'active' ? localUserId(account) : ''
+    responseHeaders.set('cache-control', 'private, no-store')
+    responseHeaders.set('content-security-policy', "frame-ancestors 'self'")
+    responseHeaders.delete('etag')
+    rewrittenBody = rewrittenBody.replace(/<head[^>]*>/i, head => head + playerGuard(owner))
+  }
   return new Response(rewrittenBody, {
     status: response.status,
     statusText: response.statusText,
@@ -143,9 +153,26 @@ export function playerPathFromEmbyPath(embyPath: string): string | undefined {
   return undefined
 }
 
-export function ampcastAutoConnectConfig(account: AmpcastAccount, host: string): AmpcastAutoConnectConfig {
+export function ampcastAutoConnectConfig(account: AmpcastAccount, host: string, service: 'emby'): ReturnType<typeof embyConfig>
+export function ampcastAutoConnectConfig(account: AmpcastAccount & { embyPassword: string }, host: string, service?: 'subsonic'): ReturnType<typeof subsonicConfig>
+export function ampcastAutoConnectConfig(account: AmpcastAccount & { embyPassword?: string }, host: string, service: PlayerService = 'subsonic') {
+  return service === 'emby' ? embyConfig(account, host) : subsonicConfig(account, host, account.embyPassword)
+}
+
+function subsonicConfig(account: AmpcastAccount, host: string, password?: string) {
+  if (!password) throw new Error('Missing player password')
+  const s = randomBytes(16).toString('hex')
+  const t = createHash('md5').update(password + s, 'utf8').digest('hex')
+  const credentials = new URLSearchParams({ u: account.embyUsername, t, s, v: '1.16.1', c: 'ampcast', f: 'json' })
   return {
-    service: 'emby',
+    service: 'subsonic' as const, host, userName: account.embyUsername, userId: localUserId(account),
+    credentials: credentials.toString(), libraryId: '', libraries: [{ id: '1', title: 'XMusic' }],
+  }
+}
+
+function embyConfig(account: AmpcastAccount, host: string) {
+  return {
+    service: 'emby' as const,
     host,
     userName: account.embyUsername,
     userId: localUserId(account),
@@ -158,9 +185,49 @@ export function ampcastAutoConnectConfig(account: AmpcastAccount, host: string):
   }
 }
 
-export function ampcastAutoInitHtml(config: AmpcastAutoConnectConfig): string {
+// Run before ampcast reads its settings. Its Dexie databases otherwise share
+// queues, pending mutations, pins and listens across every login on the origin.
+function playerGuard(owner: string) {
+  return `<script>
+    (() => {
+      const ownerKey = '${ownerKey}';
+      const owner = '${owner}';
+      let scope = localStorage.getItem(ownerKey);
+      if ((scope || localStorage.getItem('${appliedKey}')) &&
+          (!owner || ![owner + '/subsonic', owner + '/emby'].includes(scope))) {
+        for (const service of ['subsonic', 'emby']) {
+          const prefix = 'ampcast/' + service + '/';
+          if (localStorage.getItem(prefix + 'host') !== location.origin) continue;
+          for (const key of ${JSON.stringify(serviceKeys)}) localStorage.removeItem(prefix + key);
+        }
+        localStorage.removeItem('${recentKey}');
+        localStorage.removeItem('${appliedKey}');
+        localStorage.removeItem(ownerKey);
+        scope = null;
+      }
+      const checkOwner = () => {
+        if (localStorage.getItem(ownerKey) !== scope) location.replace('about:blank');
+      };
+      addEventListener('storage', checkOwner);
+      addEventListener('pageshow', checkOwner);
+      if (scope && window.indexedDB) {
+        for (const method of ['open', 'deleteDatabase']) {
+          const original = indexedDB[method].bind(indexedDB);
+          indexedDB[method] = (name, ...args) => original(
+            name.startsWith('ampcast/') ? 'x-music/' + scope + '/' + name : name, ...args);
+        }
+      }
+    })();
+  </script>`
+}
+
+export function ampcastAutoInitHtml(config: ReturnType<typeof subsonicConfig> | ReturnType<typeof embyConfig>): string {
   const configJson = escapeScriptJson(JSON.stringify(config))
-  const hiddenServicesJson = escapeScriptJson(JSON.stringify(defaultHiddenServices))
+  const hiddenServicesJson = escapeScriptJson(JSON.stringify({
+    ...defaultHiddenServices,
+    emby: config.service !== 'emby',
+    subsonic: config.service !== 'subsonic',
+  }))
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -177,7 +244,8 @@ export function ampcastAutoInitHtml(config: AmpcastAutoConnectConfig): string {
 <body>
   <main>
     <h1>正在打开播放器</h1>
-    <p>正在准备连接信息，请稍候。</p>
+    <p>正在连接 ${config.service === 'emby' ? 'Emby' : 'OpenSubsonic'}，请稍候。</p>
+    <a href="/">返回首页</a>
   </main>
   <script>
     (() => {
@@ -185,27 +253,40 @@ export function ampcastAutoInitHtml(config: AmpcastAutoConnectConfig): string {
       const hiddenServices = ${hiddenServicesJson};
       const prefix = 'ampcast/' + config.service + '/';
       const currentHost = window.location.origin;
-      const existingDeviceId = localStorage.getItem(prefix + 'deviceId');
-      const deviceId = existingDeviceId || Math.random().toString(36).slice(2) + Date.now().toString(36);
-      const now = String(Date.now());
-      localStorage.setItem(prefix + 'host', currentHost);
-      localStorage.setItem(prefix + 'userName', config.userName || '');
-      localStorage.setItem(prefix + 'serverId', config.serverId || 'x-music');
-      localStorage.setItem(prefix + 'userId', config.userId || '');
-      localStorage.setItem(prefix + 'token', config.token);
-      localStorage.setItem(prefix + 'deviceId', deviceId);
-      localStorage.setItem(prefix + 'isLocal', 'true');
-      localStorage.setItem(prefix + 'connectedAt', now);
-      localStorage.setItem(prefix + 'useManualLogin', 'true');
-      localStorage.setItem(prefix + 'libraryId', config.libraryId || 'x-music-music');
-      localStorage.setItem(prefix + 'libraries', JSON.stringify(config.libraries || []));
-      localStorage.setItem('ampcast/installed-version', '${ampcastInstalledVersion}');
-      localStorage.setItem('ampcast/playback/repeatMode', localStorage.getItem('ampcast/playback/repeatMode') || '0');
-      localStorage.setItem('ampcast/services/fields', localStorage.getItem('ampcast/services/fields') || '');
-      localStorage.setItem('ampcast/services/hidden', JSON.stringify(hiddenServices));
-      localStorage.setItem('ampcast/sources/selectedId', config.service);
-      localStorage.setItem('ampcast/x-music/autoconnect-applied', now);
-      requestAnimationFrame(() => window.location.replace('/@player'));
+      const scope = config.userId + '/' + config.service;
+      try {
+        const now = String(Date.now());
+        if (localStorage.getItem('${ownerKey}') !== scope) localStorage.removeItem('${recentKey}');
+        for (const service of ['subsonic', 'emby']) {
+          const previous = 'ampcast/' + service + '/';
+          if (previous !== prefix && localStorage.getItem(previous + 'host') !== currentHost) continue;
+          for (const key of ${JSON.stringify(serviceKeys)}) localStorage.removeItem(previous + key);
+        }
+        localStorage.setItem('${ownerKey}', scope);
+        localStorage.setItem('${appliedKey}', now);
+        localStorage.setItem(prefix + 'host', currentHost);
+        localStorage.setItem(prefix + 'userName', config.userName);
+        localStorage.setItem(prefix + 'connectedAt', now);
+        localStorage.setItem(prefix + 'useManualLogin', 'true');
+        localStorage.setItem(prefix + 'libraryId', config.libraryId);
+        localStorage.setItem(prefix + 'libraries', JSON.stringify(config.libraries));
+        localStorage.setItem('ampcast/installed-version', '${ampcastInstalledVersion}');
+        localStorage.setItem('ampcast/services/hidden', JSON.stringify(hiddenServices));
+        localStorage.setItem('ampcast/sources/selectedId', config.service);
+        if (config.service === 'emby') {
+          const deviceId = localStorage.getItem(prefix + 'deviceId') || crypto.getRandomValues(new Uint32Array(4)).join('-');
+          localStorage.setItem(prefix + 'deviceId', deviceId);
+          localStorage.setItem(prefix + 'serverId', config.serverId);
+          localStorage.setItem(prefix + 'userId', config.userId);
+          localStorage.setItem(prefix + 'isLocal', 'true');
+          localStorage.setItem(prefix + 'token', config.token);
+        } else {
+          localStorage.setItem(prefix + 'credentials', config.credentials);
+        }
+        window.location.replace('/@player');
+      } catch {
+        document.querySelector('p').textContent = '无法保存连接信息。请允许本站使用本地存储后重试。';
+      }
     })();
   </script>
 </body>

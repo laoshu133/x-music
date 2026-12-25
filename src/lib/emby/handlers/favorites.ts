@@ -1,24 +1,18 @@
+import { setSongFavorite } from '@/lib/core/favorites'
 import { getTrack } from '@/lib/cache/store'
-import { readQQSongId } from '@/lib/qq/lyrics'
-import { getQQFavoriteSongs, recordFavoriteSyncFailure, getQQSongDetail, setQQFavoriteSong } from '@/lib/qq'
+import { getQQFavoriteSongs } from '@/lib/qq'
 import {
   getFavoriteStatusForAccount,
   listLocalFavoritesForAccount,
   setLocalFavorite,
-  setLocalFavoriteSynced,
 } from '@/lib/db/favorites'
 import type { MusicInfo } from '@/lib/types'
-import { loadVirtualSong, rememberVirtualSong } from '../virtual-store'
-import { getRemoteMappingByRemote } from '@/lib/db/remote-mappings'
-import { proxyToUpstreamEmby } from '../upstream-proxy'
-import type { AccountRecord } from '@/lib/db/accounts'
-import { hasUpstreamEmbyConfigured } from '../auth'
-import { syncMappedEmbyFavoriteBestEffort } from '../favorites'
+import { loadVirtualSong } from '../virtual-store'
 import { LOCAL_SERVER_ID, QQ_SONG_PAGE_SIZE, QQ_FAVORITES_MAX_CONCURRENCY, QQ_FAVORITES_DEFAULT_TOTAL } from './constants'
-import { type PageParams, type WindowResult, finiteFetchCount, sliceToFetchLimit } from './pagination'
+import { type WindowResult, finiteFetchCount, sliceToFetchLimit } from './pagination'
 import { type CachedValue, readCachedValue, dedupeSongs } from './shared'
 import { authorizedLocalAccount, qqCookieForRequest, localLibraryCacheKey, favoriteCacheKey } from './auth'
-import { trackRecordToMusicInfo, enqueueArchiveAndSyncForSong, loadOrFetchVirtualSong, resolveSongVirtualId } from './track-mapping'
+import { trackRecordToMusicInfo, loadOrFetchVirtualSong, resolveSongVirtualId } from './track-mapping'
 
 const favoriteTotalCache = new Map<string, number>()
 
@@ -28,9 +22,7 @@ export async function handleFavoriteItemMutationRequest(request: Request, embyPa
   const account = authorizedLocalAccount(request)
   const decoded = await resolveSongVirtualId(itemId, account)
   if (!decoded) {
-    return hasUpstreamEmbyConfigured(account)
-      ? proxyToUpstreamEmby(request, embyPath)
-      : favoriteItemMutationResponse(itemId, favorite)
+    return Response.json({ error: 'Song not found' }, { status: 404 })
   }
 
   if (decoded.kind !== 'qq-song') {
@@ -46,38 +38,15 @@ export async function handleFavoriteItemMutationRequest(request: Request, embyPa
       if (tracked) {
         const song = trackRecordToMusicInfo(tracked)
         setLocalFavorite(song, false, account?.userId)
-        await syncMappedEmbyFavoriteBestEffort(account, song, false)
       }
       return favoriteItemMutationResponse(itemId, false)
     }
     return Response.json({ error: 'Virtual song not found' }, { status: 404 })
   }
 
-  const song = await loadQQSongForFavoriteMutation(loaded.song, decoded.playlistId ?? loaded.playlistId)
-  const record = setLocalFavorite(song, favorite, account?.userId)
-  if (favorite) enqueueArchiveAndSyncForSong(account, song, 'favorite', decoded.playlistId ?? loaded.playlistId)
-
-  try {
-    await setQQFavoriteSong({
-      cookie: qqCookieForRequest(request),
-      songmid: song.songmid,
-      favorited: favorite,
-      raw: song.raw,
-    })
-    setLocalFavoriteSynced(song, favorite, account?.userId)
-  } catch (error) {
-    const failure = account?.userId
-      ? recordFavoriteSyncFailure({ userId: account.userId, record, error })
-      : undefined
-    console.warn(
-      `QQ favorite ${favorite ? 'add' : 'remove'} sync deferred for ${song.songmid}: ${
-        error instanceof Error ? error.message : String(error)
-      }; attempt=${failure?.attempts ?? 'unrecorded'}; nextRetryAt=${failure?.nextRetryAt ?? 'manual'}`,
-    )
-  }
-
-  await syncMappedEmbyFavoriteBestEffort(account, song, favorite)
-
+  if (!account) return Response.json({ error: 'Unauthorized' }, { status: 401 })
+  await setSongFavorite(account, loaded.song, favorite, decoded.playlistId ?? loaded.playlistId)
+  localFavoriteSongsCache.delete(localLibraryCacheKey(request))
   return favoriteItemMutationResponse(itemId, favorite)
 }
 
@@ -93,24 +62,9 @@ function favoriteItemMutationResponse(itemId: string, favorite: boolean): Respon
   })
 }
 
-function getMappedSongmidForEmbyItemId(itemId: string, account?: AccountRecord): string | undefined {
-  const mapping = getRemoteMappingByRemote({ userId: account?.userId, remote: 'emby', remoteId: itemId })
-  if (mapping?.localType !== 'track') return undefined
-  return mapping.localKey.match(/^tx:(.+)$/)?.[1]
-}
-
 export function favoriteItemMutationState(request: Request, path: string): boolean {
   if (request.method === 'DELETE') return false
   return !/\/Delete$/i.test(path)
-}
-
-async function loadQQSongForFavoriteMutation(song: MusicInfo, playlistId?: string): Promise<MusicInfo> {
-  if (readQQSongId(song) !== undefined) return song
-
-  const detailed = await getQQSongDetail(song.songmid).catch(() => undefined)
-  if (!detailed) return song
-  rememberVirtualSong(detailed, playlistId)
-  return detailed
 }
 
 export async function cachedLocalFavoriteSongs(request: Request): Promise<WindowResult<MusicInfo>> {
@@ -177,21 +131,18 @@ export function applyLocalFavoriteState(remoteSongs: MusicInfo[], localState: Ma
 
 export function calibrateFavoriteTotal(
   request: Request,
-  page: PageParams,
   visibleCount: number,
-  upstreamTotal: number | undefined,
   qqRawCount: number | undefined,
   qqComplete: boolean,
 ): number {
   const cacheKey = favoriteCacheKey(qqCookieForRequest(request))
-  const realTotal = Number.isFinite(upstreamTotal) ? Math.max(upstreamTotal ?? 0, 0) : 0
   const previous = favoriteTotalCache.get(cacheKey)
   let total = previous ?? QQ_FAVORITES_DEFAULT_TOTAL
 
   if (qqComplete) {
     total = visibleCount
-  } else if (qqRawCount !== undefined && previous === undefined && realTotal + qqRawCount > 0) {
-    total = Math.max(total, realTotal + qqRawCount)
+  } else if (qqRawCount !== undefined && previous === undefined && qqRawCount > 0) {
+    total = Math.max(total, qqRawCount)
   }
 
   favoriteTotalCache.set(cacheKey, Math.max(total, visibleCount))

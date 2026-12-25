@@ -13,7 +13,7 @@ test('new account architecture isolates QQ and user-owned sync state', () => {
     import { bindQQAuthorization, getAccountByUserId } from './src/lib/db/accounts.ts'
     import { db } from './src/lib/db/index.ts'
     import { ensureTrack } from './src/lib/cache/store.ts'
-    import { enqueuePendingEmbyTrackSyncs, requestUserTrackSync } from './src/lib/emby/sync.ts'
+    import { enqueuePendingWebdavTrackSyncs, requestUserTrackSync } from './src/lib/webdav/sync.ts'
     import { localEmbyUserId } from './src/lib/emby/tokens.ts'
 
     const first = await createUser({ username: 'Owner_One', password: 'correct-horse-1' })
@@ -38,8 +38,8 @@ test('new account architecture isolates QQ and user-owned sync state', () => {
     const track = ensureTrack(song)
     assert.equal(requestUserTrackSync(first.user.id, track.id, 'playback'), true)
     assert.equal(requestUserTrackSync(second.user.id, track.id, 'favorite'), false)
-    enqueuePendingEmbyTrackSyncs(song)
-    const jobs = db.prepare("SELECT user_id FROM jobs WHERE type = 'sync_emby_track' ORDER BY user_id").all()
+    enqueuePendingWebdavTrackSyncs(song)
+    const jobs = db.prepare("SELECT user_id FROM jobs WHERE type = 'sync_webdav_track' ORDER BY user_id").all()
     assert.deepEqual(jobs.map(row => row.user_id), [first.user.id])
     assert.equal(db.prepare('SELECT 1 FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').get(second.user.id, track.id), undefined)
     assert.notEqual(localEmbyUserId(first.user.id), localEmbyUserId(second.user.id))

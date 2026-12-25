@@ -19,15 +19,18 @@ const envSchema = z.object({
 
 const env = envSchema.parse(process.env)
 
+// These directories are created at runtime and never belong in the server bundle.
+const dataDir = path.resolve(/* turbopackIgnore: true */ env.MUSIC_DATA_DIR)
+
 const currentEnv = () => envSchema.parse(process.env)
 
 export const appConfig = {
   databaseUrl: env.DATABASE_URL,
-  dataDir: path.resolve(env.MUSIC_DATA_DIR),
-  stagingDir: path.resolve(env.MUSIC_DATA_DIR, 'staging'),
-  inboxDir: path.resolve(env.MUSIC_DATA_DIR, 'inbox'),
-  musicDir: path.resolve(env.MUSIC_DATA_DIR, 'music'),
-  toolsDir: path.resolve(env.MUSIC_DATA_DIR, 'tools'),
+  dataDir,
+  stagingDir: path.join(dataDir, 'staging'),
+  inboxDir: path.join(dataDir, 'inbox'),
+  musicDir: path.join(dataDir, 'music'),
+  toolsDir: path.join(dataDir, 'tools'),
   get lxMusicSourceScript() {
     return currentEnv().LX_MUSIC_SOURCE_SCRIPT
   },
@@ -54,7 +57,7 @@ function parseNonNegativeNumber(value: string | undefined, fallback: number): nu
 }
 
 function loadDotEnv(): void {
-  const filePath = path.resolve(process.cwd(), '.env')
+  const filePath = path.resolve(/* turbopackIgnore: true */ process.cwd(), '.env')
   if (!fs.existsSync(filePath)) return
   const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/)
   for (const line of lines) {

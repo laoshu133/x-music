@@ -1,6 +1,6 @@
+import { authenticatePlayer, authorizePlayerSession, authorizedLocalAccount } from '@/lib/core/auth'
+export { authenticatePlayer, authorizedLocalAccount, authorizePlayerRequest } from '@/lib/core/auth'
 import {
-  getAccountByEmbyUsername,
-  getAccountByEmbyUserId,
   listAccounts,
   markAccountActive,
   markAccountLogin,
@@ -14,7 +14,6 @@ import { readRequestIp } from '@/lib/request-ip'
 import { LOCAL_SERVER_ID, MUSIC_LIBRARY_ID } from './constants'
 import { readFirstString, isObject, pathEquals } from './shared'
 
-const authorizedAccountByRequest = new WeakMap<Request, AccountRecord>()
 
 export function localSystemInfo() {
   return {
@@ -102,11 +101,6 @@ export function localItemCounts() {
   }
 }
 
-export function authenticatePlayer(username: string, password: string): AccountRecord | undefined {
-  const account = username.trim() && password ? getAccountByEmbyUsername(username.trim()) : undefined
-  return account?.status === 'active' && password === account.embyPassword ? account : undefined
-}
-
 export async function handleAuthenticateByName(request: Request): Promise<Response> {
   const credentials = await readAuthenticateCredentials(request)
   const account = authenticatePlayer(credentials.username, credentials.password)
@@ -171,34 +165,18 @@ function localAuthenticateResponse(account: AccountRecord, accessToken: string):
   })
 }
 
-export async function authorizeLocalRequest(request: Request): Promise<AccountRecord | undefined> {
-  const cached = authorizedAccountByRequest.get(request)
-  if (cached) return cached
-  const token = readClientAccessToken(request)
-  if (!token) return undefined
-  const account = findAccountByAccessToken(token)
-  if (!account) return undefined
-  return authorizePlayerRequest(request, account)
+export function authorizeLocalRequest(request: Request) {
+  return authorizePlayerSession(request, readClientAccessToken(request))
 }
 
-export async function authorizePlayerRequest(request: Request, account: AccountRecord) {
-  markAccountActive(account.userId)
-  const verified = await requireActiveQQAccount(account)
-  if (verified) authorizedAccountByRequest.set(request, verified)
-  return verified
-}
-
-export function authorizedLocalAccount(request: Request): AccountRecord | undefined {
-  return authorizedAccountByRequest.get(request)
-}
-
-export function accountForUpstreamFallback(request: Request): AccountRecord | undefined {
+export function playerAccountForRequest(request: Request): AccountRecord | undefined {
   const account = authorizedLocalAccount(request)
   if (account) return account
   const token = readClientAccessToken(request)
   if (!token) return undefined
   const matched = findAccountByAccessToken(token)
-  if (matched) markAccountActive(matched.userId)
+  if (matched?.status !== 'active') return undefined
+  markAccountActive(matched.userId)
   return matched
 }
 
@@ -222,7 +200,7 @@ export function handleUserRequest(request: Request, path: string): Response | un
   const requestedUserId = decodeURIComponent(path.split('/')[2] ?? '')
   const account = pathEquals(path, '/Users/Current')
     ? authorizedLocalAccount(request)
-    : requestedUserId ? findAccountByLocalOrUpstreamUserId(requestedUserId) : undefined
+    : requestedUserId ? findAccountByLocalUserId(requestedUserId) : undefined
   if (!account) {
     return Response.json({ error: 'User not found' }, { status: 404 })
   }
@@ -243,7 +221,7 @@ function localUser(account: AccountRecord) {
 
 export function handleUserViewsRequest(path: string): Response {
   const requestedUserId = decodeURIComponent(path.split('/')[2] ?? '')
-  const account = findAccountByLocalOrUpstreamUserId(requestedUserId)
+  const account = findAccountByLocalUserId(requestedUserId)
   if (!account) {
     return Response.json({ error: 'User not found' }, { status: 404 })
   }
@@ -266,8 +244,8 @@ export function handleUserViewsRequest(path: string): Response {
   })
 }
 
-export function findAccountByLocalOrUpstreamUserId(userId: string): AccountRecord | undefined {
-  return getAccountByEmbyUserId(userId) ?? listAccounts().find(account => localUserId(account) === userId)
+export function findAccountByLocalUserId(userId: string): AccountRecord | undefined {
+  return listAccounts().find(account => localUserId(account) === userId)
 }
 
 export function isLocalEmptyCollectionRequest(path: string): boolean {

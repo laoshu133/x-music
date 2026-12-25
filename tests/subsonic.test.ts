@@ -8,7 +8,8 @@ import { GET, POST, HEAD } from '@/app/rest/[method]/route'
 import { createUser } from '@/lib/db/users'
 import { bindQQAuthorization } from '@/lib/db/accounts'
 import { ensureTrack, upsertTrackFileStatus } from '@/lib/cache/store'
-import { songVirtualId } from '@/lib/emby/virtual-ids'
+import { rememberVirtualSong } from '@/lib/core/virtual-store'
+import { songVirtualId } from '@/lib/core/virtual-ids'
 import { db } from '@/lib/db'
 import { safeRequestPath } from '@/lib/request-log'
 
@@ -21,7 +22,7 @@ const t = createHash('md5').update(playerPassword + salt).digest('hex')
 const auth = { u, s: salt, t, v: '1.16.1', c: 'TrackFerry', f: 'json' }
 const dir = mkdtempSync(join(tmpdir(), 'subsonic-'))
 test.after(() => rmSync(dir, { recursive: true, force: true }))
-const local = { source: 'tx' as const, songmid: 'local', name: 'Sample & One', singer: 'Test', albumName: 'A', interval: '01:11' }
+const local = { source: 'tx' as const, songmid: 'local', name: 'Sample & One', singer: 'Test', albumName: 'A', raw: { genre: 'TestGenre', time_public: '2022-05-01' }, interval: '01:11' }
 const id = songVirtualId(local)
 for (const track of [local, { ...local, name: 'Sample Two', songmid: 'local2', albumName: 'B' }]) {
   const file = join(dir, track.songmid + '.mp3')
@@ -117,7 +118,7 @@ test('playlists, stars and submitted scrobbles belong to the authenticated user'
   assert.equal(db.prepare('SELECT * FROM play_events WHERE user_id=?').all(user.id).length, 1)
 })
 
-test('live search merges by songmid and sends an uncached MP3 Range GET through Emby without credentials', async t => {
+test('live search merges by songmid and sends an uncached MP3 Range GET through shared playback without credentials', async t => {
   bindQQAuthorization(user.id, 'uin=o700011; qm_keyst=test-key')
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://source.example/music/url?key=fixture'
   t.after(() => { delete process.env.LX_MUSIC_SOURCE_SCRIPT })
@@ -142,4 +143,184 @@ test('live search merges by songmid and sends an uncached MP3 Range GET through 
   assert.equal(r.status, 302)
   assert.equal(r.headers.get('location'), 'https://cdn.example/sample.mp3')
   assert.deepEqual(requests, [{ source: 'tx', musicId: 'remote', quality: '128k' }])
+})
+
+test('ampcast directory, genre, album, artist and rating requests use library ids', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw Error('offline') })
+  const ping = await GET(new Request(root + 'ping?' + new URLSearchParams({ ...auth, c: 'ampcast', v: '1.13.0' })))
+  assert.equal((await ping.json())['subsonic-response'].version, '1.16.1')
+  const artist = (await call('getIndexes', { musicFolderId: '1' })).indexes.index[0].artist[0]
+  const album = (await call('getMusicDirectory', { id: artist.id })).directory.child[0]
+  assert.equal(album.isDir, true)
+  assert.equal((await call('getMusicDirectory', { id: album.id })).directory.child[0].id, id)
+  for (const method of ['getAlbumInfo', 'getAlbumInfo2']) {
+    assert.deepEqual((await call(method, { id: album.id })).albumInfo, {})
+  }
+  assert.deepEqual((await call('getArtistInfo2', { id: artist.id })).artistInfo2.similarArtist, [])
+  assert.equal((await call('getSimilarSongs2', { id: artist.id, count: '1' })).similarSongs2.song.length, 1)
+  assert.equal((await call('getTopSongs', { artist: artist.name })).topSongs.song[0].id, id)
+  assert.deepEqual((await call('getInternetRadioStations')).internetRadioStations.internetRadioStation, [])
+  assert.deepEqual((await call('getVideos')).videos.video, [])
+  assert.equal((await call('createShare', { id })).error.code, 50)
+  const genre = 'TestGenre'
+  assert.deepEqual((await call('getGenres')).genres.genre, [{ value: genre, songCount: 2, albumCount: 2 }])
+  assert.equal((await call('getSongsByGenre', { genre, offset: '1', count: '1' })).songsByGenre.song[0].title, 'Sample Two')
+  assert.equal((await call('getAlbumList2', { type: 'byGenre', genre })).albumList2.album.length, 2)
+  assert.equal((await call('getAlbumList2', { type: 'byYear', fromYear: '2029', toYear: '2020' })).albumList2.album.length, 2)
+  assert.equal((await call('getAlbumList2', { type: 'byYear', fromYear: '2019', toYear: '2010' })).albumList2.album.length, 0)
+  for (const [method, key, item] of [['getArtist', 'artist', artist.id], ['getAlbum', 'album', album.id], ['getSong', 'song', id]]) {
+    assert.equal((await call('setRating', { id: item, rating: '4' })).status, 'ok')
+    assert.equal((await call(method, { id: item }))[key].userRating, 4)
+  }
+  assert.equal((await call('getAlbumList2', { type: 'highest' })).albumList2.album[0].id, album.id)
+  assert.equal((await call('setRating', { id, rating: '6' })).error.code, 10)
+  await call('setRating', { id, rating: '0' })
+  assert.equal((await call('getSong', { id })).song.userRating, undefined)
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('ampcast QQ playlists are scoped, read-only and expose playable stable ids', async t => {
+  bindQQAuthorization(user.id, 'uin=o700011; qm_keyst=test-key; euin=fixture')
+  const mockSong = { mid: 'dailyFixture', id: 111, title: 'Daily', singer: [{ name: 'Fake' }], album: { name: 'Fixture' } }
+  const modules: string[] = []
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (String(input).includes('disstid=123456')) {
+      return Response.json({ code: 0, cdlist: [{ dissname: 'QQ Test', songlist: [mockSong] }] })
+    }
+    const key = JSON.parse(String(init?.body)).req.module
+    modules.push(key)
+    const data: Record<string, unknown> = {
+      'music.musicasset.PlaylistBaseRead': { v_playlist: [{ tid: 123456, dirName: 'QQ Test', songNum: 1 }] },
+      'music.recommend.RecommendFeed': { v_shelf: [{ v_niche: [{ v_card: [{ id: '7804423650', title: '每日30首' }] }] }] },
+      'music.srfDissInfo.DissInfo': { songlist: [mockSong, mockSong] },
+      'music.getSession.session': { session: { uid: 'uid', sid: 'session', vkey: 'mock' } },
+      'music.radioProxy.MbTrackRadioSvr': { tracks: Array.from({ length: 5 }, (_, i) => ({
+        ...mockSong, mid: 'guess' + modules.length + '_' + i, title: 'Guess',
+      })) },
+    }
+    return Response.json({ code: 0, req: { code: 0, data: data[key] } })
+  })
+  const lists = (await call('getPlaylists')).playlists.playlist
+  assert.deepEqual(lists.map((p: { name: string }) => p.name), ['每日推荐', '猜你喜欢', 'QQ Test'])
+  assert.deepEqual(modules, ['music.musicasset.PlaylistBaseRead'])
+  for (const list of lists) {
+    assert.notEqual(list.owner, u)
+    for (const method of ['createPlaylist', 'updatePlaylist', 'deletePlaylist']) {
+      assert.equal((await call(method, { playlistId: list.id, name: 'blocked' })).error.code, 50)
+    }
+    const detail = (await call('getPlaylist', { id: list.id })).playlist
+    assert.equal(detail.owner, list.owner)
+    assert.equal(detail.songCount, detail.entry.length)
+    assert.equal(detail.entry[0].title, list.id === 'qq_guess' ? 'Guess' : 'Daily')
+    assert.equal((await call('getSong', { id: detail.entry[0].id })).song.title, detail.entry[0].title)
+  }
+  assert.equal((await call('getPlaylist', { id: 'qq_555555' })).error.code, 70)
+  const other = await createUser({ username: 'withoutqq', password: randomUUID() })
+  const otherAuth = { u: other.user.username, t: createHash('md5').update(other.playerPassword + salt).digest('hex') }
+  assert.equal((await call('getPlaylist', { ...otherAuth, id: 'qq_daily' })).error.code, 50)
+  assert.deepEqual((await call('getPlaylists', otherAuth)).playlists.playlist, [])
+  const key = songVirtualId({ ...local, songmid: 'dailyFixture' })
+  assert.equal((await call('scrobble', { id: key, time: 'oops' })).error.code, 10)
+  for (const submission of ['false', 'true', 'true']) {
+    assert.equal((await call('scrobble', { id: key, time: '1730000000000', submission })).status, 'ok')
+  }
+  assert.equal((await call('getSong', { id: key })).song.playCount, 1)
+  assert.equal((await call('getSong', { ...otherAuth, id: key })).song.playCount, 0)
+  assert.equal((await call('getAlbumList2', { type: 'recent' })).albumList2.album[0].coverArt, key)
+  assert.deepEqual((await call('getAlbumList2', { ...otherAuth, type: 'recent' })).albumList2.album, [])
+})
+
+test('QQ failure schedules retry and local stars remain consistent in playlists and details', async t => {
+  t.mock.method(globalThis, 'fetch', async () => { throw Error('fixture offline') })
+  bindQQAuthorization(user.id, 'uin=o700011; qm_keyst=test-key; euin=fixture')
+  const retry = { ...local, songmid: 'retryFixture', singer: 'Retry', albumName: 'Retry', raw: { songId: 221 } }
+  rememberVirtualSong(retry)
+  const key = songVirtualId(retry)
+  const { artistId, albumId } = (await call('getSong', { id: key })).song
+  assert.equal((await call('star', { id: key, artistId, albumId })).status, 'ok')
+  assert.ok((await call('getArtist', { id: artistId })).artist.starred)
+  assert.ok((await call('getAlbum', { id: albumId })).album.starred)
+  assert.ok((await call('getSong', { id: key })).song.starred)
+  const row = db.prepare('SELECT attempts, next_retry_at FROM user_favorites WHERE user_id=? AND desired_state=?')
+    .get(user.id, 'favorite') as { attempts: number; next_retry_at: string }
+  assert.equal(row.attempts, 1)
+  assert.ok(row.next_retry_at)
+  const { playlist } = await call('createPlaylist', { name: 'Test' })
+  await call('updatePlaylist', { playlistId: playlist.id, comment: 'Mock', songIdToAdd: key })
+  const detail = (await call('getPlaylist', { id: playlist.id })).playlist
+  assert.equal(detail.comment, 'Mock')
+  assert.equal(detail.owner, u)
+  assert.ok(detail.entry[0].starred)
+  assert.equal((await call('getStarred2')).starred2.song[0].id, key)
+  await call('unstar', { id: key, artistId, albumId })
+  assert.equal((await call('getPlaylist', { id: playlist.id })).playlist.entry[0].starred, undefined)
+  assert.deepEqual((await call('getStarred2')).starred2.song, [])
+})
+
+test('QQ-only favorites resolve in details, successful removal overrides stale QQ lists', async t => {
+  bindQQAuthorization(user.id, 'uin=o700011; qm_keyst=test-key; euin=fixture')
+  const mid = 'remoteFavorite'
+  const key = songVirtualId({ ...local, songmid: mid })
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    code: 0, req_0: { code: 0, data: {
+      songlist: [{ id: 711, mid, title: 'Remote Favorite', singer: [{ name: 'Mock' }] }],
+      m_fan: { [mid]: false }, retCode: 0, result: { dirId: 201, songlist: [{ backendSongId: 711, songId: 711, songType: 0 }] },
+    } },
+  }))
+  const remote = (await call('getStarred2')).starred2.song.find((s: { id: string }) => s.id === key)
+  assert.ok(remote.starred)
+  assert.equal((await call('getSong', { id: key })).song.starred, remote.starred)
+  assert.equal((await call('unstar', { id: key })).status, 'ok')
+  const state = db.prepare('SELECT sync_state FROM user_favorites f JOIN tracks t ON f.track_id=t.id WHERE user_id=? AND songmid=?')
+    .get(user.id, mid)
+  assert.deepEqual(state, { sync_state: 'synced' })
+  assert.equal((await call('getSong', { id: key })).song.starred, undefined)
+  assert.equal((await call('getStarred2')).starred2.song.some((s: { id: string }) => s.id === key), false)
+})
+
+test('ampcast initial GET and progress do not count, one committed scrobble reports QQ once even on failure', async t => {
+  const cookie = 'uin=o700011; qm_keyst=test-key; euin=fixture'
+  bindQQAuthorization(user.id, cookie)
+  const mock = { ...local, songmid: 'streamFixture', raw: { songId: 123412 }, types: [{ type: '128k' }] }
+  rememberVirtualSong(mock)
+  const key = songVirtualId(mock)
+  const reports: unknown[] = []
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://source.example/music/url?key=fixture'
+  t.after(() => { delete process.env.LX_MUSIC_SOURCE_SCRIPT })
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    if (new URL(input).hostname === 'source.example') return Response.json({ url: 'https://cdn.example/mock.mp3' })
+    const req = JSON.parse(String(init?.body)).req
+    if (req?.method === 'ReportPlayRecentlyInfo') reports.push({ cookie: new Headers(init?.headers).get('cookie'), data: req.param.data })
+    throw Error('mock offline')
+  })
+  const start = await GET(new Request(url('stream', { id: key, c: 'ampcast' }), { headers: { range: 'bytes=0-' } }))
+  assert.equal(start.status, 302)
+  await call('scrobble', { id: key, submission: 'false' })
+  assert.equal((await call('getSong', { id: key })).song.playCount, 0)
+  assert.equal(reports.length, 0)
+  for (let i = 0; i < 2; i++) {
+    const result = await call('scrobble', { id: key, submission: 'true', time: '1731000000123' })
+    assert.equal(result.status, 'ok')
+  }
+  const song = (await call('getSong', { id: key })).song
+  assert.equal(song.playCount, 1)
+  assert.equal(song.played, new Date(1731000000123).toISOString())
+  assert.deepEqual(reports, [{ cookie, data: [{ id: '123412', type: 2, lastTime: 1731000000, listenCnt: 1 }] }])
+})
+
+test('submitted plays report only for authorized accounts and exact timestamp retries are ignored', async t => {
+  const track = { ...local, songmid: 'submitFixture', raw: { songId: 7123 } }
+  rememberVirtualSong(track)
+  const args = { id: songVirtualId(track), time: '1731000000123' }
+  const other = await createUser({ username: 'offline_submit', password: randomUUID() })
+  const otherAuth = { u: other.user.username, t: createHash('md5').update(other.playerPassword + salt).digest('hex') }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 0, req: { code: 0 } }))
+  assert.equal((await call('scrobble', { ...args, ...otherAuth })).status, 'ok')
+  assert.equal(fetch.mock.callCount(), 0)
+  bindQQAuthorization(user.id, 'uin=o700011; qm_keyst=test-key; euin=fixture')
+  for (const submission of ['false', 'true', 'true']) {
+    assert.equal((await call('scrobble', { ...args, submission })).status, 'ok')
+  }
+  assert.equal(fetch.mock.callCount(), 1)
+  assert.equal((await call('getSong', args)).song.playCount, 1)
 })

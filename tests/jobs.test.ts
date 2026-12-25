@@ -7,7 +7,7 @@ import path from 'node:path'
 import { db } from '@/lib/db'
 import { appConfig } from '@/lib/config'
 import { ensureTrack, upsertTrackFileStatus } from '@/lib/cache/store'
-import { hasEmbySyncableCachedMedia, processOneEmbySyncJob } from '@/lib/emby/sync-worker'
+import { hasWebdavSyncableCachedMedia, processOneWebdavSyncJob } from '@/lib/webdav/sync-worker'
 import { processOneArchiveTrackJob } from '@/lib/archive/track'
 import { enqueueRefreshUmCryptoJob } from '@/lib/cache/um-crypto-job'
 import { cleanupTrackCache } from '@/lib/cache/track-cache-cleanup'
@@ -28,50 +28,36 @@ import {
 import { getJobSummary, listJobs } from '@/lib/jobs/status'
 import { processWorkerTick } from '@/worker/index'
 import { saveQQLoginCookie } from '@/lib/db/qq-session'
-import { setLocalFavoriteSynced } from '@/lib/db/favorites'
+
 import {
-  enqueuePendingEmbyTrackSyncs,
-  reconcilePendingEmbyTrackSyncs,
-  replayFailedEmbyTrackSyncs,
+  enqueuePendingWebdavTrackSyncs,
+  reconcilePendingWebdavTrackSyncs,
+  replayFailedWebdavTrackSyncs,
   requestUserTrackSync,
-} from '@/lib/emby/sync'
+} from '@/lib/webdav/sync'
 
-const TEST_EMBY_QQ_UIN = '998001'
-const TEST_EMBY_WEBDAV_DSN = 'https://webdav-user:webdav-pass@webdav.example/dav/music'
+const TEST_QQ_UIN = '998001'
+const TEST_WEBDAV_DSN = 'https://webdav-user:webdav-pass@webdav.example/dav/music'
 
-function configureTestAccountEmby(options: { webdav?: boolean } = {}): void {
-  saveQQLoginCookie(`uin=o${TEST_EMBY_QQ_UIN}; qm_keyst=test-key`)
+function configureTestAccountWebdavOnly(): void {
+  saveQQLoginCookie(`uin=o${TEST_QQ_UIN}; qm_keyst=test-key`)
   db.prepare(`
     UPDATE accounts
-    SET emby_dsn = @dsn,
-        emby_source_webdav_dsn = @sourceWebdavDsn,
-        emby_proxy_timeout_ms = 30000,
-        emby_user_id = @embyUserId,
-        emby_access_token = @embyAccessToken
-    WHERE qq_uin = @qqUin
+    SET emby_source_webdav_dsn = @sourceWebdavDsn WHERE qq_uin = @qqUin
   `).run({
-    qqUin: TEST_EMBY_QQ_UIN,
-    dsn: 'http://admin:secret@127.0.0.1:8096',
-    sourceWebdavDsn: options.webdav ? TEST_EMBY_WEBDAV_DSN : null,
-    embyUserId: `emby-user-${TEST_EMBY_QQ_UIN}`,
-    embyAccessToken: `emby-token-${TEST_EMBY_QQ_UIN}`,
+    qqUin: TEST_QQ_UIN,
+    sourceWebdavDsn: TEST_WEBDAV_DSN,
   })
 }
 
-function configureTestAccountWebdavOnly(): void {
-  saveQQLoginCookie(`uin=o${TEST_EMBY_QQ_UIN}; qm_keyst=test-key`)
-  db.prepare(`
-    UPDATE accounts
-    SET emby_dsn = NULL,
-        emby_source_webdav_dsn = @sourceWebdavDsn,
-        emby_proxy_timeout_ms = 30000,
-        emby_user_id = NULL,
-        emby_access_token = NULL
-    WHERE qq_uin = @qqUin
-  `).run({
-    qqUin: TEST_EMBY_QQ_UIN,
-    sourceWebdavDsn: TEST_EMBY_WEBDAV_DSN,
-  })
+function mockExistingWebdav(paths: string[]): typeof fetch {
+  return async (url, init) => {
+    const target = new URL(String(url))
+    assert.equal(target.hostname, 'webdav.example')
+    assert.equal(init?.method, 'HEAD')
+    paths.push(target.pathname)
+    return new Response(null, { status: 200 })
+  }
 }
 
 test('job lifecycle claim complete and retry states', () => {
@@ -132,76 +118,76 @@ test('job errors preserve fetch failure causes for diagnostics', () => {
   assert.equal(getJob(created.id)?.error, serialized)
 })
 
-test('pending Emby sync requests are removed once their job is enqueued', () => {
+test('pending WebDAV sync requests are removed once their job is enqueued', () => {
   const songmid = `REQUEST_LIFECYCLE_${Date.now()}`
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   const musicInfo = { source: 'tx' as const, songmid, name: 'Request Lifecycle', singer: 'Tester' }
   const track = ensureTrack(musicInfo)
-  const userId = TEST_EMBY_QQ_UIN
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+  const userId = TEST_QQ_UIN
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
   db.prepare('DELETE FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').run(userId, track.id)
 
   assert.equal(requestUserTrackSync(userId, track.id, 'playback'), true)
   assert.ok(db.prepare('SELECT 1 FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').get(userId, track.id))
 
-  enqueuePendingEmbyTrackSyncs(musicInfo)
+  enqueuePendingWebdavTrackSyncs(musicInfo)
 
   assert.equal(db.prepare('SELECT 1 FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').get(userId, track.id), undefined)
-  assert.ok(db.prepare("SELECT 1 FROM jobs WHERE type = 'sync_emby_track' AND user_id = ? AND json_extract(payload_json, '$.songmid') = ?").get(userId, songmid))
+  assert.ok(db.prepare("SELECT 1 FROM jobs WHERE type = 'sync_webdav_track' AND user_id = ? AND json_extract(payload_json, '$.songmid') = ?").get(userId, songmid))
 })
 
-test('legacy Emby sync requests are reconciled once and deduplicated', () => {
+test('legacy WebDAV sync requests are reconciled once and deduplicated', () => {
   const songmid = `REQUEST_RECONCILE_${Date.now()}`
-  configureTestAccountEmby({ webdav: true })
-  const userId = TEST_EMBY_QQ_UIN
+  configureTestAccountWebdavOnly()
+  const userId = TEST_QQ_UIN
   const musicInfo = { source: 'tx' as const, songmid, name: 'Reconcile', singer: 'Tester' }
   const track = ensureTrack(musicInfo)
   const filePath = path.join(appConfig.musicDir, 'Reconcile', `${songmid}.mp3`)
   mkdirSync(path.dirname(filePath), { recursive: true })
   writeFileSync(filePath, 'audio')
   upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: filePath })
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
   db.prepare(`
     INSERT INTO user_track_sync_requests (user_id, track_id, reason, status, updated_at)
     VALUES (?, ?, 'playback', 'queued', CURRENT_TIMESTAMP)
   `).run(userId, track.id)
 
   try {
-    const dryRun = reconcilePendingEmbyTrackSyncs({ dryRun: true })
+    const dryRun = reconcilePendingWebdavTrackSyncs({ dryRun: true })
     assert.ok(dryRun.total >= 1)
     assert.ok(dryRun.enqueued >= 1)
     assert.ok(db.prepare('SELECT 1 FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').get(userId, track.id))
 
-    const applied = reconcilePendingEmbyTrackSyncs()
+    const applied = reconcilePendingWebdavTrackSyncs()
     assert.ok(applied.total >= 1)
     assert.ok(applied.enqueued >= 1)
     assert.equal(db.prepare('SELECT 1 FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').get(userId, track.id), undefined)
     const jobs = db.prepare(`
       SELECT COUNT(*) AS count
       FROM jobs
-      WHERE type = 'sync_emby_track'
+      WHERE type = 'sync_webdav_track'
         AND user_id = ?
         AND json_extract(payload_json, '$.songmid') = ?
         AND status IN ('queued', 'running')
     `).get(userId, songmid) as { count: number }
     assert.equal(jobs.count, 1)
 
-    reconcilePendingEmbyTrackSyncs()
+    reconcilePendingWebdavTrackSyncs()
     assert.equal((db.prepare('SELECT COUNT(*) AS count FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?')
       .get(userId, track.id) as { count: number }).count, 0)
   } finally {
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
     db.prepare('DELETE FROM tracks WHERE id = ?').run(track.id)
     rmSync(path.dirname(filePath), { recursive: true, force: true })
   }
 })
 
-test('failed Emby sync combinations are dry-run and replayed without duplicates', () => {
+test('failed WebDAV sync combinations are dry-run and replayed without duplicates', () => {
   const readySongmid = `FAILED_REPLAY_READY_${Date.now()}`
   const missingSongmid = `FAILED_REPLAY_MISSING_${Date.now()}`
   const remoteSongmid = `FAILED_REPLAY_REMOTE_${Date.now()}`
-  const userId = TEST_EMBY_QQ_UIN
-  configureTestAccountEmby({ webdav: true })
+  const userId = TEST_QQ_UIN
+  configureTestAccountWebdavOnly()
   const readySong = { source: 'tx' as const, songmid: readySongmid, name: 'Replay Ready', singer: 'Tester' }
   const missingSong = { source: 'tx' as const, songmid: missingSongmid, name: 'Replay Missing', singer: 'Tester' }
   const remoteSong = { source: 'tx' as const, songmid: remoteSongmid, name: 'Replay Remote', singer: 'Tester' }
@@ -215,7 +201,7 @@ test('failed Emby sync combinations are dry-run and replayed without duplicates'
 
   const createFailed = (song: typeof readySong) => {
     const job = createJob({
-      type: 'sync_emby_track',
+      type: 'sync_webdav_track',
       userId,
       payload: { source: 'tx', songmid: song.songmid, musicInfo: song },
     })
@@ -224,11 +210,11 @@ test('failed Emby sync combinations are dry-run and replayed without duplicates'
   }
 
   try {
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') IN (?, ?)")
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') IN (?, ?)")
       .run(readySongmid, missingSongmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?")
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?")
       .run(remoteSongmid)
-    db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?")
+    db.prepare("DELETE FROM sync_events WHERE type = 'webdav' AND json_extract(payload_json, '$.songmid') = ?")
       .run(remoteSongmid)
     createFailed(readySong)
     createFailed(readySong)
@@ -236,7 +222,7 @@ test('failed Emby sync combinations are dry-run and replayed without duplicates'
     createFailed(remoteSong)
     db.prepare(`
       INSERT INTO sync_events (user_id, type, status, payload_json, updated_at)
-      VALUES (?, 'emby_webdav', 'uploaded', ?, CURRENT_TIMESTAMP)
+      VALUES (?, 'webdav', 'uploaded', ?, CURRENT_TIMESTAMP)
     `).run(userId, JSON.stringify({
       source: 'tx',
       songmid: remoteSongmid,
@@ -244,25 +230,25 @@ test('failed Emby sync combinations are dry-run and replayed without duplicates'
       uploadedPaths: ['Replay/Tester - Replay Remote.mp3'],
     }))
 
-    const dryRun = replayFailedEmbyTrackSyncs({ userId, dryRun: true, limit: 50 })
+    const dryRun = replayFailedWebdavTrackSyncs({ userId, dryRun: true, limit: 50 })
     assert.ok(dryRun.eligible >= 2)
     assert.ok(dryRun.skippedNoCache >= 1)
     assert.equal(dryRun.enqueued, 0)
     assert.equal((db.prepare(`
       SELECT COUNT(*) AS count
       FROM jobs
-      WHERE type = 'sync_emby_track'
+      WHERE type = 'sync_webdav_track'
         AND user_id = ?
         AND json_extract(payload_json, '$.songmid') = ?
     `).get(userId, readySongmid) as { count: number }).count, 2)
 
-    const applied = replayFailedEmbyTrackSyncs({ userId, dryRun: false, limit: 50 })
+    const applied = replayFailedWebdavTrackSyncs({ userId, dryRun: false, limit: 50 })
     assert.ok(applied.eligible >= 2)
     assert.ok(applied.enqueued >= 2)
     const replayed = db.prepare(`
       SELECT id, status
       FROM jobs
-      WHERE type = 'sync_emby_track'
+      WHERE type = 'sync_webdav_track'
         AND user_id = ?
         AND json_extract(payload_json, '$.songmid') = ?
       ORDER BY id ASC
@@ -271,21 +257,21 @@ test('failed Emby sync combinations are dry-run and replayed without duplicates'
     assert.deepEqual(replayed.slice(0, 2).map(job => job.status), ['failed', 'failed'])
     assert.equal(replayed[2]?.status, 'queued')
 
-    const repeated = replayFailedEmbyTrackSyncs({ userId, dryRun: false, limit: 50 })
+    const repeated = replayFailedWebdavTrackSyncs({ userId, dryRun: false, limit: 50 })
     assert.equal(repeated.enqueued, 0)
     assert.equal((db.prepare(`
       SELECT COUNT(*) AS count
       FROM jobs
-      WHERE type = 'sync_emby_track'
+      WHERE type = 'sync_webdav_track'
         AND user_id = ?
         AND json_extract(payload_json, '$.songmid') = ?
     `).get(userId, readySongmid) as { count: number }).count, 3)
   } finally {
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') IN (?, ?)")
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') IN (?, ?)")
       .run(readySongmid, missingSongmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?")
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?")
       .run(remoteSongmid)
-    db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?")
+    db.prepare("DELETE FROM sync_events WHERE type = 'webdav' AND json_extract(payload_json, '$.songmid') = ?")
       .run(remoteSongmid)
     db.prepare('DELETE FROM tracks WHERE id IN (?, ?, ?)').run(readyTrack.id, missingTrack.id, remoteTrack.id)
     rmSync(path.dirname(filePath), { recursive: true, force: true })
@@ -320,15 +306,15 @@ test('job retry helpers do not leave exhausted queued jobs claimable', () => {
 })
 
 test('exhausted queued jobs are failed during queue maintenance', () => {
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
 
   const exhausted = createJob({
-    type: 'sync_emby_track',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `EXHAUSTED_QUEUED_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'a', name: 'A', singer: 'B' } },
+    type: 'sync_webdav_track',
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `EXHAUSTED_QUEUED_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'a', name: 'A', singer: 'B' } },
   })
   const retryable = createJob({
-    type: 'sync_emby_track',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `RETRYABLE_QUEUED_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'b', name: 'B', singer: 'C' } },
+    type: 'sync_webdav_track',
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `RETRYABLE_QUEUED_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'b', name: 'B', singer: 'C' } },
   })
   db.prepare("UPDATE jobs SET attempts = 3, next_run_at = datetime('now', '-1 minute'), error = 'Recovered stale running job' WHERE id = ?").run(exhausted.id)
   db.prepare("UPDATE jobs SET attempts = 2, next_run_at = datetime('now', '-1 minute') WHERE id = ?").run(retryable.id)
@@ -370,45 +356,45 @@ test('remote emby mappings are isolated by XMusic user id', () => {
 })
 
 test('job status helpers list jobs and summarize states', () => {
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
 
   const queued = createJob({
-    type: 'sync_emby_track',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `JOB_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'a', name: 'A', singer: 'B' } },
+    type: 'sync_webdav_track',
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `JOB_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'a', name: 'A', singer: 'B' } },
   })
   const failed = createJob({
-    type: 'sync_emby_track',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `JOB_FAIL_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'c', name: 'C', singer: 'D' } },
+    type: 'sync_webdav_track',
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `JOB_FAIL_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'c', name: 'C', singer: 'D' } },
   })
   failJob(failed.id, 'no file')
 
   const summary = getJobSummary()
   assert.ok(summary.queued >= 1)
   assert.ok(summary.failed >= 1)
-  assert.ok(summary.byType.sync_emby_track)
+  assert.ok(summary.byType.sync_webdav_track)
 
-  const listed = listJobs({ type: 'sync_emby_track', limit: 10 })
+  const listed = listJobs({ type: 'sync_webdav_track', limit: 10 })
   assert.ok(listed.some(job => job.id === queued.id))
   assert.ok(listed.some(job => job.id === failed.id))
 })
 
 test('stale running jobs are recovered until max attempts', () => {
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
 
   const retryable = createJob({
-    type: 'sync_emby_track',
+    type: 'sync_webdav_track',
     status: 'running',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `STALE_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'a', name: 'A', singer: 'B' } },
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `STALE_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'a', name: 'A', singer: 'B' } },
   })
   const exhausted = createJob({
-    type: 'sync_emby_track',
+    type: 'sync_webdav_track',
     status: 'running',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `STALE_EXHAUSTED_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'b', name: 'B', singer: 'C' } },
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `STALE_EXHAUSTED_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'b', name: 'B', singer: 'C' } },
   })
   const fresh = createJob({
-    type: 'sync_emby_track',
+    type: 'sync_webdav_track',
     status: 'running',
-    payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid: `FRESH_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'c', name: 'C', singer: 'D' } },
+    payload: { source: 'tx', userId: TEST_QQ_UIN, songmid: `FRESH_${Date.now()}`, musicInfo: { source: 'tx', songmid: 'c', name: 'C', singer: 'D' } },
   })
   db.prepare("UPDATE jobs SET attempts = 1, updated_at = datetime('now', '-1 hour') WHERE id = ?").run(retryable.id)
   db.prepare("UPDATE jobs SET attempts = 3, updated_at = datetime('now', '-1 hour') WHERE id = ?").run(exhausted.id)
@@ -458,38 +444,39 @@ test('terminal jobs can be cleared by status', () => {
   assert.equal(getJob(running.id)?.status, 'running')
 })
 
-test('emby sync job fails after max attempts when no cached file exists', async () => {
+test('WebDAV sync job fails after max attempts when no cached file exists', async () => {
   const songmid = `SYNC_MISSING_${Date.now()}`
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  configureTestAccountEmby()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
+  configureTestAccountWebdavOnly()
 
   const created = createJob({
-    type: 'sync_emby_track',
+    type: 'sync_webdav_track',
     payload: {
       source: 'tx',
-      userId: TEST_EMBY_QQ_UIN,
+      userId: TEST_QQ_UIN,
       songmid,
       musicInfo: { source: 'tx', songmid, name: 'Missing Sync', singer: 'Tester' },
     },
   })
 
-  assert.equal(await processOneEmbySyncJob({
+  assert.equal(await processOneWebdavSyncJob({
     maxAttempts: 1,
     cacheWaitMs: 0,
   }), true)
   const job = getJob(created.id)
   assert.equal(job?.status, 'failed')
-  assert.equal(job?.error, 'No cached file is ready for Emby sync yet')
+  assert.equal(job?.error, 'No cached file is ready for WebDAV sync yet')
 })
 
-test('emby sync job waits for cached media before failing', async () => {
+test('WebDAV sync job waits for cached media before failing', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_WAIT_CACHE_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
+  const rawPath = path.join(appConfig.musicDir, songmid + ".mp3")
+  mkdirSync(appConfig.musicDir, { recursive: true })
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -500,24 +487,16 @@ test('emby sync job waits for cached media before failing', async () => {
     }
     const track = ensureTrack(musicInfo)
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        return Response.json({ Items: [{ Id: 'emby-delayed-cache-song', Name: 'Delayed Cache Sync', Artists: ['Tester'] }] })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
+    globalThis.fetch = mockExistingWebdav([])
 
-    const result = processOneEmbySyncJob({
+    const result = processOneWebdavSyncJob({
       maxAttempts: 1,
       cacheWaitMs: 100,
       cachePollIntervalMs: 1,
-      scanWaitMs: 0,
     })
     await new Promise((resolve) => setTimeout(resolve, 10))
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
@@ -530,97 +509,57 @@ test('emby sync job waits for cached media before failing', async () => {
   }
 })
 
-test('emby sync job prefers highest ready quality over newer low quality cache', async () => {
+test('WebDAV sync job prefers highest ready quality over newer low quality cache', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_BEST_QUALITY_${Date.now()}`
   const dir = path.join(appConfig.musicDir, 'Best Quality Artist', songmid)
   const flacPath = path.join(dir, 'Best Quality Artist - Best Quality Song.flac')
   const oggPath = path.join(dir, 'Best Quality Artist - Best Quality Song.ogg')
-  const scanPaths: string[] = []
+  const webdavPaths: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(dir, { recursive: true })
   writeFileSync(flacPath, 'flac audio')
   writeFileSync(oggPath, 'ogg audio')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = { source: 'tx' as const, songmid, name: 'Best Quality Song', singer: 'Best Quality Artist' }
     const track = ensureTrack(musicInfo)
     upsertTrackFileStatus(track.id, 'flac', 'ready', { finalPath: flacPath, sizeBytes: 49_000_000 })
     upsertTrackFileStatus(track.id, '128k', 'ready', { finalPath: oggPath, sizeBytes: 3_000_000 })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      const method = init?.method ?? 'GET'
-      if (requestUrl.pathname.endsWith('/Users/AuthenticateByName')) {
-        return Response.json({ AccessToken: 'test-emby-admin-token' })
-      }
-      if (requestUrl.hostname === 'webdav.example') {
-        if (method === 'PUT' && init?.body && typeof (init.body as { resume?: unknown }).resume === 'function') {
-          await new Promise<void>((resolve, reject) => {
-            const stream = init.body as unknown as NodeJS.ReadableStream
-            stream.on('end', resolve)
-            stream.on('error', reject)
-            stream.resume()
-          })
-        }
-        if (method === 'HEAD') return new Response(null, { status: 404 })
-        return new Response(null, { status: method === 'PUT' ? 204 : 201 })
-      }
-      if (requestUrl.pathname.endsWith('/Library/VirtualFolders')) {
-        return Response.json([{
-          Name: '音乐',
-          CollectionType: 'music',
-          ItemId: 'music-root',
-          Guid: 'music-guid',
-          Locations: ['/volume1/music'],
-        }])
-      }
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items') && requestUrl.searchParams.has('Path')) {
-        scanPaths.push(requestUrl.searchParams.get('Path') ?? '')
-        return Response.json({
-          Items: [{
-            Id: 'emby-best-quality-song',
-            Name: 'Best Quality Song',
-            Artists: ['Best Quality Artist'],
-            Path: requestUrl.searchParams.get('Path'),
-          }],
-        })
-      }
-      return Response.json({ Items: [] })
-    }) as typeof fetch
+    globalThis.fetch = mockExistingWebdav(webdavPaths)
 
-    assert.equal(await processOneEmbySyncJob(1), true)
+    assert.equal(await processOneWebdavSyncJob(1), true)
     assert.equal(getJob(created.id)?.status, 'completed')
-    assert.equal(path.extname(scanPaths[0] ?? ''), '.flac')
+    assert.equal(path.extname(webdavPaths[0] ?? ''), '.flac')
     const flacRow = db.prepare(`
       SELECT final_path AS finalPath
       FROM track_files tf
       INNER JOIN tracks t ON t.id = tf.track_id
       WHERE t.source = 'tx' AND t.songmid = ? AND tf.quality = 'flac'
     `).get(songmid) as { finalPath: string | null } | undefined
-    assert.equal(flacRow?.finalPath, null)
+    assert.equal(flacRow?.finalPath, flacPath)
   } finally {
     rmSync(path.join(appConfig.musicDir, 'Best Quality Artist'), { recursive: true, force: true })
     globalThis.fetch = originalFetch
   }
 })
 
-test('emby sync job marks stale missing highest quality without falling back to lower quality', async () => {
+test('WebDAV sync job marks stale missing highest quality without falling back to lower quality', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_STALE_CACHE_${Date.now()}`
   const missingFlacPath = path.join(appConfig.musicDir, 'missing', `${songmid}.flac`)
   const oggPath = path.join(appConfig.musicDir, 'Tester', 'Unknown Album', `Tester - ${songmid}.ogg`)
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(path.dirname(oggPath), { recursive: true })
   writeFileSync(oggPath, 'ogg audio')
-  configureTestAccountEmby()
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -633,20 +572,19 @@ test('emby sync job marks stale missing highest quality without falling back to 
     const flac = upsertTrackFileStatus(track.id, 'flac', 'ready', { finalPath: missingFlacPath, sizeBytes: 49_000_000 })
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: oggPath, sizeBytes: 5_000_000 })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async () => Response.json({ error: 'should not scan lower quality' }, { status: 500 })) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob({
+    assert.equal(await processOneWebdavSyncJob({
       maxAttempts: 1,
       cacheWaitMs: 0,
-      scanWaitMs: 0,
     }), true)
     const job = getJob(created.id)
     assert.equal(job?.status, 'failed')
-    assert.equal(job?.error, 'No cached file is ready for Emby sync yet')
+    assert.equal(job?.error, 'No cached file is ready for WebDAV sync yet')
     const flacRow = db.prepare('SELECT status, error FROM track_files WHERE id = ?').get(flac.id) as { status: string; error: string | null }
     assert.equal(flacRow.status, 'missing')
     assert.match(flacRow.error ?? '', /missing or not playable/)
@@ -656,16 +594,16 @@ test('emby sync job marks stale missing highest quality without falling back to 
   }
 })
 
-test('emby sync job does not sync low quality when highest quality is missing', async () => {
+test('WebDAV sync job does not sync low quality when highest quality is missing', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_MASTER_ONLY_${Date.now()}`
   const lowPath = path.join(appConfig.musicDir, 'Tester', 'Unknown Album', `Tester - ${songmid}.mp3`)
   const requests: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(path.dirname(lowPath), { recursive: true })
   writeFileSync(lowPath, 'mp3 audio')
-  configureTestAccountEmby()
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -677,8 +615,8 @@ test('emby sync job does not sync low quality when highest quality is missing', 
     const track = ensureTrack(musicInfo)
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: lowPath, sizeBytes: 5_000_000 })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request) => {
@@ -686,14 +624,13 @@ test('emby sync job does not sync low quality when highest quality is missing', 
       return Response.json({ Items: [] })
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob({
+    assert.equal(await processOneWebdavSyncJob({
       maxAttempts: 1,
       cacheWaitMs: 0,
-      scanWaitMs: 0,
     }), true)
     const job = getJob(created.id)
     assert.equal(job?.status, 'failed')
-    assert.equal(job?.error, 'No cached file is ready for Emby sync yet')
+    assert.equal(job?.error, 'No cached file is ready for WebDAV sync yet')
     assert.deepEqual(requests, [])
   } finally {
     rmSync(lowPath, { force: true })
@@ -701,16 +638,16 @@ test('emby sync job does not sync low quality when highest quality is missing', 
   }
 })
 
-test('emby sync job can use cached fallback quality when explicitly allowed', async () => {
+test('WebDAV sync job can use cached fallback quality when explicitly allowed', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_ALLOWED_FALLBACK_${Date.now()}`
   const lowPath = path.join(appConfig.musicDir, 'Tester', 'Unknown Album', `Tester - ${songmid}.mp3`)
   const requestedPaths: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(path.dirname(lowPath), { recursive: true })
   writeFileSync(lowPath, 'mp3 audio')
-  configureTestAccountEmby()
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -722,50 +659,41 @@ test('emby sync job can use cached fallback quality when explicitly allowed', as
     const track = ensureTrack(musicInfo)
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: lowPath, sizeBytes: 5_000_000 })
     const created = createJob({
-      type: 'sync_emby_track',
+      type: 'sync_webdav_track',
       payload: {
         source: 'tx',
-        userId: TEST_EMBY_QQ_UIN,
+        userId: TEST_QQ_UIN,
         songmid,
         musicInfo,
         allowCachedQualityFallback: true,
       },
     })
 
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      requestedPaths.push(requestUrl.pathname)
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        return Response.json({ Items: [{ Id: 'emby-allowed-fallback-song', Name: 'Allowed Fallback Sync', Artists: ['Tester'] }] })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
+    globalThis.fetch = mockExistingWebdav(requestedPaths)
 
-    assert.equal(await processOneEmbySyncJob({
+    assert.equal(await processOneWebdavSyncJob({
       maxAttempts: 1,
       cacheWaitMs: 0,
-      scanWaitMs: 0,
     }), true)
     assert.equal(getJob(created.id)?.status, 'completed')
-    assert.ok(requestedPaths.some(requestPath => requestPath.endsWith('/Library/Media/Updated')))
-    assert.ok(requestedPaths.some(requestPath => requestPath.endsWith('/Items')))
+    assert.ok(requestedPaths[0]?.endsWith('.mp3'))
+
   } finally {
     rmSync(lowPath, { force: true })
     globalThis.fetch = originalFetch
   }
 })
 
-test('emby sync job recovers failed rows that still have playable files', async () => {
+test('WebDAV sync job recovers failed rows that still have playable files', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_FAILED_ROW_RECOVERY_${Date.now()}`
   const finalPath = path.join(appConfig.musicDir, 'Tester', 'Unknown Album', `Tester - ${songmid}.flac`)
   const requestedPaths: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(path.dirname(finalPath), { recursive: true })
   writeFileSync(finalPath, 'flac audio')
-  configureTestAccountEmby()
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -781,37 +709,28 @@ test('emby sync job recovers failed rows that still have playable files', async 
       error: 'Redirected to non-encrypted upstream without local cache',
     })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      requestedPaths.push(requestUrl.pathname)
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        return Response.json({ Items: [{ Id: 'emby-failed-row-recovery-song', Name: 'Failed Row Recovery Sync', Artists: ['Tester'] }] })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
+    globalThis.fetch = mockExistingWebdav(requestedPaths)
 
-    assert.equal(await processOneEmbySyncJob({
+    assert.equal(await processOneWebdavSyncJob({
       maxAttempts: 1,
       cacheWaitMs: 0,
-      scanWaitMs: 0,
     }), true)
     assert.equal(getJob(created.id)?.status, 'completed')
     const recovered = db.prepare('SELECT status, error FROM track_files WHERE id = ?').get(file.id) as { status: string; error: string | null }
     assert.equal(recovered.status, 'ready')
     assert.equal(recovered.error, null)
-    assert.ok(requestedPaths.some(requestPath => requestPath.endsWith('/Library/Media/Updated')))
+    assert.ok(requestedPaths[0]?.endsWith('.flac'))
   } finally {
     rmSync(finalPath, { force: true })
     globalThis.fetch = originalFetch
   }
 })
 
-test('worker tick gives emby sync a turn when tag processing did work', async () => {
+test('worker tick gives WebDAV sync a turn when tag processing did work', async () => {
   const calls: string[] = []
   const didWork = await processWorkerTick({
     scheduleCleanupResourceCacheJob: false,
@@ -824,7 +743,7 @@ test('worker tick gives emby sync a turn when tag processing did work', async ()
       calls.push('tag')
       return true
     },
-    async processEmbySyncJob() {
+    async processWebdavSyncJob() {
       calls.push('emby')
       return true
     },
@@ -856,7 +775,7 @@ test('worker tick processes queued UM crypto refresh jobs', async () => {
       calls.push('tag')
       return false
     },
-    async processEmbySyncJob() {
+    async processWebdavSyncJob() {
       calls.push('emby')
       return false
     },
@@ -886,7 +805,7 @@ test('worker tick runs the scheduled QQ authorization sweep', async () => {
     processRefreshUmCryptoJob: async () => false,
     processArchiveTrackJob: async () => false,
     processTagJob: async () => false,
-    processEmbySyncJob: async () => false,
+    processWebdavSyncJob: async () => false,
     processCleanupResourceCacheJob: async () => false,
     processCleanupTrackCacheJob: async () => false,
   })
@@ -1246,7 +1165,7 @@ test('archive track job takes over after a concurrent playback cache fails', asy
   }
 })
 
-test('archive track job downloads from QQ LX even when upstream Emby is configured', async () => {
+test('archive track job downloads from QQ LX with WebDAV storage configured', async () => {
   const originalFetch = globalThis.fetch
   const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
   const songmid = `ARCHIVE_QQ_LX_FIRST_${Date.now()}`
@@ -1254,7 +1173,7 @@ test('archive track job downloads from QQ LX even when upstream Emby is configur
   const requestedQualities: string[] = []
   db.prepare("DELETE FROM jobs WHERE type = 'archive_track'").run()
   try {
-    configureTestAccountEmby()
+    configureTestAccountWebdavOnly()
     process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
     const musicInfo = {
       source: 'tx' as const,
@@ -1265,7 +1184,7 @@ test('archive track job downloads from QQ LX even when upstream Emby is configur
     }
     const created = createJob({
       type: 'archive_track',
-      payload: { source: 'tx' as const, userId: TEST_EMBY_QQ_UIN, songmid, musicInfo, reason: 'favorite' as const },
+      payload: { source: 'tx' as const, userId: TEST_QQ_UIN, songmid, musicInfo, reason: 'favorite' as const },
     })
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -1291,7 +1210,7 @@ test('archive track job downloads from QQ LX even when upstream Emby is configur
   } finally {
     db.prepare("DELETE FROM jobs WHERE type = 'archive_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    db.prepare("DELETE FROM accounts WHERE qq_uin = ?").run(TEST_EMBY_QQ_UIN)
+    db.prepare("DELETE FROM accounts WHERE qq_uin = ?").run(TEST_QQ_UIN)
     globalThis.fetch = originalFetch
     if (originalLxMusicSourceScript === undefined) delete process.env.LX_MUSIC_SOURCE_SCRIPT
     else process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
@@ -1344,7 +1263,7 @@ exports.detectAudioType = () => ({ audioType: 'mp3', needMore: false });
       scheduleQQAuthSweep: false,
       processFavoriteSync: async () => false,
       processTagJob: async () => false,
-      processEmbySyncJob: async () => false,
+      processWebdavSyncJob: async () => false,
       processCleanupResourceCacheJob: async () => false,
     }), true)
     assert.equal(archiveDownloads, 1)
@@ -1355,7 +1274,7 @@ exports.detectAudioType = () => ({ audioType: 'mp3', needMore: false });
       scheduleQQAuthSweep: false,
       processFavoriteSync: async () => false,
       processTagJob: async () => false,
-      processEmbySyncJob: async () => false,
+      processWebdavSyncJob: async () => false,
       processCleanupResourceCacheJob: async () => false,
     }), true)
     assert.equal(archiveDownloads, 1)
@@ -1390,96 +1309,22 @@ async function createUmCryptoPackage(input: {
   return readFileSync(input.archivePath)
 }
 
-test('emby sync job does not complete when scan cannot find item', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_NOT_FOUND_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Not Found Sync', singer: 'Tester' }
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) return Response.json({ Items: [] })
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob({
-      maxAttempts: 1,
-      scanWaitMs: 0,
-    }), true)
-    const job = getJob(created.id)
-    assert.equal(job?.status, 'failed')
-    assert.match(job?.error ?? '', /item was not found/)
-  } finally {
-    rmSync(rawPath, { force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync job ignores non-matching Emby search fallback item', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_MISMATCH_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Expected Sync Song', singer: 'Expected Artist' }
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        return Response.json({ Items: [{ Id: 'wrong-emby-song', Name: 'Different Song', Artists: ['Different Artist'] }] })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob({
-      maxAttempts: 1,
-      scanWaitMs: 0,
-    }), true)
-    const job = getJob(created.id)
-    assert.equal(job?.status, 'failed')
-    assert.match(job?.error ?? '', /item was not found/)
-  } finally {
-    rmSync(rawPath, { force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync job fails unsupported audio containers without scanning Emby', async () => {
+test('WebDAV sync job fails unsupported audio containers without scanning Emby', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_UNSUPPORTED_${Date.now()}`
   const rawPath = `/tmp/x-music-${songmid}.mgg`
   const requests: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   writeFileSync(rawPath, 'fake encrypted audio')
-  configureTestAccountEmby()
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = { source: 'tx' as const, songmid, name: 'Unsupported Sync', singer: 'Tester' }
     const track = ensureTrack(musicInfo)
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request) => {
@@ -1487,10 +1332,10 @@ test('emby sync job fails unsupported audio containers without scanning Emby', a
       return Response.json({}, { status: 500 })
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob(1), true)
+    assert.equal(await processOneWebdavSyncJob(1), true)
     const job = getJob(created.id)
     assert.equal(job?.status, 'failed')
-    assert.match(job?.error ?? '', /not syncable to Emby/)
+    assert.match(job?.error ?? '', /not syncable to WebDAV/)
     assert.deepEqual(requests, [])
   } finally {
     rmSync(rawPath, { force: true })
@@ -1498,290 +1343,26 @@ test('emby sync job fails unsupported audio containers without scanning Emby', a
   }
 })
 
-test('emby sync job reports missing account context in configuration failures', async () => {
+test('WebDAV sync job reports missing account context in configuration failures', async () => {
   const songmid = `SYNC_MISSING_ACCOUNT_CONTEXT_${Date.now()}`
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   try {
     const musicInfo = { source: 'tx' as const, songmid, name: 'Missing Account Context', singer: 'Tester' }
     const created = createJob({
-      type: 'sync_emby_track',
+      type: 'sync_webdav_track',
       payload: { source: 'tx', songmid, musicInfo },
     })
 
-    assert.equal(await processOneEmbySyncJob(1), true)
+    assert.equal(await processOneWebdavSyncJob(1), true)
     const job = getJob(created.id)
     assert.equal(job?.status, 'failed')
-    assert.match(job?.error ?? '', /User for Emby sync job no longer exists/)
+    assert.match(job?.error ?? '', /User for WebDAV sync job no longer exists/)
   } finally {
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
   }
 })
 
-test('emby sync job creates or updates Emby playlist from virtual playlist ids', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_VIRTUAL_PLAYLIST_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
-  const requests: Array<{ method: string; pathname: string; search: string }> = []
-  const playlistQqId = `sync-virtual-playlist-${Date.now()}`
-  const playlistId = `mix_${Buffer.from(JSON.stringify({ kind: 'qq-playlist', id: playlistQqId })).toString('base64url')}`
-
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  db.prepare("DELETE FROM remote_mappings WHERE local_type = 'playlist' AND local_key = ? AND remote = 'emby'").run(`qq:${playlistQqId}`)
-  db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.playlist.${playlistQqId}`)
-  writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
-  try {
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.playlist.${playlistQqId}`, JSON.stringify({
-      source: 'tx',
-      id: playlistQqId,
-      name: 'Virtual Playlist Sync',
-    }))
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Virtual Playlist Sync', singer: 'Tester' }
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, playlistId, musicInfo },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      requests.push({
-        method: init?.method ?? 'GET',
-        pathname: requestUrl.pathname,
-        search: requestUrl.search,
-      })
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        if (requestUrl.searchParams.get('IncludeItemTypes') === 'Playlist') {
-          return Response.json({ Items: [] })
-        }
-        return Response.json({ Items: [{ Id: 'emby-virtual-playlist-song', Name: 'Virtual Playlist Sync', Artists: ['Tester'] }] })
-      }
-      if (requestUrl.pathname.endsWith('/Playlists')) {
-        return Response.json({ Id: 'emby-created-virtual-playlist' })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob(1), true)
-    assert.equal(getJob(created.id)?.status, 'completed')
-    assert.ok(requests.some(request => request.method === 'POST' && request.pathname.endsWith('/Playlists')))
-    assert.ok(requests.some(request => request.search.includes('Name=Virtual+Playlist+Sync')))
-    assert.ok(requests.some(request => request.search.includes('Ids=emby-virtual-playlist-song')))
-    const mapping = db.prepare("SELECT remote_id AS remoteId FROM remote_mappings WHERE local_type = 'playlist' AND local_key = ? AND remote = 'emby'")
-      .get(`qq:${playlistQqId}`) as { remoteId: string } | undefined
-    assert.equal(mapping?.remoteId, 'emby-created-virtual-playlist')
-  } finally {
-    rmSync(rawPath, { force: true })
-    db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.playlist.${playlistQqId}`)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'playlist' AND local_key = ? AND remote = 'emby'").run(`qq:${playlistQqId}`)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync job waits for asynchronous Emby scan results', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_WAIT_FOUND_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
-  let searchCount = 0
-
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Delayed Scan Sync', singer: 'Tester' }
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        if (requestUrl.searchParams.has('Path')) return Response.json({ Items: [] })
-        searchCount += 1
-        return Response.json({
-          Items: searchCount === 1
-            ? []
-            : [{ Id: 'emby-delayed-scan-song', Name: 'Delayed Scan Sync', Artists: ['Tester'] }],
-        })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob({
-      maxAttempts: 1,
-      scanWaitMs: 100,
-      scanPollIntervalMs: 1,
-    }), true)
-    assert.equal(searchCount, 2)
-    assert.equal(getJob(created.id)?.status, 'completed')
-  } finally {
-    rmSync(rawPath, { force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync job uploads ready media through WebDAV before scanning Emby', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_WEBDAV_${Date.now()}`
-  const relativeDir = path.join('WebDAV Artist', 'WebDAV Album')
-  const finalPath = path.join(appConfig.musicDir, relativeDir, 'WebDAV Artist - WebDAV Song.flac')
-  const lyricsPath = path.join(appConfig.musicDir, relativeDir, 'WebDAV Artist - WebDAV Song.lrc')
-  const coverPath = path.join(appConfig.musicDir, relativeDir, 'cover.jpg')
-  const requests: Array<{ method: string; pathname: string; search?: string; body?: string }> = []
-
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  db.prepare("DELETE FROM app_settings WHERE key = 'emby.upstreamMusicLibraryMapping'").run()
-  mkdirSync(path.dirname(finalPath), { recursive: true })
-  writeFileSync(finalPath, 'fake audio')
-  writeFileSync(lyricsPath, '[00:00.00]WebDAV Song')
-  writeFileSync(coverPath, 'fake cover')
-  configureTestAccountEmby({ webdav: true })
-
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'WebDAV Song', singer: 'WebDAV Artist' }
-    const track = ensureTrack(musicInfo)
-    const trackFile = upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath })
-    db.prepare(`
-      UPDATE track_files
-      SET lyrics_path = ?, cover_path = ?
-      WHERE id = ?
-    `).run(lyricsPath, coverPath, trackFile.id)
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      const method = init?.method ?? 'GET'
-      if (requestUrl.pathname.endsWith('/Users/AuthenticateByName')) {
-        return Response.json({ AccessToken: 'test-emby-admin-token' })
-      }
-      if (requestUrl.hostname === 'webdav.example') {
-        if (method === 'PUT' && init?.body && typeof (init.body as { resume?: unknown }).resume === 'function') {
-          await new Promise<void>((resolve, reject) => {
-            const stream = init.body as unknown as NodeJS.ReadableStream
-            stream.on('end', resolve)
-            stream.on('error', reject)
-            stream.resume()
-          })
-        }
-        requests.push({
-          method,
-          pathname: requestUrl.pathname,
-          search: requestUrl.search,
-          body: init?.body ? 'body' : undefined,
-        })
-        if (method === 'HEAD') return new Response(null, { status: 404 })
-        return new Response(null, { status: method === 'PUT' ? 204 : 201 })
-      }
-      if (requestUrl.pathname.endsWith('/Library/VirtualFolders')) {
-        return Response.json([{
-          Name: '音乐',
-          CollectionType: 'music',
-          ItemId: 'music-root',
-          Guid: 'music-guid',
-          Locations: ['/volume1/music'],
-        }])
-      }
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) {
-        requests.push({
-          method,
-          pathname: requestUrl.pathname,
-          search: requestUrl.search,
-          body: String(init?.body ?? ''),
-        })
-        return new Response(null, { status: 204 })
-      }
-      if (requestUrl.pathname.endsWith('/Items')) {
-        requests.push({
-          method,
-          pathname: requestUrl.pathname,
-          search: requestUrl.search,
-        })
-        if (requestUrl.searchParams.has('Path')) {
-          return Response.json({
-            Items: [{
-              Id: 'emby-webdav-song',
-              Name: 'Unexpected Name',
-              Artists: ['Unexpected Artist'],
-              Path: '/volume1/music/WebDAV Artist/WebDAV Album/WebDAV Artist - WebDAV Song.flac',
-            }],
-          })
-        }
-        return Response.json({ Items: [] })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob(1), true)
-    assert.equal(getJob(created.id)?.status, 'completed')
-    assert.deepEqual(
-      requests
-        .filter(request => request.pathname.startsWith('/dav/music/'))
-        .map(request => `${request.method} ${decodeURIComponent(request.pathname)}`),
-      [
-        'HEAD /dav/music/WebDAV Artist/WebDAV Album/WebDAV Artist - WebDAV Song.flac',
-        'MKCOL /dav/music/WebDAV Artist',
-        'MKCOL /dav/music/WebDAV Artist/WebDAV Album',
-        'PUT /dav/music/WebDAV Artist/WebDAV Album/WebDAV Artist - WebDAV Song.flac',
-        'PUT /dav/music/WebDAV Artist/WebDAV Album/WebDAV Artist - WebDAV Song.lrc',
-        'PUT /dav/music/WebDAV Artist/WebDAV Album/cover.jpg',
-      ],
-    )
-    const mediaUpdated = requests.find(request => request.pathname.endsWith('/Library/Media/Updated'))
-    assert.match(mediaUpdated?.body ?? '', /\/volume1\/music\/WebDAV Artist\/WebDAV Album\/WebDAV Artist - WebDAV Song\.flac/)
-    const itemSearch = requests.find(request => request.pathname.endsWith('/Items') && request.search?.includes('Path='))
-    assert.match(itemSearch?.search ?? '', /Path=.*%2Fvolume1%2Fmusic%2FWebDAV\+Artist%2FWebDAV\+Album%2FWebDAV\+Artist\+-\+WebDAV\+Song\.flac/)
-    assert.equal(existsSync(path.dirname(finalPath)), false)
-    const row = db.prepare(`
-      SELECT status, final_path AS finalPath, lyrics_path AS lyricsPath, cover_path AS coverPath, error
-      FROM track_files
-      WHERE id = ?
-    `).get(trackFile.id) as {
-      status: string
-      finalPath?: string | null
-      lyricsPath?: string | null
-      coverPath?: string | null
-      error?: string | null
-    }
-    assert.equal(row.status, 'missing')
-    assert.equal(row.finalPath, null)
-    assert.equal(row.lyricsPath, null)
-    assert.equal(row.coverPath, null)
-    assert.equal(row.error, 'Synced to Emby source and removed from local cache')
-    const event = db.prepare(`
-      SELECT status, payload_json AS payloadJson
-      FROM sync_events
-      WHERE type = 'emby_webdav'
-        AND json_extract(payload_json, '$.songmid') = ?
-      ORDER BY id DESC
-      LIMIT 1
-    `).get(songmid) as { status: string; payloadJson: string } | undefined
-    assert.equal(event?.status, 'uploaded')
-    assert.deepEqual(JSON.parse(event?.payloadJson ?? '{}').uploadedPaths, [
-      'WebDAV Artist/WebDAV Album/WebDAV Artist - WebDAV Song.flac',
-      'WebDAV Artist/WebDAV Album/WebDAV Artist - WebDAV Song.lrc',
-      'WebDAV Artist/WebDAV Album/cover.jpg',
-    ])
-  } finally {
-    rmSync(path.join(appConfig.musicDir, 'WebDAV Artist'), { recursive: true, force: true })
-    db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync job uploads to WebDAV without upstream Emby and skips Emby refresh', async () => {
+test('WebDAV sync job uploads to WebDAV without upstream Emby and skips Emby refresh', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_WEBDAV_ONLY_${Date.now()}`
   const relativeDir = path.join('WebDAV Only Artist', 'WebDAV Only Album')
@@ -1790,7 +1371,7 @@ test('emby sync job uploads to WebDAV without upstream Emby and skips Emby refre
   const coverPath = path.join(appConfig.musicDir, relativeDir, 'cover.jpg')
   const requests: Array<{ method: string; hostname: string; pathname: string }> = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(path.dirname(finalPath), { recursive: true })
   writeFileSync(finalPath, 'fake audio')
   writeFileSync(lyricsPath, '[00:00.00]WebDAV Only Song')
@@ -1807,8 +1388,8 @@ test('emby sync job uploads to WebDAV without upstream Emby and skips Emby refre
       WHERE id = ?
     `).run(lyricsPath, coverPath, trackFile.id)
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -1828,7 +1409,7 @@ test('emby sync job uploads to WebDAV without upstream Emby and skips Emby refre
       return new Response(null, { status: method === 'PUT' ? 204 : 201 })
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob(1), true)
+    assert.equal(await processOneWebdavSyncJob(1), true)
     assert.equal(getJob(created.id)?.status, 'completed')
     assert.deepEqual(
       requests.filter(request => request.pathname.startsWith('/dav/')).map(request => `${request.method} ${decodeURIComponent(request.pathname)}`),
@@ -1842,11 +1423,11 @@ test('emby sync job uploads to WebDAV without upstream Emby and skips Emby refre
       ],
     )
     assert.equal(requests.every(request => request.hostname === 'webdav.example'), true)
-    assert.equal(existsSync(path.dirname(finalPath)), false)
+    assert.equal(existsSync(path.dirname(finalPath)), true)
     const event = db.prepare(`
       SELECT status, payload_json AS payloadJson
       FROM sync_events
-      WHERE type = 'emby_webdav'
+      WHERE type = 'webdav'
         AND json_extract(payload_json, '$.songmid') = ?
       ORDER BY id DESC
       LIMIT 1
@@ -1859,21 +1440,21 @@ test('emby sync job uploads to WebDAV without upstream Emby and skips Emby refre
     ])
   } finally {
     rmSync(path.join(appConfig.musicDir, 'WebDAV Only Artist'), { recursive: true, force: true })
-    db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM sync_events WHERE type = 'webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
     globalThis.fetch = originalFetch
   }
 })
 
-test('emby sync job reuses existing WebDAV media after another account consumes the local cache', async () => {
+test('WebDAV sync job reuses existing WebDAV media after another account consumes the local cache', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_WEBDAV_SHARED_${Date.now()}`
   const embyPath = 'Shared Artist/Shared Album/Shared Artist - Shared Song.flac'
   const requests: Array<{ method: string; pathname: string }> = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
+  db.prepare("DELETE FROM sync_events WHERE type = 'webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
   configureTestAccountWebdavOnly()
 
   try {
@@ -1881,17 +1462,17 @@ test('emby sync job reuses existing WebDAV media after another account consumes 
     ensureTrack(musicInfo)
     db.prepare(`
       INSERT INTO sync_events (user_id, type, status, payload_json, updated_at)
-      VALUES (?, 'emby_webdav', 'uploaded', ?, CURRENT_TIMESTAMP)
-    `).run(TEST_EMBY_QQ_UIN, JSON.stringify({
-      userId: TEST_EMBY_QQ_UIN,
+      VALUES (?, 'webdav', 'uploaded', ?, CURRENT_TIMESTAMP)
+    `).run(TEST_QQ_UIN, JSON.stringify({
+      userId: TEST_QQ_UIN,
       source: 'tx',
       songmid,
       embyPath,
       uploadedPaths: [embyPath],
     }))
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -1902,7 +1483,7 @@ test('emby sync job reuses existing WebDAV media after another account consumes 
       return new Response(null, { status: method === 'HEAD' ? 200 : 500 })
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob({ maxAttempts: 1, cacheWaitMs: 0 }), true)
+    assert.equal(await processOneWebdavSyncJob({ maxAttempts: 1, cacheWaitMs: 0 }), true)
     assert.equal(getJob(created.id)?.status, 'completed')
     assert.deepEqual(requests, [{
       method: 'HEAD',
@@ -1911,21 +1492,21 @@ test('emby sync job reuses existing WebDAV media after another account consumes 
     const event = db.prepare(`
       SELECT status
       FROM sync_events
-      WHERE type = 'emby_webdav'
+      WHERE type = 'webdav'
         AND json_extract(payload_json, '$.songmid') = ?
       ORDER BY id DESC
       LIMIT 1
     `).get(songmid) as { status: string } | undefined
     assert.equal(event?.status, 'skipped_existing')
   } finally {
-    db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM sync_events WHERE type = 'webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
     globalThis.fetch = originalFetch
   }
 })
 
-test('emby sync job skips WebDAV upload when remote audio already exists', async () => {
+test('WebDAV sync job skips WebDAV upload when remote audio already exists', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_WEBDAV_EXISTS_${Date.now()}`
   const relativeDir = path.join('WebDAV Existing Artist', 'WebDAV Existing Album')
@@ -1934,13 +1515,13 @@ test('emby sync job skips WebDAV upload when remote audio already exists', async
   const coverPath = path.join(appConfig.musicDir, relativeDir, 'cover.jpg')
   const requests: Array<{ method: string; pathname: string; search?: string; body?: string }> = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  db.prepare("DELETE FROM app_settings WHERE key = 'emby.upstreamMusicLibraryMapping'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
+
   mkdirSync(path.dirname(finalPath), { recursive: true })
   writeFileSync(finalPath, 'fake audio')
   writeFileSync(lyricsPath, '[00:00.00]WebDAV Existing Song')
   writeFileSync(coverPath, 'fake cover')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
 
   try {
     const musicInfo = { source: 'tx' as const, songmid, name: 'WebDAV Existing Song', singer: 'WebDAV Existing Artist' }
@@ -1952,16 +1533,14 @@ test('emby sync job skips WebDAV upload when remote audio already exists', async
       WHERE id = ?
     `).run(lyricsPath, coverPath, trackFile.id)
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const requestUrl = new URL(String(url))
       const method = init?.method ?? 'GET'
-      if (requestUrl.pathname.endsWith('/Users/AuthenticateByName')) {
-        return Response.json({ AccessToken: 'test-emby-admin-token' })
-      }
+
       if (requestUrl.hostname === 'webdav.example') {
         requests.push({
           method,
@@ -1971,43 +1550,11 @@ test('emby sync job skips WebDAV upload when remote audio already exists', async
         })
         return new Response(null, { status: method === 'HEAD' ? 200 : 500 })
       }
-      if (requestUrl.pathname.endsWith('/Library/VirtualFolders')) {
-        return Response.json([{
-          Name: '音乐',
-          CollectionType: 'music',
-          ItemId: 'music-root',
-          Guid: 'music-guid',
-          Locations: ['/volume1/music'],
-        }])
-      }
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) {
-        requests.push({
-          method,
-          pathname: requestUrl.pathname,
-          search: requestUrl.search,
-          body: String(init?.body ?? ''),
-        })
-        return new Response(null, { status: 204 })
-      }
-      if (requestUrl.pathname.endsWith('/Items')) {
-        requests.push({
-          method,
-          pathname: requestUrl.pathname,
-          search: requestUrl.search,
-        })
-        return Response.json({
-          Items: [{
-            Id: 'emby-webdav-existing-song',
-            Name: 'WebDAV Existing Song',
-            Artists: ['WebDAV Existing Artist'],
-            Path: '/volume1/music/WebDAV Existing Artist/WebDAV Existing Album/WebDAV Existing Artist - WebDAV Existing Song.flac',
-          }],
-        })
-      }
-      return Response.json({}, { status: 404 })
+      throw new Error('Unexpected non-WebDAV request')
+
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob(1), true)
+    assert.equal(await processOneWebdavSyncJob(1), true)
     assert.equal(getJob(created.id)?.status, 'completed')
     assert.deepEqual(
       requests
@@ -2017,9 +1564,9 @@ test('emby sync job skips WebDAV upload when remote audio already exists', async
         'HEAD /dav/music/WebDAV Existing Artist/WebDAV Existing Album/WebDAV Existing Artist - WebDAV Existing Song.flac',
       ],
     )
-    assert.equal(existsSync(finalPath), false)
-    assert.equal(existsSync(lyricsPath), false)
-    assert.equal(existsSync(coverPath), false)
+    assert.equal(existsSync(finalPath), true)
+    assert.equal(existsSync(lyricsPath), true)
+    assert.equal(existsSync(coverPath), true)
     const row = db.prepare(`
       SELECT status, final_path AS finalPath, lyrics_path AS lyricsPath, cover_path AS coverPath
       FROM track_files
@@ -2030,14 +1577,14 @@ test('emby sync job skips WebDAV upload when remote audio already exists', async
       lyricsPath?: string | null
       coverPath?: string | null
     }
-    assert.equal(row.status, 'missing')
-    assert.equal(row.finalPath, null)
-    assert.equal(row.lyricsPath, null)
-    assert.equal(row.coverPath, null)
+    assert.equal(row.status, 'ready')
+    assert.equal(row.finalPath, finalPath)
+    assert.equal(row.lyricsPath, lyricsPath)
+    assert.equal(row.coverPath, coverPath)
     const event = db.prepare(`
       SELECT status, payload_json AS payloadJson
       FROM sync_events
-      WHERE type = 'emby_webdav'
+      WHERE type = 'webdav'
         AND json_extract(payload_json, '$.songmid') = ?
       ORDER BY id DESC
       LIMIT 1
@@ -2046,97 +1593,31 @@ test('emby sync job skips WebDAV upload when remote audio already exists', async
     assert.deepEqual(JSON.parse(event?.payloadJson ?? '{}').uploadedPaths, [])
   } finally {
     rmSync(path.join(appConfig.musicDir, 'WebDAV Existing Artist'), { recursive: true, force: true })
-    db.prepare("DELETE FROM sync_events WHERE type = 'emby_webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM sync_events WHERE type = 'webdav' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
     globalThis.fetch = originalFetch
   }
 })
 
-test('emby sync job requires path match after WebDAV upload', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_WEBDAV_PATH_ONLY_${Date.now()}`
-  const relativeDir = path.join('WebDAV Artist', 'WebDAV Album')
-  const finalPath = path.join(appConfig.musicDir, relativeDir, `WebDAV Artist - ${songmid}.flac`)
-
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  mkdirSync(path.dirname(finalPath), { recursive: true })
-  writeFileSync(finalPath, 'fake audio')
-  configureTestAccountEmby({ webdav: true })
-
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Existing Low Quality Name', singer: 'WebDAV Artist' }
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      const method = init?.method ?? 'GET'
-      if (requestUrl.hostname === 'webdav.example') {
-        if (method === 'PUT' && init?.body && typeof (init.body as { resume?: unknown }).resume === 'function') {
-          await new Promise<void>((resolve, reject) => {
-            const stream = init.body as unknown as NodeJS.ReadableStream
-            stream.on('end', resolve)
-            stream.on('error', reject)
-            stream.resume()
-          })
-        }
-        return new Response(null, { status: method === 'PUT' ? 204 : 201 })
-      }
-      if (requestUrl.pathname.endsWith('/Library/VirtualFolders')) {
-        return Response.json([{
-          Name: '音乐',
-          CollectionType: 'music',
-          ItemId: 'music-root',
-          Guid: 'music-guid',
-          Locations: ['/volume1/music'],
-        }])
-      }
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        if (requestUrl.searchParams.has('Path')) return Response.json({ Items: [] })
-        return Response.json({
-          Items: [{ Id: 'old-name-match-song', Name: 'Existing Low Quality Name', Artists: ['WebDAV Artist'] }],
-        })
-      }
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob({
-      maxAttempts: 1,
-      scanWaitMs: 0,
-    }), true)
-    const job = getJob(created.id)
-    assert.equal(job?.status, 'failed')
-    assert.match(job?.error ?? '', /item was not found/)
-  } finally {
-    rmSync(path.join(appConfig.musicDir, 'WebDAV Artist'), { recursive: true, force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync stops retrying when the WebDAV endpoint is read-only', async () => {
+test('WebDAV sync stops retrying when the WebDAV endpoint is read-only', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_WEBDAV_READ_ONLY_${Date.now()}`
   const relativeDir = path.join('Read Only Artist', 'Read Only Album')
   const finalPath = path.join(appConfig.musicDir, relativeDir, `Read Only Artist - ${songmid}.flac`)
   const webdavRequests: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(path.dirname(finalPath), { recursive: true })
   writeFileSync(finalPath, 'fake audio')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = { source: 'tx' as const, songmid, name: 'Read Only Song', singer: 'Read Only Artist' }
     const track = ensureTrack(musicInfo)
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -2157,7 +1638,7 @@ test('emby sync stops retrying when the WebDAV endpoint is read-only', async () 
       return Response.json({}, { status: 404 })
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob({
+    assert.equal(await processOneWebdavSyncJob({
       maxAttempts: 3,
       cacheWaitMs: 0,
     }), true)
@@ -2168,29 +1649,29 @@ test('emby sync stops retrying when the WebDAV endpoint is read-only', async () 
     assert.equal(webdavRequests.some(request => request.startsWith('PUT ')), true)
   } finally {
     rmSync(path.join(appConfig.musicDir, 'Read Only Artist'), { recursive: true, force: true })
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
     globalThis.fetch = originalFetch
   }
 })
 
-test('emby sync job waits for library final path before WebDAV upload', async () => {
+test('WebDAV sync job waits for library final path before WebDAV upload', async () => {
   const originalFetch = globalThis.fetch
   const songmid = `SYNC_WAIT_LIBRARY_${Date.now()}`
   const inboxPath = path.join(appConfig.inboxDir, `${songmid}.mp3`)
   const webdavRequests: string[] = []
 
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
+  db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track'").run()
   mkdirSync(appConfig.inboxDir, { recursive: true })
   writeFileSync(inboxPath, 'fake audio')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = { source: 'tx' as const, songmid, name: 'Library Wait Sync', singer: 'Tester' }
     const track = ensureTrack(musicInfo)
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: inboxPath, rawPath: inboxPath })
     const created = createJob({
-      type: 'sync_emby_track',
-      payload: { source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo },
+      type: 'sync_webdav_track',
+      payload: { source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo },
     })
 
     globalThis.fetch = (async (url: string | URL | Request) => {
@@ -2198,13 +1679,13 @@ test('emby sync job waits for library final path before WebDAV upload', async ()
       return Response.json({ error: 'should not upload inbox path' }, { status: 500 })
     }) as typeof fetch
 
-    assert.equal(await processOneEmbySyncJob({
+    assert.equal(await processOneWebdavSyncJob({
       maxAttempts: 1,
       cacheWaitMs: 0,
     }), true)
     const job = getJob(created.id)
     assert.equal(job?.status, 'failed')
-    assert.equal(job?.error, 'No cached file is ready for Emby sync yet')
+    assert.equal(job?.error, 'No cached file is ready for WebDAV sync yet')
     assert.deepEqual(webdavRequests, [])
   } finally {
     rmSync(inboxPath, { force: true })
@@ -2212,13 +1693,13 @@ test('emby sync job waits for library final path before WebDAV upload', async ()
   }
 })
 
-test('emby sync preflight rejects cached raw and pathless ready rows under WebDAV sync', async () => {
+test('WebDAV sync preflight rejects cached raw and pathless ready rows under WebDAV sync', async () => {
   const songmid = `SYNC_PREFLIGHT_${Date.now()}`
   const inboxPath = path.join(appConfig.inboxDir, `${songmid}.mp3`)
 
   mkdirSync(appConfig.inboxDir, { recursive: true })
   writeFileSync(inboxPath, 'fake audio')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -2231,14 +1712,14 @@ test('emby sync preflight rejects cached raw and pathless ready rows under WebDA
     upsertTrackFileStatus(track.id, '320k', 'cached_raw', { rawPath: inboxPath })
     upsertTrackFileStatus(track.id, 'flac', 'ready')
 
-    assert.equal(hasEmbySyncableCachedMedia({ source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo }), false)
+    assert.equal(hasWebdavSyncableCachedMedia({ source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo }), false)
   } finally {
     rmSync(inboxPath, { force: true })
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
   }
 })
 
-test('emby sync preflight waits for unfinished preferred quality before WebDAV sync', async () => {
+test('WebDAV sync preflight waits for unfinished preferred quality before WebDAV sync', async () => {
   const songmid = `SYNC_PREFLIGHT_WAIT_${Date.now()}`
   const inboxPath = path.join(appConfig.inboxDir, `${songmid}.flac`)
   const readyDir = path.join(appConfig.musicDir, 'Preflight Wait Artist', songmid)
@@ -2248,7 +1729,7 @@ test('emby sync preflight waits for unfinished preferred quality before WebDAV s
   mkdirSync(readyDir, { recursive: true })
   writeFileSync(inboxPath, 'fake flac')
   writeFileSync(readyPath, 'fake mp3')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -2261,7 +1742,7 @@ test('emby sync preflight waits for unfinished preferred quality before WebDAV s
     upsertTrackFileStatus(track.id, 'flac', 'cached_raw', { rawPath: inboxPath })
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: readyPath })
 
-    assert.equal(hasEmbySyncableCachedMedia({ source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo }), false)
+    assert.equal(hasWebdavSyncableCachedMedia({ source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo }), false)
   } finally {
     rmSync(inboxPath, { force: true })
     rmSync(path.join(appConfig.musicDir, 'Preflight Wait Artist'), { recursive: true, force: true })
@@ -2269,14 +1750,14 @@ test('emby sync preflight waits for unfinished preferred quality before WebDAV s
   }
 })
 
-test('emby sync preflight does not fall back from declared pathless preferred quality under WebDAV sync', async () => {
+test('WebDAV sync preflight does not fall back from declared pathless preferred quality under WebDAV sync', async () => {
   const songmid = `SYNC_PREFLIGHT_FALLBACK_${Date.now()}`
   const readyDir = path.join(appConfig.musicDir, 'Preflight Fallback Artist', songmid)
   const readyPath = path.join(readyDir, 'Preflight Fallback Artist - Preflight Fallback Song.mp3')
 
   mkdirSync(readyDir, { recursive: true })
   writeFileSync(readyPath, 'fake mp3')
-  configureTestAccountEmby({ webdav: true })
+  configureTestAccountWebdavOnly()
   try {
     const musicInfo = {
       source: 'tx' as const,
@@ -2289,101 +1770,9 @@ test('emby sync preflight does not fall back from declared pathless preferred qu
     upsertTrackFileStatus(track.id, 'flac', 'ready')
     upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: readyPath })
 
-    assert.equal(hasEmbySyncableCachedMedia({ source: 'tx', userId: TEST_EMBY_QQ_UIN, songmid, musicInfo }), false)
+    assert.equal(hasWebdavSyncableCachedMedia({ source: 'tx', userId: TEST_QQ_UIN, songmid, musicInfo }), false)
   } finally {
     rmSync(path.join(appConfig.musicDir, 'Preflight Fallback Artist'), { recursive: true, force: true })
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-  }
-})
-
-test('emby sync job applies local favorite state after mapping', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_FAVORITE_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
-  const requests: Array<{ method: string; pathname: string }> = []
-
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Favorite Sync Song', singer: 'Favorite Artist' }
-    setLocalFavoriteSynced(musicInfo, true, TEST_EMBY_QQ_UIN)
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: {
-        source: 'tx',
-        userId: TEST_EMBY_QQ_UIN,
-        songmid,
-        musicInfo,
-      },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      const method = init?.method ?? 'GET'
-      requests.push({ method, pathname: requestUrl.pathname })
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        return Response.json({ Items: [{ Id: 'emby-favorite-song', Name: 'Favorite Sync Song', Artists: ['Favorite Artist'] }] })
-      }
-      if (requestUrl.pathname.includes('/FavoriteItems/')) return new Response(null, { status: 204 })
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob(1), true)
-    assert.equal(getJob(created.id)?.status, 'completed')
-    assert.ok(requests.some(request => request.method === 'POST' && request.pathname.endsWith('/Users/emby-user-998001/FavoriteItems/emby-favorite-song')))
-  } finally {
-    rmSync(rawPath, { force: true })
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('emby sync job applies local unfavorite state after mapping', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `SYNC_UNFAVORITE_${Date.now()}`
-  const rawPath = `/tmp/x-music-${songmid}.mp3`
-  const requests: Array<{ method: string; pathname: string }> = []
-
-  db.prepare("DELETE FROM jobs WHERE type = 'sync_emby_track'").run()
-  writeFileSync(rawPath, 'fake audio')
-  configureTestAccountEmby()
-  try {
-    const musicInfo = { source: 'tx' as const, songmid, name: 'Unfavorite Sync Song', singer: 'Favorite Artist' }
-    setLocalFavoriteSynced(musicInfo, false, TEST_EMBY_QQ_UIN)
-    const track = ensureTrack(musicInfo)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: rawPath, rawPath })
-    const created = createJob({
-      type: 'sync_emby_track',
-      payload: {
-        source: 'tx',
-        userId: TEST_EMBY_QQ_UIN,
-        songmid,
-        musicInfo,
-      },
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      const method = init?.method ?? 'GET'
-      requests.push({ method, pathname: requestUrl.pathname })
-      if (requestUrl.pathname.endsWith('/Library/Media/Updated')) return new Response(null, { status: 204 })
-      if (requestUrl.pathname.endsWith('/Items')) {
-        return Response.json({ Items: [{ Id: 'emby-unfavorite-song', Name: 'Unfavorite Sync Song', Artists: ['Favorite Artist'] }] })
-      }
-      if (requestUrl.pathname.includes('/FavoriteItems/')) return new Response(null, { status: 204 })
-      return Response.json({}, { status: 404 })
-    }) as typeof fetch
-
-    assert.equal(await processOneEmbySyncJob(1), true)
-    assert.equal(getJob(created.id)?.status, 'completed')
-    assert.ok(requests.some(request => request.method === 'DELETE' && request.pathname.endsWith('/Users/emby-user-998001/FavoriteItems/emby-unfavorite-song')))
-  } finally {
-    rmSync(rawPath, { force: true })
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    globalThis.fetch = originalFetch
   }
 })

@@ -13,8 +13,8 @@ import {
   clearStaleRunningJobs,
   requeueJob,
 } from '@/lib/jobs'
-import { processOneEmbySyncJob } from '@/lib/emby/sync-worker'
-import { reconcilePendingEmbyTrackSyncs } from '@/lib/emby/sync'
+import { processOneWebdavSyncJob } from '@/lib/webdav/sync-worker'
+import { reconcilePendingWebdavTrackSyncs } from '@/lib/webdav/sync'
 import { cleanupInboxFile } from '@/lib/tagging/cleanup'
 import { createTaggingProvider } from '@/lib/tagging/provider'
 import type { TagTrackFileJobPayload } from '@/lib/tagging/types'
@@ -109,8 +109,8 @@ async function processTagJob(): Promise<boolean> {
   return true
 }
 
-async function processEmbySyncJob(): Promise<boolean> {
-  return processOneEmbySyncJob(maxAttempts)
+async function processWebdavSyncJob(): Promise<boolean> {
+  return processOneWebdavSyncJob(maxAttempts)
 }
 
 function ensureCleanupResourceCacheJob(): boolean {
@@ -142,7 +142,7 @@ async function processQQAuthSweep(): Promise<boolean> {
 interface WorkerTickProcessors {
   processTagJob?: () => Promise<boolean>
   processArchiveTrackJob?: () => Promise<boolean>
-  processEmbySyncJob?: () => Promise<boolean>
+  processWebdavSyncJob?: () => Promise<boolean>
   processCleanupResourceCacheJob?: () => Promise<boolean>
   processCleanupTrackCacheJob?: () => Promise<boolean>
   processRefreshUmCryptoJob?: () => Promise<boolean>
@@ -167,7 +167,7 @@ export async function processWorkerTick(processors: WorkerTickProcessors = {}): 
   )()
   const processedArchiveTrackJob = await (processors.processArchiveTrackJob ?? (() => processOneArchiveTrackJob(maxAttempts)))()
   const processedTagJob = await (processors.processTagJob ?? processTagJob)()
-  const processedEmbySyncJob = await (processors.processEmbySyncJob ?? processEmbySyncJob)()
+  const processedWebdavSyncJob = await (processors.processWebdavSyncJob ?? processWebdavSyncJob)()
   const processedCleanupResourceCacheJob = await (
     processors.processCleanupResourceCacheJob ?? (() => processOneCleanupResourceCacheJob(maxAttempts))
   )()
@@ -179,7 +179,7 @@ export async function processWorkerTick(processors: WorkerTickProcessors = {}): 
     || processedFavoriteSync
     || processedArchiveTrackJob
     || processedTagJob
-    || processedEmbySyncJob
+    || processedWebdavSyncJob
     || processedCleanupResourceCacheJob
     || processedCleanupTrackCacheJob
 }
@@ -192,7 +192,7 @@ async function main(): Promise<void> {
     maxAttempts,
   })
   const exhausted = failExhaustedQueuedJobs(maxAttempts)
-  const reconciled = reconcilePendingEmbyTrackSyncs()
+  const reconciled = reconcilePendingWebdavTrackSyncs()
 
   console.log('XMusic worker started')
   console.log(`data dir: ${appConfig.dataDir}`)
@@ -204,7 +204,7 @@ async function main(): Promise<void> {
     console.log(`failed exhausted queued jobs: ${exhausted.failed}`)
   }
   if (reconciled.total) {
-    console.log(`reconciled Emby sync requests: ${JSON.stringify(reconciled)}`)
+    console.log(`reconciled WebDAV sync requests: ${JSON.stringify(reconciled)}`)
   }
 
   while (!stopping) {

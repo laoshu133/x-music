@@ -1,45 +1,31 @@
 import { useState } from 'react'
-import { Eye, EyeOff, Workflow } from 'lucide-react'
-import type { ApiState, ConfigDraft, AccountEmbyConfig, IncrementalEmbySyncResult, ConnectionInfo } from './api'
+import { Eye, EyeOff } from 'lucide-react'
+import type { ApiState, ConfigDraft, AccountEmbyConfig, ConnectionInfo } from './api'
 import { CopyButton, IconButton, Status } from './shared'
 
 export function ConfigPanel({
+  isAdmin,
   draft,
   embyConfig,
   connection,
   passwordDraft,
-  embyDsnDraft,
-  embyWebdavDraft,
-  embyProxyTimeoutDraft,
-  incrementalSync,
-  showSyncPrompt,
+  webdavDraft,
   onChange,
   onPasswordChange,
-  onEmbyDsnChange,
-  onEmbyWebdavChange,
-  onEmbyProxyTimeoutChange,
+  onWebdavChange,
   onSave,
-  onIncrementalSync,
-  onDismissSyncPrompt,
   loading,
 }: {
+  isAdmin: boolean
   draft: ConfigDraft
   embyConfig: ApiState<AccountEmbyConfig>
   connection: ConnectionInfo
   passwordDraft: string
-  embyDsnDraft: string
-  embyWebdavDraft: string
-  embyProxyTimeoutDraft: string
-  incrementalSync: ApiState<IncrementalEmbySyncResult>
-  showSyncPrompt: boolean
+  webdavDraft: string
   onChange: (value: ConfigDraft) => void
   onPasswordChange: (value: string) => void
-  onEmbyDsnChange: (value: string) => void
-  onEmbyWebdavChange: (value: string) => void
-  onEmbyProxyTimeoutChange: (value: string) => void
+  onWebdavChange: (value: string) => void
   onSave: () => void
-  onIncrementalSync: () => void
-  onDismissSyncPrompt: () => void
   loading: boolean
 }) {
   const patch = (value: Partial<ConfigDraft>) => onChange({ ...draft, ...value })
@@ -47,7 +33,7 @@ export function ConfigPanel({
   return (
     <div className="config-grid">
       <section>
-        <h3>Emby / Subsonic 连接信息</h3>
+        <h3>OpenSubsonic / Emby 连接信息</h3>
         <dl className="connection-list">
           <div>
             <dt>服务器根地址</dt>
@@ -75,49 +61,27 @@ export function ConfigPanel({
             </dd>
           </div>
         </dl>
-        <p className="protocol-note">Subsonic 1.16.1 支持盐值令牌和密码登录。更改后，请在两种协议的客户端更新密码。</p>
+        <p className="protocol-note">两种协议共用根地址和播放器密码。OpenSubsonic 可直接访问本地曲库，Emby 和未归档的 QQ 歌曲需要有效的 QQ 授权。改密后请重新连接播放器。</p>
         <Status state={embyConfig} />
       </section>
       <section>
-        <h3>Emby</h3>
+        <h3>WebDAV 存储</h3>
         <dl className="connection-list">
           <div>
-            <dt>服务器地址</dt>
+            <dt>音乐目录地址</dt>
             <dd>
               <input
                 type="url"
-                value={embyDsnDraft}
-                onChange={event => onEmbyDsnChange(event.target.value)}
-                placeholder="请输入 Emby 服务器地址"
-              />
-            </dd>
-          </div>
-          <div>
-            <dt>WebDAV 存储</dt>
-            <dd>
-              <input
-                type="url"
-                value={embyWebdavDraft}
-                onChange={event => onEmbyWebdavChange(event.target.value)}
-                placeholder="请输入 WebDAV 地址"
-              />
-            </dd>
-          </div>
-          <div>
-            <dt>连接超时</dt>
-            <dd>
-              <input
-                type="number"
-                min="1000"
-                step="1000"
-                value={embyProxyTimeoutDraft}
-                onChange={event => onEmbyProxyTimeoutChange(event.target.value)}
+                value={webdavDraft}
+                onChange={event => onWebdavChange(event.target.value)}
+                placeholder="https://user:password@host/dav/music"
               />
             </dd>
           </div>
         </dl>
+        <p className="protocol-note">填写可写的 WebDAV 目录。归档后的歌曲、歌词和封面会存入此目录。留空可关闭远端存储。</p>
       </section>
-      <section>
+      {isAdmin && <section>
         <h3>QQ 音乐</h3>
         <label className="check-row">
           <input type="checkbox" checked={draft.qqEnabled} onChange={event => patch({ qqEnabled: event.target.checked })} />
@@ -135,22 +99,7 @@ export function ConfigPanel({
           <input type="checkbox" checked={draft.qqSyncPlayHistory} onChange={event => patch({ qqSyncPlayHistory: event.target.checked })} />
           <span>同步播放历史</span>
         </label>
-        {showSyncPrompt ? (
-          <div className="sync-prompt">
-            <p>Emby 已连接，可以开始同步。</p>
-            <div className="toolbar">
-              <button className="secondary-button compact-button" onClick={onDismissSyncPrompt}>稍后</button>
-              <button className="compact-button" onClick={onIncrementalSync} disabled={incrementalSync.loading}><Workflow size={15} />立即同步</button>
-            </div>
-          </div>
-        ) : null}
-        <div className="toolbar">
-          <button className="secondary-button compact-button" onClick={onIncrementalSync} disabled={incrementalSync.loading || !embyDsnDraft.trim()}>
-            <Workflow size={15} />立即同步
-          </button>
-        </div>
-        <Status state={incrementalSync} />
-      </section>
+      </section>}
       <div className="form-actions">
         <button onClick={onSave} disabled={loading}>保存配置</button>
       </div>

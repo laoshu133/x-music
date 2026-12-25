@@ -60,11 +60,7 @@ CREATE INDEX IF NOT EXISTS idx_qq_auth_attempts_user ON qq_auth_attempts(user_id
 CREATE TABLE IF NOT EXISTS user_emby_profiles (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   player_password_encrypted TEXT NOT NULL,
-  upstream_user_id TEXT,
-  upstream_access_token TEXT,
-  upstream_dsn TEXT,
   source_webdav_dsn TEXT,
-  proxy_timeout_ms INTEGER,
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );

@@ -1,6 +1,7 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { disconnectAmpcast } from '@/lib/ampcast/storage'
+import { useEffect, useRef, useState } from 'react'
 import type { ComponentType } from 'react'
 import {
   Activity,
@@ -34,7 +35,6 @@ import {
   type UsersResult,
   type ConfigDraft,
   type AccountEmbyConfig,
-  type IncrementalEmbySyncResult,
   type ConnectionInfo,
   ApiError,
   fetchJson,
@@ -49,8 +49,6 @@ import { JobsPanel } from './_components/jobs'
 import { IconButton, Status } from './_components/shared'
 
 type View = 'home' | 'player' | 'config' | 'status' | 'users' | 'jobs'
-
-const AMPCAST_OFFICIAL_URL = 'https://ampcast.app/'
 
 const EMBEDDED_PLAYER_AUTO_INIT_PATH = '/@player/auto-init'
 
@@ -114,11 +112,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   const [sidebarCollapsed, setSidebarCollapsed] = useState(initialSidebarCollapsed)
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false)
   const [embyPasswordDraft, setEmbyPasswordDraft] = useState('')
-  const [embyDsnDraft, setEmbyDsnDraft] = useState('')
-  const [embyWebdavDraft, setEmbyWebdavDraft] = useState('')
-  const [embyProxyTimeoutDraft, setEmbyProxyTimeoutDraft] = useState('30000')
-  const [embyIncrementalSync, setEmbyIncrementalSync] = useState<ApiState<IncrementalEmbySyncResult>>(emptyState)
-  const [showEmbySyncPrompt, setShowEmbySyncPrompt] = useState(false)
+  const [webdavDraft, setWebdavDraft] = useState('')
   const loginQrCheckInFlightRef = useRef(false)
   const navigationRef = useRef<HTMLElement | null>(null)
   const [configDraft, setConfigDraft] = useState<ConfigDraft>({
@@ -128,11 +122,13 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     qqSyncPlayHistory: true,
   })
 
-  const embyUrl = browserOrigin
   const mobileAuthorizeUrl = '/auth/mobile/start'
-  const ampcastOfficialUrl = useMemo(() => new URL(AMPCAST_OFFICIAL_URL).toString(), [])
+  const [playerService, setPlayerService] = useState<'subsonic' | 'emby'>('subsonic')
+  const embyAvailable = Boolean(account.data?.qq?.authorized)
+  const activeService = embyAvailable ? playerService : 'subsonic'
+  const playerPath = activeService === 'emby' ? EMBEDDED_PLAYER_AUTO_INIT_PATH + '?service=emby' : EMBEDDED_PLAYER_AUTO_INIT_PATH
   const connectionInfo: ConnectionInfo = {
-    server: embyUrl,
+    server: browserOrigin,
     username: accountEmbyConfig.data?.username ?? account.data?.emby?.username ?? '',
     password: accountEmbyConfig.data?.password ?? account.data?.emby?.generatedPassword ?? '',
   }
@@ -174,9 +170,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   const loadAccountEmbyConfig = () => run(s => setAccountEmbyConfig(s), async () => {
     const data = await fetchJson<AccountEmbyConfig>('/api/account/emby')
     setEmbyPasswordDraft(data.password)
-    setEmbyDsnDraft(data.dsn ?? data.maskedDsn ?? '')
-    setEmbyWebdavDraft(data.sourceWebdavDsn ?? '')
-    setEmbyProxyTimeoutDraft(String(data.proxyTimeoutMs ?? 30000))
+    setWebdavDraft(data.sourceWebdavDsn ?? '')
     return data
   })
   const loadHealth = () => run(s => setHealth(s), async () => {
@@ -191,8 +185,8 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     setFavoriteStatus({ loading: true, error: '', data: favoriteStatus.data })
     try {
       const result = await fetchJson<FavoriteStatusSyncResult>('/api/favorites/status', { method: 'POST' })
-      setFavoriteStatus({ loading: false, error: '', data: { qqTotal: result.qqTotal, embyTotal: result.embyTotal } })
-      setMessage(`同步收藏完成：新增 ${result.changed} 首；QQ 源收藏 ${result.qqTotal} 首，Emby 源收藏 ${result.embyTotal} 首`)
+      setFavoriteStatus({ loading: false, error: '', data: { qqTotal: result.qqTotal, localTotal: result.localTotal } })
+      setMessage(`同步收藏完成：新增 ${result.changed} 首；QQ 源收藏 ${result.qqTotal} 首，本地收藏 ${result.localTotal} 首`)
       loadHealth()
     } catch (error) {
       setFavoriteStatus({
@@ -218,7 +212,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     }
   }
   const loadUsers = () => run(s => setUsers(s), () => fetchJson<UsersResult>('/api/admin/users'))
-  const loadAdminConfig = () => run(s => setAdminConfig(s), async () => {
+  const loadAdminConfig = () => account.data?.isAdmin && run(s => setAdminConfig(s), async () => {
     const data = await fetchJson<AdminConfig>('/api/admin/config')
     setConfigDraft({
       qqEnabled: data.qq.enabled,
@@ -254,11 +248,15 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   const authenticateSystemAccount = async () => {
     setMessage('')
     const path = systemAuthMode === 'register' ? '/api/auth/register' : '/api/auth/login'
-    await run(s => setAccount(s), () => fetchJson<AccountState>(path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ username: systemUsername, password: systemPassword }),
-    }))
+    await run(s => setAccount(s), async () => {
+      const signedIn = await fetchJson<AccountState>(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: systemUsername, password: systemPassword }),
+      })
+      disconnectAmpcast()
+      return signedIn
+    })
     setSystemPassword('')
   }
 
@@ -347,6 +345,11 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     setMessage('')
     await run(s => setAccount(s), async () => {
       await fetchJson<{ loggedIn: false }>('/api/account', { method: 'DELETE' })
+      disconnectAmpcast()
+      setPlayerService('subsonic')
+      setAccountEmbyConfig(emptyState())
+      setEmbyPasswordDraft('')
+      setWebdavDraft('')
       return { loggedIn: false }
     })
   }
@@ -379,8 +382,8 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   const loadViewData = (next: View) => {
     if (!isViewAllowed(next, account.data)) return
     if (!account.data?.qq?.authorized && next === 'home') return
-    if (next === 'home' || next === 'player' || next === 'config') loadAdminConfig()
-    if (next === 'home' || next === 'player' || next === 'config') loadAccountEmbyConfig()
+    if (next === 'home' || next === 'config') loadAdminConfig()
+    if (next === 'home' || next === 'config') loadAccountEmbyConfig()
     if (next === 'status') {
       loadHealth()
       loadFavoriteStatus()
@@ -402,49 +405,26 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       qqSyncPlaylists: configDraft.qqSyncPlaylists,
       qqSyncPlayHistory: configDraft.qqSyncPlayHistory,
     }
-    await run(s => setAdminConfig(s), () => fetchJson<AdminConfig>('/api/admin/config', {
+    if (account.data?.isAdmin) await run(s => setAdminConfig(s), () => fetchJson<AdminConfig>('/api/admin/config', {
       method: 'PUT',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     }))
     await run(s => setAccountEmbyConfig(s), async () => {
-      const hadUpstream = Boolean(accountEmbyConfig.data?.dsn)
       const data = await fetchJson<AccountEmbyConfig>('/api/account/emby', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           password,
-          dsn: embyDsnDraft,
-          sourceWebdavDsn: embyWebdavDraft,
-          proxyTimeoutMs: Number(embyProxyTimeoutDraft) || 30000,
+          sourceWebdavDsn: webdavDraft,
         }),
       })
       setEmbyPasswordDraft(data.password)
-      setEmbyDsnDraft(data.dsn ?? data.maskedDsn ?? '')
-      setEmbyWebdavDraft(data.sourceWebdavDsn ?? '')
-      setEmbyProxyTimeoutDraft(String(data.proxyTimeoutMs ?? 30000))
-      if (data.syncRecommended || (!hadUpstream && data.dsn)) setShowEmbySyncPrompt(true)
+      setWebdavDraft(data.sourceWebdavDsn ?? '')
+      if (accountEmbyConfig.data?.password !== data.password) disconnectAmpcast()
+      setMessage('播放器与存储配置已保存')
       return data
     })
-    setMessage('配置已保存')
-  }
-
-  const syncEmbyIncremental = async () => {
-    setMessage('')
-    setEmbyIncrementalSync({ loading: true, error: '', data: embyIncrementalSync.data })
-    try {
-      const result = await fetchJson<IncrementalEmbySyncResult>('/api/account/emby/sync', { method: 'POST' })
-      setEmbyIncrementalSync({ loading: false, error: '', data: result })
-      setShowEmbySyncPrompt(false)
-      setMessage(`同步至 Emby 完成：收藏 ${result.favorites.synced}/${result.favorites.attempted}，歌单 ${result.playlists.synced}/${result.playlists.attempted}`)
-      loadHealth()
-    } catch (error) {
-      setEmbyIncrementalSync({
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-        data: embyIncrementalSync.data,
-      })
-    }
   }
 
   useEffect(() => {
@@ -600,10 +580,22 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
             <h2>{view === 'home' ? '绑定 QQ 音乐' : headingFor(view)}</h2>
             <div className="toolbar content-header-actions">
               {view === 'player' ? (
-                <a className="secondary-button compact-button" href={EMBEDDED_PLAYER_AUTO_INIT_PATH} target="_blank" rel="noreferrer"><ExternalLink size={15} />新窗口打开</a>
+                <>
+                  {!embyAvailable && <button className="ghost-button" onClick={() => openView('home')}>绑定 QQ 后可用 Emby</button>}
+                  <div className="player-protocol" role="group" aria-label="播放器协议">
+                    {(['subsonic', 'emby'] as const).map(service => (
+                      <button key={service} type="button" aria-pressed={activeService === service}
+                        disabled={service === 'emby' && !embyAvailable}
+                        onClick={() => setPlayerService(service)}>
+                        {service === 'subsonic' ? 'OpenSubsonic' : 'Emby'}
+                      </button>
+                    ))}
+                  </div>
+                  <a className="secondary-button compact-button" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={15} />新窗口打开</a>
+                </>
               ) : null}
               {view === 'config' ? (
-                <IconButton label="刷新" onClick={loadAdminConfig} disabled={adminConfig.loading}><RefreshCw size={16} /></IconButton>
+                <IconButton label="刷新" onClick={() => loadViewData('config')} disabled={adminConfig.loading || accountEmbyConfig.loading}><RefreshCw size={16} /></IconButton>
               ) : null}
               {view === 'status' ? (
                 <IconButton label="刷新" onClick={() => { loadHealth(); loadFavoriteStatus() }} disabled={health.loading || favoriteStatus.loading}><RefreshCw size={16} /></IconButton>
@@ -644,7 +636,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
                   account={account.data}
                   connection={connectionInfo}
                   playerPath={EMBEDDED_PLAYER_AUTO_INIT_PATH}
-                  ampcastOfficialUrl={ampcastOfficialUrl}
                   accountRefresh={accountRefresh}
                   onOpenConfig={() => openView('config')}
                   onRefreshQQAuthorization={refreshQQAuthorization}
@@ -670,8 +661,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 
         {view === 'player' && (
           <section className="workspace">
-            <Status state={adminConfig} />
-            <PlayerPanel playerPath={EMBEDDED_PLAYER_AUTO_INIT_PATH} />
+            <PlayerPanel key={playerPath} playerPath={playerPath} />
           </section>
         )}
 
@@ -679,23 +669,16 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
           <section className="workspace">
             <Status state={adminConfig} />
             <ConfigPanel
+              isAdmin={Boolean(account.data?.isAdmin)}
               draft={configDraft}
               embyConfig={accountEmbyConfig}
               connection={connectionInfo}
               passwordDraft={embyPasswordDraft}
-              embyDsnDraft={embyDsnDraft}
-              embyWebdavDraft={embyWebdavDraft}
-              embyProxyTimeoutDraft={embyProxyTimeoutDraft}
-              incrementalSync={embyIncrementalSync}
-              showSyncPrompt={showEmbySyncPrompt}
+              webdavDraft={webdavDraft}
               onChange={setConfigDraft}
               onPasswordChange={setEmbyPasswordDraft}
-              onEmbyDsnChange={setEmbyDsnDraft}
-              onEmbyWebdavChange={setEmbyWebdavDraft}
-              onEmbyProxyTimeoutChange={setEmbyProxyTimeoutDraft}
+              onWebdavChange={setWebdavDraft}
               onSave={saveAdminConfig}
-              onIncrementalSync={syncEmbyIncremental}
-              onDismissSyncPrompt={() => setShowEmbySyncPrompt(false)}
               loading={adminConfig.loading || accountEmbyConfig.loading}
             />
           </section>
@@ -738,7 +721,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 function isViewAllowed(view: View, account?: AccountState | null): boolean {
   if (!isViewVisible(view, account)) return false
   if (view === 'users' || view === 'jobs') return Boolean(account?.isAdmin)
-  if (view === 'home') return true
+  if (view === 'home' || view === 'player' || view === 'config') return true
   return Boolean(account?.qq?.authorized)
 }
 

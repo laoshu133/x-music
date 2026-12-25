@@ -13,12 +13,6 @@ export type WindowResult<T> = {
   complete?: boolean
 }
 
-function numberParam(url: URL, key: string, fallback: number): number {
-  const value = url.searchParams.get(key) ?? url.searchParams.get(key.toLowerCase())
-  const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed > 0 ? Math.min(Math.trunc(parsed), MAX_EMBY_LIST_LIMIT) : fallback
-}
-
 function optionalNumberParam(url: URL, key: string): number | undefined {
   const value = url.searchParams.get(key) ?? url.searchParams.get(key.toLowerCase())
   const parsed = Number(value)

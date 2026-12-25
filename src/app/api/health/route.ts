@@ -8,7 +8,6 @@ import { getFavoriteSummary } from '@/lib/db/favorites'
 import { getJobSummary } from '@/lib/jobs/status'
 import { getCurrentAccount } from '@/lib/session'
 import type { AccountRecord } from '@/lib/db/accounts'
-import { hasAccountUpstreamEmby } from '@/lib/emby/config'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -64,11 +63,8 @@ const accountStatus = (account: AccountRecord | undefined) => {
     return {
       loggedIn: false,
       qqAuthState: 'missing',
-      embyConfigured: false,
-      embyDsnConfigured: false,
       webdavConfigured: false,
       embyGatewayUsername: undefined,
-      proxyTimeoutMs: undefined,
     }
   }
 
@@ -83,10 +79,7 @@ const accountStatus = (account: AccountRecord | undefined) => {
     qqAuthCheckedAt: account.qqAuthCheckedAt,
     qqAuthError: account.qqAuthError,
     embyGatewayUsername: hasActiveQQ ? account.embyUsername : undefined,
-    embyConfigured: hasActiveQQ && hasAccountUpstreamEmby(account),
-    embyDsnConfigured: hasActiveQQ && Boolean(account.embyDsn),
-    webdavConfigured: hasActiveQQ && Boolean(account.embySourceWebdavDsn),
-    proxyTimeoutMs: hasActiveQQ ? account.embyProxyTimeoutMs ?? 30000 : undefined,
+    webdavConfigured: Boolean(account.webdavDsn),
   }
 }
 
@@ -174,7 +167,7 @@ const count = (tableName: string): number => {
   return row.count
 }
 
-const observedJobTypes = ['archive_track', 'sync_emby_track', 'tag_track_file', 'cleanup_track_cache'] as const
+const observedJobTypes = ['archive_track', 'sync_webdav_track', 'tag_track_file', 'cleanup_track_cache'] as const
 
 const getAudioCacheStatus = () => {
   const rows = db.prepare(`
@@ -240,7 +233,7 @@ const getObservedJobTypes = (): string[] => {
     WHERE type IN (${observedJobTypes.map((_, index) => `@type${index}`).join(',')})
   `).all(Object.fromEntries(observedJobTypes.map((type, index) => [`type${index}`, type]))) as Array<{ type: string }>
   const seen = new Set(rows.map(row => row.type))
-  return observedJobTypes.filter(type => seen.has(type) || type === 'archive_track' || type === 'sync_emby_track' || type === 'tag_track_file')
+  return observedJobTypes.filter(type => seen.has(type) || type === 'archive_track' || type === 'sync_webdav_track' || type === 'tag_track_file')
 }
 
 const getJobTypeStatus = (type: string, isAdmin: boolean, account: AccountRecord | undefined) => {
@@ -295,7 +288,7 @@ const recentJobFailures = (account: AccountRecord | undefined) => {
 
 const getRecentWebdavEvents = (account: AccountRecord | undefined) => {
   const params: Record<string, unknown> = {}
-  const clauses = ["type = 'emby_webdav'", "updated_at >= datetime('now', '-7 days')"]
+  const clauses = ["type = 'webdav'", "updated_at >= datetime('now', '-7 days')"]
   if (account?.userId) {
     clauses.push('user_id = @userId')
     params.userId = account.userId

@@ -25,15 +25,15 @@ export const metadata: Metadata = {
 const moduleGroups = [
   {
     title: '入口层',
-    items: ['管理台 UI', 'Emby / Subsonic 双协议网关', '同源播放器代理', '账号与配置 API'],
+    items: ['管理台 UI', 'OpenSubsonic / Emby 适配器', '同源播放器代理', '账号与配置 API'],
   },
   {
     title: '领域层',
-    items: ['QQ Music 适配', 'Emby 上游代理', '播放地址解析', '虚拟媒体映射'],
+    items: ['QQ Music 适配', 'WebDAV 读写', '播放地址解析', '虚拟媒体映射'],
   },
   {
     title: '后台层',
-    items: ['SQLite 任务队列', '缓存写入与清理', '标签整理', 'Emby 增量同步'],
+    items: ['SQLite 任务队列', '缓存写入与清理', '标签整理', 'WebDAV 归档'],
   },
   {
     title: '存储层',
@@ -42,17 +42,17 @@ const moduleGroups = [
 ]
 
 const flows = [
-  ['登录', 'Emby 和 Subsonic 共用播放器密码。Subsonic 客户端可用随机盐值生成令牌，服务端用现有加密凭据核验。'],
-  ['浏览', 'Emby 合并上游曲库和 QQ 内容。Subsonic 的 search3 用空查询分页同步本地曲库，输入关键词后合并实时 QQ 搜索结果。'],
-  ['播放', '本地原文件支持分段读取，FFmpeg 按需转成 MP3。虚拟歌曲共用 Obscura 取址链路，普通音频返回 302，加密音频由服务端流式解密。'],
-  ['归档', '后台任务完成下载、标签、封面、歌词和路径整理后，可触发上游 Emby 扫描并建立远端映射。'],
+  ['登录', '两种协议共用播放器密码。ampcast 通过随机盐值令牌登录 Subsonic。Emby 还需有效的 QQ 授权。'],
+  ['浏览', 'Emby 和 Subsonic 共享本地曲库与当前账号的 WebDAV 归档。关键词搜索还会查询 QQ 音乐。'],
+  ['播放', '本地文件和支持 Range 的 WebDAV 文件可分段读取。播放尚未归档的 QQ 歌曲前，服务端会校验 QQ 授权。'],
+  ['归档', '配置 WebDAV 后，后台任务整理歌曲、歌词和封面，上传到当前账号的音乐目录并记录相对路径。'],
 ]
 
 const guarantees = [
-  '浏览器不会接触 LX 源脚本地址、上游 Emby API Key 等服务端凭据。',
+  '设置页隐藏已保存的 WebDAV 密码，播放器只需使用 XMusic 凭据。',
   '第三方 LX 源脚本运行在无网络、只读根文件系统的 lx-obscura 隔离容器中，所有出网请求均经宿主 UDS 同源白名单中继。',
-  '请使用 HTTPS，并在反向代理日志中隐藏 Subsonic 的 p、t 和 s 参数。',
-  '上游 Emby 账号默认限制在音乐库内，关闭频道、远程控制和共享设备控制。',
+  '请使用 HTTPS。反向代理日志应隐藏 p、t、s、api_key 和鉴权请求头。',
+  'WebDAV 归档按用户隔离。清空存储地址后，远端文件仍然保留。',
   'QQ 虚拟 ID 在收藏、歌单、专辑等入口保持稳定，减少客户端重复曲目。',
 ]
 
@@ -63,9 +63,9 @@ export default function ArchitecturePage() {
         <header className="architecture-hero">
           <div>
             <p className="eyebrow">XMusic Architecture</p>
-            <h1>Emby 与 Subsonic 双协议音乐网关</h1>
+            <h1>OpenSubsonic 与 Emby 共用一个曲库</h1>
             <p>
-              两个协议使用同一服务器根地址。Emby 客户端访问根路径，OpenSubsonic 客户端通过 /rest 调用 1.16.1 接口。
+              ampcast 默认选择 Subsonic 服务，通过 /rest 访问 Subsonic 1.16.1 接口并查询 OpenSubsonic 扩展。Emby 可从根路径或 /emby 接入。
             </p>
           </div>
           <Link className="secondary-button" href="/">
@@ -90,7 +90,7 @@ export default function ArchitecturePage() {
           </div>
 
           <div className="architecture-connector" aria-hidden="true">
-            <span>Emby · Subsonic</span>
+            <span>OpenSubsonic · Emby</span>
           </div>
 
           <div className="architecture-lane app">
@@ -99,17 +99,17 @@ export default function ArchitecturePage() {
               <div className="architecture-node primary wide">
                 <ServerCog size={24} />
                 <strong>路由与网关层</strong>
-                <span>管理页面、Emby 根路由、Subsonic /rest</span>
+                <span>管理 API、播放器代理、协议路由与鉴权</span>
               </div>
               <div className="architecture-node wide">
                 <Boxes size={24} />
                 <strong>领域服务层</strong>
-                <span>QQ、Emby、播放解析、缓存、账号、收藏、历史</span>
+                <span>账号、曲库、搜索、播放、收藏、历史与推荐</span>
               </div>
               <div className="architecture-node wide">
                 <Workflow size={24} />
                 <strong>后台任务层</strong>
-                <span>缓存完成、标签整理、资源清理、Emby 同步</span>
+                <span>缓存完成、标签整理、资源清理、WebDAV 归档</span>
               </div>
             </div>
           </div>
@@ -132,8 +132,8 @@ export default function ArchitecturePage() {
             </div>
             <div className="architecture-node">
               <Cloud size={24} />
-              <strong>上游 Emby</strong>
-              <span>真实曲库、受限用户、扫描与映射</span>
+              <strong>WebDAV 存储</strong>
+              <span>歌曲、歌词和封面归档，音频分段读取</span>
             </div>
             <div className="architecture-node">
               <Database size={24} />
@@ -203,7 +203,7 @@ export default function ArchitecturePage() {
           <div className="architecture-callout">
             <Disc3 size={22} />
             <p>
-              在 TrackFerry、Symfonium、Amperfy 或 Feishin 中选择 Subsonic，复制首页的服务器根地址，使用同一组播放器凭据连接。
+              连接第三方客户端时填写首页的服务器根地址和播放器凭据。仅支持 Navidrome 原生 API 的功能需要单独验证。
             </p>
             <KeyRound size={22} />
           </div>

@@ -62,7 +62,6 @@ export function HomePanel({
   account,
   connection,
   playerPath,
-  ampcastOfficialUrl,
   accountRefresh,
   onOpenConfig,
   onRefreshQQAuthorization,
@@ -70,7 +69,6 @@ export function HomePanel({
   account: AccountState
   connection: ConnectionInfo
   playerPath: string
-  ampcastOfficialUrl: string
   accountRefresh: ApiState<AccountRefreshResult>
   onOpenConfig: () => void
   onRefreshQQAuthorization: () => void
@@ -86,27 +84,27 @@ export function HomePanel({
     <div className="home-layout">
       <section className="home-banner">
         <div className="home-banner-copy">
-          <h2>一个曲库，连接 Emby 和 Subsonic</h2>
-          <p>在常用播放器里浏览本地曲库，搜索 QQ 音乐，管理自己的歌单和收藏。</p>
+          <h2>在浏览器里听歌</h2>
+          <p>ampcast 默认通过 OpenSubsonic 连接当前账号。遇到兼容问题，可切换到 Emby。</p>
         </div>
         <div className="toolbar">
-          <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>
-          <button className="secondary-button" onClick={onOpenConfig}><Settings size={16} />设置</button>
+          <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开 ampcast</a>
+          <a className="secondary-button" href={playerPath + '?service=emby'} target="_blank" rel="noreferrer">使用 Emby</a>
         </div>
       </section>
       <section className="connect-panel">
         <div className="section-head">
-          <h3>连接播放器</h3>
+          <h3>连接其他客户端</h3>
           <button className="secondary-button compact-button" onClick={onOpenConfig}><Settings size={15} />管理</button>
         </div>
         <div className="connection-copy-grid">
-          <InfoCard icon={Link2} title="Emby / Subsonic 服务器地址" value={connection.server || '-'} copyValue={connection.server} />
+          <InfoCard icon={Link2} title="服务器根地址" value={connection.server || '-'} copyValue={connection.server} />
           <InfoCard icon={UserRound} title="用户名" value={connection.username || '-'} copyValue={connection.username} />
           <InfoCard icon={KeyRound} title="播放器密码" value={maskedSecret(connection.password)} copyValue={connection.password} />
         </div>
         <p className="protocol-note">
-          在 TrackFerry、Symfonium、Amperfy 或 Feishin 中选择 <strong>Subsonic</strong>，填入上面的根地址、用户名和播放器密码。
-          客户端自动生成盐值令牌，无需添加 /rest。
+          选择 <strong>OpenSubsonic</strong> 或 <strong>Subsonic</strong>，填写上面的根地址，无需追加 /rest。
+          Emby 客户端使用同一地址和播放器密码。请通过 HTTPS 连接。
         </p>
       </section>
       <section className="connect-panel">
@@ -131,11 +129,11 @@ export function HomePanel({
       </section>
       <section className="connect-panel">
         <div className="section-head">
-          <h3>其他播放器</h3>
+          <h3>客户端官网</h3>
         </div>
         <div className="player-support-grid">
           {playerRecommendations.map(player => (
-            <a className="player-card" href={player.name === 'ampcast' ? ampcastOfficialUrl : player.href} target="_blank" rel="noreferrer" key={player.name}>
+            <a className="player-card" href={player.href} target="_blank" rel="noreferrer" key={player.name}>
               <span>{player.platform}</span>
               <strong>{player.name}</strong>
             </a>

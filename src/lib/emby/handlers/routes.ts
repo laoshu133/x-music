@@ -1,6 +1,5 @@
 import { markRequestSource } from '@/lib/request-log'
 import type { AccountRecord } from '@/lib/db/accounts'
-import { hasUpstreamEmbyConfigured } from '../auth'
 import { QQAuthExpiredError, qqAuthExpiredResponse } from '@/lib/qq/auth-state'
 import {
   extractFavoriteItemId,
@@ -38,7 +37,7 @@ import {
   handleUserViewsRequest,
   isLocalEmptyCollectionRequest,
 } from './auth'
-import { handleItemsDeleteRequest, handlePlaylistItemsMutationRequest } from './mutations'
+import { handleItemsDeleteRequest } from './mutations'
 import { handleImageRequest } from './images'
 import { handleItemsRequest, handleCollectionRequest, handleItemRequest, handleSimilarItemsRequest } from './library'
 import { handlePlaybackReportRequest, handlePlaybackInfoRequest, handleAudioRequest } from './playback'
@@ -122,43 +121,43 @@ const LOCAL_ROUTES: LocalRoute[] = [
     match: ({ request, embyPath }) => request.method === 'POST' && (
       pathEquals(embyPath, '/Sessions/Capabilities') || pathEquals(embyPath, '/Sessions/Capabilities/Full')
     ),
-    handle: ({ account }) => hasUpstreamEmbyConfigured(account) ? undefined : new Response(null, { status: 204 }),
+    handle: () => new Response(null, { status: 204 }),
   },
   {
     name: 'sessions-logout',
     authorize: true,
     match: ({ request, embyPath }) => request.method === 'POST' && pathEquals(embyPath, '/Sessions/Logout'),
-    handle: ({ account }) => hasUpstreamEmbyConfigured(account) ? undefined : new Response(null, { status: 204 }),
+    handle: () => new Response(null, { status: 204 }),
   },
   {
     name: 'sessions',
     authorize: true,
     match: ({ request, embyPath }) => request.method === 'GET' && pathEquals(embyPath, '/Sessions'),
-    handle: ({ account }) => hasUpstreamEmbyConfigured(account) ? undefined : Response.json([]),
+    handle: () => Response.json([]),
   },
   {
     name: 'display-preferences',
     authorize: true,
     match: ({ request, embyPath }) => request.method === 'GET' && isDisplayPreferencesRequest(embyPath),
-    handle: ({ request, embyPath, account }) => hasUpstreamEmbyConfigured(account) ? undefined : Response.json(localDisplayPreferences(request, embyPath)),
+    handle: ({ request, embyPath }) => Response.json(localDisplayPreferences(request, embyPath)),
   },
   {
     name: 'display-preferences-write',
     authorize: true,
     match: ({ request, embyPath }) => (request.method === 'POST' || request.method === 'PUT') && isDisplayPreferencesRequest(embyPath),
-    handle: ({ account }) => hasUpstreamEmbyConfigured(account) ? undefined : new Response(null, { status: 204 }),
+    handle: () => new Response(null, { status: 204 }),
   },
   {
     name: 'library-media-folders',
     authorize: true,
     match: ({ request, embyPath }) => request.method === 'GET' && pathEquals(embyPath, '/Library/MediaFolders'),
-    handle: ({ account }) => hasUpstreamEmbyConfigured(account) ? undefined : Response.json(localLibraryMediaFolders()),
+    handle: () => Response.json(localLibraryMediaFolders()),
   },
   {
     name: 'items-counts',
     authorize: true,
     match: ({ request, embyPath }) => request.method === 'GET' && pathEquals(embyPath, '/Items/Counts'),
-    handle: ({ account }) => hasUpstreamEmbyConfigured(account) ? undefined : Response.json(localItemCounts()),
+    handle: () => Response.json(localItemCounts()),
   },
   {
     name: 'delete-items',
@@ -261,7 +260,7 @@ const LOCAL_ROUTES: LocalRoute[] = [
     name: 'playlist-items-mutation',
     authorize: true,
     match: ({ request, embyPath }) => isPlaylistItemsMutation(request.method, embyPath),
-    handle: ({ request, embyPath }) => handlePlaylistItemsMutationRequest(request, embyPath),
+    handle: () => Response.json({ error: 'Read-only playlist' }, { status: 405 }),
   },
   {
     name: 'audio',

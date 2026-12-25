@@ -1,8 +1,7 @@
-import { handleSubsonic } from '@/lib/subsonic'
-import { embyCorsPreflight } from '@/lib/emby/cors'
+import { dispatchPlayerRequest } from '@/lib/protocols/registry'
 
 export const dynamic = 'force-dynamic'
-export const GET = handleSubsonic
-export const POST = handleSubsonic
-export const HEAD = handleSubsonic
-export const OPTIONS = embyCorsPreflight
+export const GET = (request: Request) => dispatchPlayerRequest(request)
+export const POST = GET
+export const HEAD = GET
+export const OPTIONS = GET

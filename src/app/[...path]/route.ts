@@ -1,5 +1,5 @@
-import { dispatchEmbyRequest } from '@/lib/emby/dispatch'
-import { embyCorsPreflight } from '@/lib/emby/cors'
+import { dispatchPlayerRequest } from '@/lib/protocols/registry'
+import { playerCorsPreflight } from '@/lib/core/cors'
 import { isReservedManagementPath, normalizeEmbyPath } from '@/lib/emby/paths'
 import { getCurrentAccount } from '@/lib/session'
 import { ampcastAutoConnectConfig, ampcastAutoInitHtml, playerPathFromEmbyPath, proxyToAmpcast } from '@/lib/ampcast/proxy'
@@ -26,7 +26,7 @@ async function handle(request: Request, context: RouteContext): Promise<Response
   if (request.method === 'GET' && isBrowserNavigation(request) && !isLikelyEmbyPath(embyPath)) {
     return friendlyNotFoundResponse(embyPath)
   }
-  return dispatchEmbyRequest(request, embyPath)
+  return dispatchPlayerRequest(request, embyPath)
 }
 
 export async function GET(request: Request, context: RouteContext): Promise<Response> {
@@ -54,7 +54,7 @@ export async function DELETE(request: Request, context: RouteContext): Promise<R
 }
 
 export async function OPTIONS(): Promise<Response> {
-  return embyCorsPreflight()
+  return playerCorsPreflight()
 }
 
 function isBrowserNavigation(request: Request): boolean {
@@ -87,18 +87,24 @@ async function ampcastAutoInitResponse(request: Request): Promise<Response> {
   }
 
   const account = await getCurrentAccount({ verifyQQ: false })
-  if (!account) return ampcastPlayerRedirect(request)
+  if (account?.status !== 'active') return ampcastPlayerRedirect()
 
-  const origin = new URL(request.url).origin
-  return new Response(ampcastAutoInitHtml(ampcastAutoConnectConfig(account, origin)), {
+  const { origin, searchParams } = new URL(request.url)
+  const useEmby = searchParams.get('service') === 'emby' || !account.embyPassword
+  const body = request.method === 'HEAD' ? null : ampcastAutoInitHtml(
+    useEmby ? ampcastAutoConnectConfig(account, origin, 'emby') : ampcastAutoConnectConfig(account, origin),
+  )
+  return new Response(body, {
     headers: {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
+      'content-security-policy': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'; base-uri 'none'",
+      'referrer-policy': 'no-referrer',
     },
   })
 }
 
-function ampcastPlayerRedirect(request: Request): Response {
+function ampcastPlayerRedirect(): Response {
   return new Response(null, {
     status: 302,
     headers: {
@@ -144,7 +150,7 @@ function friendlyNotFoundResponse(pathname: string): Response {
 <body>
   <main>
     <h1>页面不存在</h1>
-    <p>没有找到 <code>${escapeHtml(pathname)}</code> 对应的 XMusic 页面。如果你是在配置播放器，请使用 Emby 客户端连接服务地址。</p>
+    <p>没有找到 <code>${escapeHtml(pathname)}</code> 对应的 XMusic 页面。如果你是在配置播放器，请在 Emby 或 Subsonic 客户端填写服务器根地址。</p>
     <a href="/">返回 XMusic 首页</a>
   </main>
 </body>

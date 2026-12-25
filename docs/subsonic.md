@@ -1,4 +1,4 @@
-# OpenSubsonic and TrackFerry
+# OpenSubsonic for TrackFerry and ampcast
 
 Use the **Subsonic** server type and copy the three connection fields from the XMusic dashboard. Both Emby and Subsonic use the same server root, XMusic username and player password. Changing the player password affects both. The web login password remains separate.
 
@@ -17,20 +17,34 @@ TrackFerry appends `/rest/<method>.view` and sends `v=1.16.1`, `c=TrackFerry` an
 
 For each request send `u`, a fresh random `s` and `t = hex(MD5(UTF-8(playerPassword + s)))`. This is the Subsonic wire protocol. XMusic checks the digest against the existing encrypted player password and stores no Subsonic keys. Older clients may send `p` as plain text or `enc:` followed by UTF-8 bytes encoded as hex. Both forms expose the password to anyone who can read the URL. Tokens can also be replayed. Use TLS, avoid sharing stream links, and redact query strings in proxy logs. A username alone cannot authenticate.
 
+See [protocol adapters](protocol-adapters.md) for the shared library, credential boundaries and migration checks. Clients that require the Navidrome native API need separate compatibility testing.
+
 ## API coverage
 
 | Area | Methods | Behavior |
 | --- | --- | --- |
 | Connection | `ping`, `getLicense`, `getOpenSubsonicExtensions`, `getMusicFolders`, `getUser` | Advertises form POST and song lyrics |
-| Library | `getScanStatus`, `startScan`, `search3` | Rechecks files registered by the archive pipeline synchronously. Missing files and duplicate qualities do not inflate the count. |
+| Library | `getScanStatus`, `startScan`, `search3` | Includes local files and the signed-in user’s indexed WebDAV archives. Missing files and duplicate qualities do not inflate the count. |
 | Browse | `getSong`, `getAlbum`, `getArtist`, `getArtists`, `getAlbumList2`, `getRandomSongs` | Artist and album views group known tracks. Virtual results reflect discovered QQ tracks. |
-| Playlists | `getPlaylists`, `getPlaylist`, `createPlaylist`, `updatePlaylist`, `deletePlaylist` | Private local lists support ordered edits. QQ lists are read-only. |
-| Personal | `getStarred2`, `star`, `unstar`, `scrobble` | Song, album and artist favorites and submitted plays use the current user's XMusic records. |
-| Media | `stream`, `download`, `getCoverArt`, `getLyrics`, `getLyricsBySongId` | Shares Emby song IDs, cover and lyric lookup, and virtual playback. |
+| Folders and filters | `getIndexes`, `getMusicDirectory`, `getGenres`, `getSongsByGenre` | Folders group artists, albums and tracks. Genre and decade filters depend on available tags. |
+| Artist and album details | `getArtistInfo2`, `getAlbumInfo`, `getAlbumInfo2`, `getTopSongs`, `getSimilarSongs2` | Top tracks use account play counts. Artist radio uses known tracks by the artist and collaborators. Album notes and artist biographies are unavailable. |
+| Playlists | `getPlaylists`, `getPlaylist`, `createPlaylist`, `updatePlaylist`, `deletePlaylist` | Private lists support names, comments and ordered edits. Emby can browse the same lists read-only. QQ lists and recommendations are read-only. |
+| Personal | `getStarred2`, `star`, `unstar`, `setRating`, `scrobble` | Song, album and artist favorites and submitted plays use the current user's XMusic records. |
+| Media | `stream`, `download`, `getCoverArt`, `getLyrics`, `getLyricsBySongId` | Uses stable XMusic song IDs, shared artwork and lyrics, and virtual playback. |
+
+## ampcast 0.9.31
+
+The Subsonic client uses `/rest/<method>` and JSON. Its first salted login requests version 1.13.0 and reads the negotiated API version from `ping`. The contract tests use synthetic tracks and mock QQ responses. See the [embedded player guide](ampcast.md) for login, switching accounts and the Emby fallback.
+
+With active QQ authorization, `getPlaylists` includes 每日推荐 (`qq_daily`) and 猜你喜欢 (`qq_guess`). Opening a list loads up to 30 tracks. The detail response supplies the actual count. QQ lists have a separate owner so ampcast keeps editing controls on private lists only. Writes to QQ lists return error 50. Private lists stay private even if a client requests public access. Public links via `createShare` are disabled. `getVideos` and `getInternetRadioStations` return empty collections.
+
+`getStarred2` overlays local changes on QQ favorites. The server remembers QQ-only stars for up to five minutes in the current process after that request. Local changes take precedence during QQ retries. Song, album and artist ratings accept 1–5 and clear with 0.
+
+`scrobble` with `submission=false` reports progress only. Send a millisecond timestamp per song when submitting plays. Repeating a timestamp for the same account and song leaves the play count unchanged. Recent and frequent albums include submitted virtual tracks. After the local transaction commits, XMusic attempts a QQ history update for each new play with active authorization and a numeric QQ song ID. A failed update leaves the local play intact.
 
 ## Sync and playback checks
 
 1. Check `ping` for `status=ok`, `type=XMusic` and `openSubsonic=true`. Error 40 means the credentials failed.
 2. Call `search3` with an empty query, `artistCount=0`, `albumCount=0` and a positive `songCount`. Advance `songOffset` by the returned page length. A count of zero suppresses that section. Each section supports up to 1,000 entries per page. A nonempty query adds live QQ results, deduplicated by song ID, with up to ten 50-song QQ pages per request.
 3. Use the returned song ID for playback. Local originals support HEAD and byte ranges (206). `download` and `format=raw` select the original. `format=mp3` uses a suitable local MP3 or starts a sequential FFmpeg stream at the requested bit rate (32–320 kbps). Live conversion has no fixed byte offsets.
-4. Uncached tracks use the existing Emby resolver. MP3 requests prefer 128 or 320 kbps based on `maxBitRate`. Source availability determines the final quality. A 302 hands playback to the media server. Encrypted tracks use sequential server-side decryption. HEAD alone does not establish that a virtual track resolves. Test a GET and check the redirect or audio response.
+4. After local cache eviction, indexed WebDAV tracks support HEAD and Range through XMusic. Other tracks use the shared QQ resolver. MP3 requests prefer 128 or 320 kbps based on `maxBitRate`. Source availability determines the final quality. A 302 hands playback to the media server. Encrypted tracks use sequential server-side decryption. HEAD alone does not establish that a virtual track resolves. Test a GET and check the redirect or audio response.

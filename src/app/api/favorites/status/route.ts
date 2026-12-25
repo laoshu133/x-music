@@ -1,8 +1,7 @@
 import { NextResponse } from 'next/server'
-import { getFavoriteStatus } from '@/lib/db/favorites'
+import { getFavoriteStatus, getFavoriteSummary, listLocalFavorites, setLocalFavoriteSynced } from '@/lib/db/favorites'
 import { getCurrentAccount } from '@/lib/session'
 import { getQQFavoriteSongs, qqMusicErrorResponse } from '@/lib/qq'
-import { getEmbyFavoriteCount, syncEmbyFavoritesFromQQFavorites } from '@/lib/emby/favorites'
 import type { MusicInfo, OnlineSource } from '@/lib/types'
 
 export const runtime = 'nodejs'
@@ -34,11 +33,10 @@ export async function GET(request: Request) {
       page: 1,
       limit: getPositiveInt(searchParams.get('limit'), 50, 100),
     })
-    const embyTotal = await getEmbyFavoriteCount({ account })
 
     return NextResponse.json({
       qqTotal: qq.total,
-      embyTotal,
+      localTotal: getFavoriteSummary(account.userId).favoriteCount,
     })
   } catch (error) {
     return qqMusicErrorResponse(error)
@@ -58,20 +56,15 @@ export async function POST(request: Request) {
       cookie: account.qqCookie,
       limit: getPositiveInt(url.searchParams.get('limit'), 5000, 5000),
     })
-    const embySync = await syncEmbyFavoritesFromQQFavorites({
-      account,
-      qqFavorites: qq.list,
-      limit: getPositiveInt(url.searchParams.get('syncLimit'), 5000, 5000),
-    })
-
-    return NextResponse.json({
-      qqTotal: qq.total,
-      embyTotal: embySync.afterEmbyTotal,
-      changed: embySync.synced,
-      skipped: embySync.skipped,
-      failed: embySync.failed,
-      sync: embySync,
-    })
+    const existing = new Set(listLocalFavorites(account.userId).map(item => item.songmid))
+    let changed = 0
+    for (const song of qq.list) {
+      if (existing.has(song.songmid)) continue
+      setLocalFavoriteSynced(song, true, account.userId)
+      existing.add(song.songmid)
+      changed++
+    }
+    return NextResponse.json({ qqTotal: qq.total, localTotal: getFavoriteSummary(account.userId).favoriteCount, changed })
   } catch (error) {
     return qqMusicErrorResponse(error)
   }

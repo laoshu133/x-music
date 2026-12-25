@@ -1,13 +1,11 @@
+import { getPrivatePlaylist } from '@/lib/core/playlists'
+import { resolveSongVirtualId, loadOrFetchVirtualSong } from '@/lib/core/track-mapping'
 import { isRecentlyUnplayableSong } from '@/lib/music-url/unplayable'
 import { getQQPlaylistDetail, getQQUserPlaylists } from '@/lib/qq'
 import type { MusicInfo, QQPlaylistInfo } from '@/lib/types'
 import { logServiceEvent } from '@/lib/request-log'
 import { decodeVirtualId, type VirtualId } from '../virtual-ids'
-import { loadVirtualAlbumSongs, loadVirtualPlaylist, rememberVirtualPlaylist, rememberVirtualSong } from '../virtual-store'
-import { getRemoteMapping, upsertRemoteMapping } from '@/lib/db/remote-mappings'
-import { searchEmbyPlaylistByName } from '../upstream-api'
-import { proxyToUpstreamEmby } from '../upstream-proxy'
-import { hasUpstreamEmbyConfigured } from '../auth'
+import { loadVirtualAlbumSongs, rememberVirtualPlaylist, rememberVirtualSong } from '../virtual-store'
 import { extractPlaylistId } from '../local-route-patterns'
 import { QQ_PLAYLIST_PAGE_SIZE, QQ_RECOMMENDATION_PAGE_LIMIT } from './constants'
 import {
@@ -34,18 +32,6 @@ export async function handlePlaylistItemsRequest(request: Request, embyPath: str
 
   const decoded = decodeVirtualId(playlistId)
   if (!decoded) return undefined
-  const account = authorizedLocalAccount(request)
-
-  if (decoded.kind === 'qq-playlist') {
-    const playlist = loadVirtualPlaylist(decoded.id)
-    const mapped = getRemoteMapping({ userId: account?.userId, localType: 'playlist', localKey: `qq:${decoded.id}`, remote: 'emby' })?.remoteId
-      ?? (playlist ? await searchEmbyPlaylistByName(playlist.name, { account }).catch(() => undefined) : undefined)
-    if (mapped) {
-      upsertRemoteMapping({ userId: account?.userId, localType: 'playlist', localKey: `qq:${decoded.id}`, remote: 'emby', remoteId: mapped, raw: playlist })
-      if (hasUpstreamEmbyConfigured(account)) return proxyToUpstreamEmby(request, `/Playlists/${encodeURIComponent(mapped)}/Items`)
-    }
-  }
-
   return handleVirtualPlaylistItemsRequest(request, decoded, playlistId)
 }
 
@@ -64,6 +50,21 @@ export async function handleVirtualPlaylistItemsRequest(request: Request, decode
   let songs: MusicInfo[] = []
   let total: number | undefined
   let alreadyPaged = false
+  if (decoded.kind === 'private-playlist') {
+    const account = authorizedLocalAccount(request)
+    const playlist = account && getPrivatePlaylist(account.userId, decoded.id)
+    if (!playlist) return Response.json({ error: 'Playlist not found' }, { status: 404 })
+    const search = url.searchParams.get('SearchTerm') ?? url.searchParams.get('searchTerm')
+    const ids = search ? playlist.songIds : playlist.songIds.slice(page.startIndex, desiredCount)
+    const entries = []
+    for (const id of ids) {
+      const key = await resolveSongVirtualId(id, account)
+      if (!key) continue
+      const stored = await loadOrFetchVirtualSong(key.songmid, key.playlistId)
+      if (stored && matchesSongSearch(stored.song, search)) entries.push(songToEmbyItem(stored.song, undefined, false, account))
+    }
+    return search ? pagedItemsResponse(entries, page) : Response.json({ Items: entries, TotalRecordCount: playlist.songIds.length })
+  }
   if (decoded.kind === 'qq-playlist') {
     const result = await getQQPlaylistSongsWindow(decoded.id, desiredCount)
     songs = result.items

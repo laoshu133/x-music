@@ -1,4 +1,5 @@
-import { getQQDailyRecommendations, getQQRecommendations, getQQRecommendationsForAccount } from '@/lib/qq'
+import { recommendationSongs } from '@/lib/core/recommendations'
+import { getQQDailyRecommendations, getQQRecommendations } from '@/lib/qq'
 import type { MusicInfo, QQPlaylistInfo } from '@/lib/types'
 import { logServiceEvent } from '@/lib/request-log'
 import { decodeVirtualId } from '../virtual-ids'
@@ -109,11 +110,11 @@ async function loadQQRecommendationSongs(
 ): Promise<MusicInfo[]> {
   if (limit <= 0) return []
   const account = authorizedLocalAccount(request)
-  const result = account
-    ? await getQQRecommendationsForAccount(account, { limit })
-    : await getQQRecommendations({ cookie: qqCookieForRequest(request), limit })
+  const songs = account
+    ? await recommendationSongs(account, 'guess', limit)
+    : (await getQQRecommendations({ cookie: qqCookieForRequest(request), limit })).list
   const existing = new Set(existingSongs.map(song => `${song.source}:${song.songmid}`))
-  const additions = result.list.filter(song => !existing.has(`${song.source}:${song.songmid}`))
+  const additions = songs.filter(song => !existing.has(`${song.source}:${song.songmid}`))
   return additions.slice(0, limit)
 }
 
@@ -170,43 +171,4 @@ function recommendationItemKey(item: any): string {
 export function isPinnedRecommendationPlaylistItem(item: { Id?: string }): boolean {
   const decoded = decodeVirtualId(item.Id ?? '')
   return decoded?.kind === 'qq-daily' || decoded?.kind === 'qq-guess'
-}
-
-export function upstreamPageAfterPinnedItems(page: PageParams, pinnedCount: number): PageParams {
-  const pinnedItemsOnPage = Math.max(pinnedCount - page.startIndex, 0)
-  return {
-    startIndex: Math.max(page.startIndex - pinnedCount, 0),
-    limit: page.limit === undefined ? undefined : Math.max(page.limit - pinnedItemsOnPage, 0),
-  }
-}
-
-export function pagedItemsResponseWithPinnedRecommendations(
-  upstream: { Items?: any[]; TotalRecordCount?: number } | undefined,
-  page: PageParams,
-  type: PinnedRecommendationItemType,
-): Response {
-  const pinned = pinnedRecommendationItems(type)
-  const pinnedKeys = new Set(pinned.map(recommendationItemKey))
-  const upstreamItems = (upstream?.Items ?? [])
-    .filter(item => !pinnedKeys.has(recommendationItemKey(item)) && !isPinnedRecommendationPlaylistItem(item))
-  const upstreamTotal = Number.isFinite(upstream?.TotalRecordCount)
-    ? Math.max(upstream?.TotalRecordCount ?? 0, upstreamItems.length)
-    : upstreamItems.length
-  const total = upstreamTotal + pinned.length
-  const desiredCount = page.limit ?? total
-  const items: any[] = []
-
-  if (page.startIndex < pinned.length) {
-    items.push(...pinned.slice(page.startIndex, Math.min(pinned.length, page.startIndex + desiredCount)))
-  }
-
-  const remaining = Math.max(desiredCount - items.length, 0)
-  if (remaining > 0) {
-    items.push(...upstreamItems.slice(0, remaining))
-  }
-
-  return Response.json({
-    Items: items,
-    TotalRecordCount: total,
-  })
 }

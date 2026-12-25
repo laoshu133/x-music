@@ -7,9 +7,8 @@ import { logServiceEvent } from '@/lib/request-log'
 import type { MusicInfo } from '@/lib/types'
 import path from 'node:path'
 import fs from 'node:fs'
-import { embyConfigForAccount } from './config'
 
-export interface SyncEmbyTrackJobPayload {
+export interface SyncWebdavTrackJobPayload {
   source: 'tx'
   songmid: string
   playlistId?: string
@@ -22,7 +21,7 @@ export function requestUserTrackSync(userId: string, trackId: number, reason: st
     db.prepare('DELETE FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').run(userId, trackId)
     return false
   }
-  if (hasActiveEmbySyncJob(userId, trackId)) {
+  if (hasActiveWebdavSyncJob(userId, trackId)) {
     db.prepare('DELETE FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').run(userId, trackId)
     return true
   }
@@ -34,36 +33,32 @@ export function requestUserTrackSync(userId: string, trackId: number, reason: st
   return true
 }
 
-export function enqueueEmbyTrackSync(userId: string, input: SyncEmbyTrackJobPayload): boolean {
+export function enqueueWebdavTrackSync(userId: string, input: SyncWebdavTrackJobPayload): boolean {
   if (!hasSourceWebdav(userId)) return false
   const existing = db.prepare(`
     SELECT id FROM jobs
-    WHERE type = 'sync_emby_track' AND user_id = @userId
+    WHERE type = 'sync_webdav_track' AND user_id = @userId
       AND status IN ('queued', 'running')
       AND json_extract(payload_json, '$.source') = @source
       AND json_extract(payload_json, '$.songmid') = @songmid
     LIMIT 1
   `).get({ userId, source: input.source, songmid: input.songmid }) as { id: number } | undefined
   if (existing) return true
-  createJob({ type: 'sync_emby_track', userId, payload: input })
+  createJob({ type: 'sync_webdav_track', userId, payload: input })
   return true
 }
 
-export function enqueuePendingEmbyTrackSyncs(musicInfo: MusicInfo): void {
+export function enqueuePendingWebdavTrackSyncs(musicInfo: MusicInfo): void {
   const track = db.prepare('SELECT id FROM tracks WHERE source = ? AND songmid = ?').get(musicInfo.source, musicInfo.songmid) as { id: number } | undefined
   if (!track) return
   const requests = db.prepare(`SELECT user_id FROM user_track_sync_requests WHERE track_id = ? AND status = 'pending'`).all(track.id) as Array<{ user_id: string }>
   for (const request of requests) {
-    const queued = enqueueEmbyTrackSync(request.user_id, { source: 'tx', songmid: musicInfo.songmid, musicInfo })
-    if (queued) {
-      db.prepare('DELETE FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').run(request.user_id, track.id)
-    } else {
-      db.prepare('DELETE FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').run(request.user_id, track.id)
-    }
+    enqueueWebdavTrackSync(request.user_id, { source: 'tx', songmid: musicInfo.songmid, musicInfo })
+    deleteSyncRequest(request.user_id, track.id)
   }
 }
 
-export interface EmbySyncReconcileResult {
+export interface WebdavSyncReconcileResult {
   total: number
   enqueued: number
   linkedActive: number
@@ -71,7 +66,7 @@ export interface EmbySyncReconcileResult {
   droppedNoCache: number
 }
 
-export interface FailedEmbySyncReplayResult {
+export interface FailedWebdavSyncReplayResult {
   failedCombinations: number
   eligible: number
   enqueued: number
@@ -81,10 +76,10 @@ export interface FailedEmbySyncReplayResult {
   skippedInvalidPayload: number
 }
 
-export function reconcilePendingEmbyTrackSyncs(options: {
+export function reconcilePendingWebdavTrackSyncs(options: {
   userId?: string
   dryRun?: boolean
-} = {}): EmbySyncReconcileResult {
+} = {}): WebdavSyncReconcileResult {
   const rows = db.prepare(`
     SELECT
       r.user_id AS userId,
@@ -119,7 +114,7 @@ export function reconcilePendingEmbyTrackSyncs(options: {
     imageUrl: string | null
     rawJson: string | null
   }>
-  const result: EmbySyncReconcileResult = {
+  const result: WebdavSyncReconcileResult = {
     total: rows.length,
     enqueued: 0,
     linkedActive: 0,
@@ -129,13 +124,13 @@ export function reconcilePendingEmbyTrackSyncs(options: {
 
   for (const row of rows) {
     const account = getAccountByUserId(row.userId)
-    if (!account || !embyConfigForAccount(account).sourceWebdavDsn) {
+    if (!account || !account.webdavDsn) {
       result.droppedNoWebdav += 1
       if (!options.dryRun) deleteSyncRequest(row.userId, row.trackId)
       continue
     }
 
-    if (hasActiveEmbySyncJob(row.userId, row.trackId)) {
+    if (hasActiveWebdavSyncJob(row.userId, row.trackId)) {
       result.linkedActive += 1
       if (!options.dryRun) deleteSyncRequest(row.userId, row.trackId)
       continue
@@ -152,7 +147,7 @@ export function reconcilePendingEmbyTrackSyncs(options: {
       continue
     }
     const musicInfo = rowToMusicInfo(row)
-    if (enqueueEmbyTrackSync(row.userId, {
+    if (enqueueWebdavTrackSync(row.userId, {
       source: row.source,
       songmid: row.songmid,
       musicInfo,
@@ -163,16 +158,16 @@ export function reconcilePendingEmbyTrackSyncs(options: {
   }
 
   if (!options.dryRun && result.total > 0) {
-    logServiceEvent('emby_sync_requests_reconciled', { ...result })
+    logServiceEvent('webdav_sync_requests_reconciled', { ...result })
   }
   return result
 }
 
-export function replayFailedEmbyTrackSyncs(options: {
+export function replayFailedWebdavTrackSyncs(options: {
   userId?: string
   dryRun?: boolean
   limit?: number
-} = {}): FailedEmbySyncReplayResult {
+} = {}): FailedWebdavSyncReplayResult {
   const dryRun = options.dryRun ?? true
   const limit = Math.max(1, Math.trunc(options.limit ?? 25))
   const rows = db.prepare(`
@@ -184,7 +179,7 @@ export function replayFailedEmbyTrackSyncs(options: {
           ORDER BY j.id DESC
         ) AS rank
       FROM jobs j
-      WHERE j.type = 'sync_emby_track'
+      WHERE j.type = 'sync_webdav_track'
         AND j.user_id IS NOT NULL
         AND (@userId IS NULL OR j.user_id = @userId)
     )
@@ -197,7 +192,7 @@ export function replayFailedEmbyTrackSyncs(options: {
     userId: string
     payloadJson: string
   }>
-  const result: FailedEmbySyncReplayResult = {
+  const result: FailedWebdavSyncReplayResult = {
     failedCombinations: rows.length,
     eligible: 0,
     enqueued: 0,
@@ -215,7 +210,7 @@ export function replayFailedEmbyTrackSyncs(options: {
       continue
     }
     const account = getAccountByUserId(row.userId)
-    if (!account || !embyConfigForAccount(account).sourceWebdavDsn) {
+    if (!account || !account.webdavDsn) {
       result.skippedNoWebdav += 1
       continue
     }
@@ -238,11 +233,11 @@ export function replayFailedEmbyTrackSyncs(options: {
       result.skippedInvalidPayload += 1
       continue
     }
-    if (hasActiveEmbySyncJob(row.userId, track.id)) {
+    if (hasActiveWebdavSyncJob(row.userId, track.id)) {
       result.skippedActive += 1
       continue
     }
-    if (!hasReadyLocalMediaForWebdav(track.id) && !hasPriorWebdavSync(payload.source, payload.songmid)) {
+    if (!hasReadyLocalMediaForWebdav(track.id) && !hasPriorWebdavSync(row.userId, payload.source, payload.songmid)) {
       result.skippedNoCache += 1
       continue
     }
@@ -250,7 +245,7 @@ export function replayFailedEmbyTrackSyncs(options: {
     result.eligible += 1
     if (dryRun) continue
     const musicInfo = rowToMusicInfo(track)
-    if (enqueueEmbyTrackSync(row.userId, {
+    if (enqueueWebdavTrackSync(row.userId, {
       source: 'tx',
       songmid: track.songmid,
       musicInfo,
@@ -260,16 +255,16 @@ export function replayFailedEmbyTrackSyncs(options: {
   }
 
   if (!dryRun) {
-    logServiceEvent('failed_emby_sync_jobs_replayed', { ...result })
+    logServiceEvent('failed_webdav_sync_jobs_replayed', { ...result })
   }
   return result
 }
 
 function hasSourceWebdav(userId: string): boolean {
-  return Boolean(embyConfigForAccount(getAccountByUserId(userId)).sourceWebdavDsn)
+  return Boolean(getAccountByUserId(userId)?.webdavDsn)
 }
 
-function hasActiveEmbySyncJob(userId: string, trackId: number): boolean {
+function hasActiveWebdavSyncJob(userId: string, trackId: number): boolean {
   const row = db.prepare(`
     SELECT t.songmid
     FROM tracks t
@@ -279,7 +274,7 @@ function hasActiveEmbySyncJob(userId: string, trackId: number): boolean {
   return Boolean(db.prepare(`
     SELECT 1
     FROM jobs
-    WHERE type = 'sync_emby_track'
+    WHERE type = 'sync_webdav_track'
       AND user_id = ?
       AND status IN ('queued', 'running')
       AND json_extract(payload_json, '$.songmid') = ?
@@ -305,15 +300,15 @@ function hasReadyLocalMediaForWebdav(trackId: number): boolean {
   })
 }
 
-function hasPriorWebdavSync(source: 'tx', songmid: string): boolean {
+function hasPriorWebdavSync(userId: string, source: 'tx', songmid: string): boolean {
   return Boolean(db.prepare(`
     SELECT 1
     FROM sync_events
-    WHERE type = 'emby_webdav'
+    WHERE user_id = ? AND type = 'webdav'
       AND json_extract(payload_json, '$.source') = ?
       AND json_extract(payload_json, '$.songmid') = ?
     LIMIT 1
-  `).get(source, songmid))
+  `).get(userId, source, songmid))
 }
 
 function deleteSyncRequest(userId: string, trackId: number): void {
@@ -333,9 +328,9 @@ interface SyncReplayTrackRow {
   rawJson: string | null
 }
 
-function parseFailedSyncPayload(payloadJson: string): Pick<SyncEmbyTrackJobPayload, 'source' | 'songmid'> | undefined {
+function parseFailedSyncPayload(payloadJson: string): Pick<SyncWebdavTrackJobPayload, 'source' | 'songmid'> | undefined {
   try {
-    const payload = JSON.parse(payloadJson) as Partial<SyncEmbyTrackJobPayload>
+    const payload = JSON.parse(payloadJson) as Partial<SyncWebdavTrackJobPayload>
     if (payload.source !== 'tx' || typeof payload.songmid !== 'string' || !payload.songmid.trim()) return undefined
     return { source: 'tx', songmid: payload.songmid }
   } catch {

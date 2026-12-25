@@ -4,7 +4,7 @@ import { encryptSecret } from '@/lib/security'
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed'
 
-export type JobType = 'archive_track' | 'tag_track_file' | 'sync_emby_track' | 'cleanup_resource_cache' | 'cleanup_track_cache' | 'refresh_um_crypto'
+export type JobType = 'archive_track' | 'tag_track_file' | 'sync_webdav_track' | 'cleanup_resource_cache' | 'cleanup_track_cache' | 'refresh_um_crypto'
 
 export interface JobRow<TPayload = unknown> {
   id: number

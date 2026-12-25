@@ -1,4 +1,4 @@
-import { enqueuePendingEmbyTrackSyncs } from '@/lib/emby/sync'
+import { enqueuePendingWebdavTrackSyncs } from '@/lib/webdav/sync'
 import { db } from '@/lib/db'
 import { claimJobById, completeJob, failJob, requeueJob } from '@/lib/jobs'
 import { cleanupInboxFile } from '@/lib/tagging/cleanup'
@@ -62,7 +62,7 @@ export async function processTagTrackFileJobById(jobId: number): Promise<void> {
 
   try {
     await tagTrackFile(job.payload)
-    enqueuePendingEmbyTrackSyncs({
+    enqueuePendingWebdavTrackSyncs({
       source: job.payload.source,
       songmid: job.payload.songmid,
       name: job.payload.title ?? job.payload.songmid,

@@ -4,7 +4,7 @@ import { buildQQLoginState, parseQQAccessTokenExpiresAt, parseQQMusickeyCreatedA
 import { getQQFavoriteSongs } from '@/lib/qq/favorites'
 import { getQQUserProfile } from '@/lib/qq/user'
 import { decryptSecret, encryptSecret } from '@/lib/security'
-import { getUserById, isAdminUser, listUsers, markUserActive, markUserLogin, type UserRole, type UserStatus } from '@/lib/db/users'
+import { getUserById, markUserActive, markUserLogin, type UserRole, type UserStatus } from '@/lib/db/users'
 import type { MusicInfo, MusicQuality } from '@/lib/types'
 
 export interface AccountRecord {
@@ -21,13 +21,9 @@ export interface AccountRecord {
   qqAuthState: 'missing' | 'active' | 'expired'
   qqAuthCheckedAt?: string
   qqAuthError?: string
-  embyUserId?: string
   embyUsername: string
   embyPassword: string
-  embyAccessToken?: string
-  embyDsn?: string
-  embySourceWebdavDsn?: string
-  embyProxyTimeoutMs?: number
+  webdavDsn?: string
   lastLoginAt?: string
   lastLoginIp?: string
   lastActiveAt?: string
@@ -43,7 +39,6 @@ export interface AccountListItem {
   qqUin?: string
   qqNickname?: string
   embyUsername: string
-  embyUserId?: string
   isAdmin: boolean
   playCount: number
   favoriteCount: number
@@ -68,12 +63,8 @@ interface AccountRow {
   auth_state: string | null
   auth_checked_at: string | null
   auth_error: string | null
-  upstream_user_id: string | null
   player_password_encrypted: string
-  upstream_access_token: string | null
-  upstream_dsn: string | null
   source_webdav_dsn: string | null
-  proxy_timeout_ms: number | null
   last_login_at: string | null
   last_login_ip: string | null
   last_active_at: string | null
@@ -100,11 +91,8 @@ export interface AccountDetail {
     encryptedUin?: string
     hasQQMusicKey: boolean
     hasEmbyPassword: boolean
-    hasEmbyAccessToken: boolean
-    embyDsn?: string
     sourceWebdavDsn?: string
-    hasEmbySourceWebdavDsn: boolean
-    embyProxyTimeoutMs?: number
+    hasWebdavDsn: boolean
   }
   qq: ReturnType<typeof summarizeAccountQQ>
   favorites: {
@@ -141,12 +129,8 @@ const accountSelect = `
     q.auth_state,
     q.auth_checked_at,
     q.auth_error,
-    e.upstream_user_id,
     e.player_password_encrypted,
-    e.upstream_access_token,
-    e.upstream_dsn,
-    e.source_webdav_dsn,
-    e.proxy_timeout_ms
+    e.source_webdav_dsn
   FROM users u
   INNER JOIN user_emby_profiles e ON e.user_id = u.id
   LEFT JOIN qq_authorizations q ON q.user_id = u.id
@@ -200,13 +184,8 @@ export function getAccountByQQ(qqUin: string): AccountRecord | undefined {
   return row ? rowToAccount(row) : undefined
 }
 
-export function getAccountByEmbyUsername(username: string): AccountRecord | undefined {
+export function getAccountByPlayerUsername(username: string): AccountRecord | undefined {
   const row = db.prepare(`${accountSelect} WHERE u.username = ? COLLATE NOCASE`).get(username) as AccountRow | undefined
-  return row ? rowToAccount(row) : undefined
-}
-
-export function getAccountByEmbyUserId(embyUserId: string): AccountRecord | undefined {
-  const row = db.prepare(`${accountSelect} WHERE e.upstream_user_id = ?`).get(embyUserId) as AccountRow | undefined
   return row ? rowToAccount(row) : undefined
 }
 
@@ -223,7 +202,6 @@ export function listAccountSummaries(): AccountListItem[] {
     qqUin: account.qqUin || undefined,
     qqNickname: account.qqNickname,
     embyUsername: account.embyUsername,
-    embyUserId: account.embyUserId,
     isAdmin: account.role === 'admin',
     playCount: countAccountRecentPlays(account.userId),
     favoriteCount: countAccountFavorites(account.userId),
@@ -254,11 +232,8 @@ export function getAccountProfile(userId: string): AccountProfile | undefined {
       encryptedUin: account.encryptedUin,
       hasQQMusicKey: Boolean(account.qqmusicKey),
       hasEmbyPassword: Boolean(account.embyPassword),
-      hasEmbyAccessToken: Boolean(account.embyAccessToken),
-      embyDsn: account.embyDsn,
-      sourceWebdavDsn: account.embySourceWebdavDsn,
-      hasEmbySourceWebdavDsn: Boolean(account.embySourceWebdavDsn),
-      embyProxyTimeoutMs: account.embyProxyTimeoutMs,
+      sourceWebdavDsn: account.webdavDsn ? maskedWebdavUrl(account.webdavDsn) : undefined,
+      hasWebdavDsn: Boolean(account.webdavDsn),
     },
     qq: summarizeAccountQQ(account),
   }
@@ -346,16 +321,6 @@ export function updateAccountQQCookie(userId: string, cookieText: string): Accou
   return getAccountByUserId(userId)
 }
 
-export function updateAccountEmbyAuth(input: { userId: string; embyUserId?: string; embyAccessToken?: string }): void {
-  db.prepare(`
-    UPDATE user_emby_profiles
-    SET upstream_user_id = COALESCE(@embyUserId, upstream_user_id),
-        upstream_access_token = COALESCE(@embyAccessToken, upstream_access_token),
-        updated_at = CURRENT_TIMESTAMP
-    WHERE user_id = @userId
-  `).run({ userId: input.userId, embyUserId: input.embyUserId ?? null, embyAccessToken: input.embyAccessToken ?? null })
-}
-
 export function updateAccountEmbyPassword(userId: string, password: string): AccountRecord | undefined {
   const normalized = password.trim()
   if (normalized) db.prepare('UPDATE user_emby_profiles SET player_password_encrypted = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?').run(encryptSecret(normalized), userId)
@@ -364,7 +329,7 @@ export function updateAccountEmbyPassword(userId: string, password: string): Acc
 
 export function updateAccountEmbyConfig(
   userId: string,
-  input: { password?: string; dsn?: string | null; sourceWebdavDsn?: string | null; proxyTimeoutMs?: number | null },
+  input: { password?: string; sourceWebdavDsn?: string | null },
 ): AccountRecord | undefined {
   const current = getAccountByUserId(userId)
   if (!current) return undefined
@@ -372,17 +337,13 @@ export function updateAccountEmbyConfig(
   db.prepare(`
     UPDATE user_emby_profiles
     SET player_password_encrypted = @password,
-        upstream_dsn = @dsn,
         source_webdav_dsn = @sourceWebdavDsn,
-        proxy_timeout_ms = @proxyTimeoutMs,
         updated_at = CURRENT_TIMESTAMP
     WHERE user_id = @userId
   `).run({
     userId,
     password: encryptSecret(password),
-    dsn: normalizeOptionalUrl(input.dsn, current.embyDsn),
-    sourceWebdavDsn: normalizeOptionalUrl(input.sourceWebdavDsn, current.embySourceWebdavDsn),
-    proxyTimeoutMs: normalizeProxyTimeout(input.proxyTimeoutMs, current.embyProxyTimeoutMs),
+    sourceWebdavDsn: normalizeOptionalUrl(input.sourceWebdavDsn, current.webdavDsn),
   })
   return getAccountByUserId(userId)
 }
@@ -409,11 +370,7 @@ export function summarizeAccount(account: AccountRecord) {
     emby: account.qqAuthState === 'active' ? {
       username: account.username,
       hasPassword: Boolean(account.embyPassword),
-      userId: account.embyUserId,
-      hasAccessToken: Boolean(account.embyAccessToken),
-      dsn: account.embyDsn,
-      hasSourceWebdavDsn: Boolean(account.embySourceWebdavDsn),
-      proxyTimeoutMs: account.embyProxyTimeoutMs,
+      hasSourceWebdavDsn: Boolean(account.webdavDsn),
     } : undefined,
   }
 }
@@ -447,13 +404,9 @@ function rowToAccount(row: AccountRow): AccountRecord {
     qqAuthState: row.qq_uin ? (row.auth_state === 'expired' ? 'expired' : 'active') : 'missing',
     qqAuthCheckedAt: normalizeOptionalDbDateTime(row.auth_checked_at),
     qqAuthError: row.auth_error ?? undefined,
-    embyUserId: row.upstream_user_id ?? undefined,
     embyUsername: row.username,
     embyPassword: decryptSecret(row.player_password_encrypted),
-    embyAccessToken: row.upstream_access_token ?? undefined,
-    embyDsn: row.upstream_dsn ?? undefined,
-    embySourceWebdavDsn: row.source_webdav_dsn ?? undefined,
-    embyProxyTimeoutMs: row.proxy_timeout_ms ?? undefined,
+    webdavDsn: row.source_webdav_dsn ?? undefined,
     lastLoginAt: normalizeOptionalDbDateTime(row.last_login_at),
     lastLoginIp: row.last_login_ip ?? undefined,
     lastActiveAt: normalizeOptionalDbDateTime(row.last_active_at),
@@ -521,12 +474,6 @@ function normalizeOptionalUrl(value: string | null | undefined, current: string 
   return trimmed.replace(/\/+$/g, '')
 }
 
-function normalizeProxyTimeout(value: number | null | undefined, current: number | undefined): number | null {
-  if (value === undefined) return current ?? null
-  if (value === null) return null
-  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : current ?? null
-}
-
 function normalizePage(value: number): number {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : 1
 }
@@ -538,4 +485,14 @@ function normalizeLimit(value: number): number {
 function parseRawJson(value: string | null): unknown {
   if (!value) return undefined
   try { return JSON.parse(value) } catch { return undefined }
+}
+
+export function maskedWebdavUrl(value: string): string {
+  try {
+    const url = new URL(value)
+    if (url.password) url.password = '********'
+    return url.href
+  } catch {
+    return ''
+  }
 }

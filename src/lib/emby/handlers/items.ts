@@ -1,3 +1,4 @@
+import type { PrivatePlaylist } from '@/lib/core/playlists'
 import type { MusicInfo, MusicQuality, QQPlaylistInfo } from '@/lib/types'
 import { albumVirtualId, encodeVirtualId, genreVirtualId, playlistVirtualId, songVirtualId, type VirtualId } from '../virtual-ids'
 import { loadVirtualAlbumSongs, loadVirtualPlaylist, rememberVirtualAlbumSongs } from '../virtual-store'
@@ -24,7 +25,6 @@ import {
   normalizeText,
   compactRecord,
 } from './shared'
-import { validEmbyTrackMapping } from './track-mapping'
 
 export function virtualContainerToEmbyItem(decoded: VirtualId): any | undefined {
   if (decoded.kind === 'qq-playlist') {
@@ -206,6 +206,16 @@ function readGenreValues(value: unknown): string[] {
   }).map(item => item.trim()).filter(Boolean)
 }
 
+export function privatePlaylistItem(playlist: PrivatePlaylist) {
+  return {
+    Id: encodeVirtualId({ kind: 'private-playlist', id: playlist.id }),
+    ServerId: LOCAL_SERVER_ID, Name: playlist.name, Type: 'Playlist', MediaType: 'Audio',
+    IsFolder: true, CanDelete: false, CanEdit: false, DateCreated: playlist.created,
+    DateLastMediaAdded: playlist.changed, RecursiveItemCount: playlist.songIds.length,
+    Overview: playlist.comment ?? undefined,
+  }
+}
+
 export function playlistToEmbyItem(playlist: QQPlaylistInfo) {
   const id = playlist.id === '__daily__'
     ? encodeVirtualId({ kind: 'qq-daily' })
@@ -306,7 +316,7 @@ export function songToEmbyItem(song: MusicInfo, _playlistId?: string, isFavorite
 }
 
 function embyFacingSongItemId(song: MusicInfo, account?: AccountRecord): string {
-  return validEmbyTrackMapping(song, account) ?? songVirtualId(song)
+  return songVirtualId(song)
 }
 
 export function favoriteSongToEmbyItem(song: MusicInfo, index: number, account?: AccountRecord) {

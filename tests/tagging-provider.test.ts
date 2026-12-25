@@ -13,7 +13,7 @@ import type { TagTrackFileJobPayload } from '@/lib/tagging/types'
 import type { MusicInfo } from '@/lib/types'
 import type { IAudioMetadata } from 'music-metadata'
 import { saveQQLoginCookie } from '@/lib/db/qq-session'
-import { requestUserTrackSync } from '@/lib/emby/sync'
+import { requestUserTrackSync } from '@/lib/webdav/sync'
 
 const payload: TagTrackFileJobPayload = {
   trackFileId: 1,
@@ -159,7 +159,7 @@ test('inline tagging drains queued builtin tag jobs', async () => {
   await fs.access(row!.final_path)
 })
 
-test('manual tag job processing preserves XMusic user context for Emby sync', async () => {
+test('manual tag job processing preserves XMusic user context for WebDAV sync', async () => {
   await fs.mkdir(appConfig.inboxDir, { recursive: true })
   const songmid = `TAG_MANUAL_${Date.now()}`
   const rawPath = path.join(appConfig.inboxDir, `manual-${Date.now()}.txt`)
@@ -199,7 +199,7 @@ test('manual tag job processing preserves XMusic user context for Emby sync', as
     const syncJob = db.prepare(`
       SELECT user_id AS userId, payload_json AS payloadJson
       FROM jobs
-      WHERE type = 'sync_emby_track'
+      WHERE type = 'sync_webdav_track'
         AND json_extract(payload_json, '$.songmid') = ?
       LIMIT 1
     `).get(songmid) as { userId: string; payloadJson: string } | undefined

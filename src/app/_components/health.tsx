@@ -20,10 +20,10 @@ export function HealthPanel({
 }) {
   const cacheEntries = Object.entries(health.resourceCache.byType)
   const archiveJob = health.sync.jobs.archive_track ?? emptyJobMetrics()
-  const embySyncJob = health.sync.jobs.sync_emby_track ?? emptyJobMetrics()
+  const webdavSyncJob = health.sync.jobs.sync_webdav_track ?? emptyJobMetrics()
   const tagJob = health.sync.jobs.tag_track_file ?? emptyJobMetrics()
-  const hasJobPressure = archiveJob.failed + embySyncJob.failed + tagJob.failed > 0
-  const hasQueuedJobs = archiveJob.queued + embySyncJob.queued + tagJob.queued > 0
+  const hasJobPressure = archiveJob.failed + webdavSyncJob.failed + tagJob.failed > 0
+  const hasQueuedJobs = archiveJob.queued + webdavSyncJob.queued + tagJob.queued > 0
   const accountLabel = health.account.qqNickname ?? (health.account.qqUin ? `QQ ${health.account.qqUin}` : '未登录')
   const pipelineTone = hasJobPressure ? 'bad' : hasQueuedJobs ? 'warn' : 'ok'
   return (
@@ -34,7 +34,7 @@ export function HealthPanel({
           <p>更新于 {formatDateTime(health.checkedAt)}</p>
         </div>
         <div className="toolbar">
-          {!health.account.embyConfigured || !health.account.webdavConfigured || health.account.qqAuthState !== 'active'
+          {!health.account.webdavConfigured || health.account.qqAuthState !== 'active'
             ? <button className="secondary-button compact-button" onClick={onOpenConfig}><Settings size={15} />配置</button>
             : null}
           {isAdmin && hasJobPressure ? <button className="secondary-button compact-button" onClick={onOpenJobs}><Workflow size={15} />任务</button> : null}
@@ -44,8 +44,8 @@ export function HealthPanel({
       <section className="metric-grid">
         <MetricCard icon={UserRound} label="QQ 授权" value={qqAuthLabel(health.account.qqAuthState)} detail={accountLabel} tone={health.account.qqAuthState === 'active' ? 'ok' : 'bad'} />
         <MetricCard icon={KeyRound} label="音源" value={health.config.missing.length ? '未配置' : '可用'} detail={health.config.missing.length ? '请检查设置' : undefined} tone={health.config.missing.length ? 'bad' : 'ok'} />
-        <MetricCard icon={MonitorPlay} label="Emby" value={health.account.embyConfigured ? '已连接' : '未连接'} detail={health.account.webdavConfigured ? '存储已连接' : undefined} tone={health.account.embyConfigured ? health.account.webdavConfigured ? 'ok' : 'warn' : 'warn'} />
-        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${archiveJob.queued + embySyncJob.queued + tagJob.queued} 等待 · ${archiveJob.failed + embySyncJob.failed + tagJob.failed} 失败`} tone={pipelineTone} />
+        <MetricCard icon={MonitorPlay} label="WebDAV 存储" value={health.account.webdavConfigured ? '已配置' : '未配置'} detail="Emby / Subsonic" tone={health.account.webdavConfigured ? 'ok' : 'warn'} />
+        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${archiveJob.queued + webdavSyncJob.queued + tagJob.queued} 等待 · ${archiveJob.failed + webdavSyncJob.failed + tagJob.failed} 失败`} tone={pipelineTone} />
       </section>
 
       <section className="ops-grid">
@@ -66,12 +66,8 @@ export function HealthPanel({
               <strong>{health.account.embyGatewayUsername ?? '-'}</strong>
             </div>
             <div>
-              <span>Emby</span>
-              <strong>{health.account.embyConfigured ? '已连接' : '未连接'}</strong>
-            </div>
-            <div>
               <span>WebDAV</span>
-              <strong>{health.account.webdavConfigured ? '已连接' : '未连接'}</strong>
+              <strong>{health.account.webdavConfigured ? '已配置' : '未配置'}</strong>
             </div>
           </div>
         </article>
@@ -83,7 +79,7 @@ export function HealthPanel({
           </div>
           <div className="status-table">
             <JobMetricRow label="歌曲归档" metrics={archiveJob} />
-            <JobMetricRow label="Emby 同步" metrics={embySyncJob} />
+            <JobMetricRow label="WebDAV 归档" metrics={webdavSyncJob} />
             <JobMetricRow label="标签整理" metrics={tagJob} />
             <div>
               <span>近 7 天上传</span>
@@ -117,8 +113,8 @@ export function HealthPanel({
               <strong>{favoriteStatus.data?.qqTotal ?? '-'}</strong>
             </div>
             <div>
-              <span>Emby 收藏</span>
-              <strong>{health.account.embyConfigured ? favoriteStatus.data?.embyTotal ?? '-' : '不适用'}</strong>
+              <span>本地收藏</span>
+              <strong>{favoriteStatus.data?.localTotal ?? '-'}</strong>
             </div>
             <div>
               <span>等待同步</span>

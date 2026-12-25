@@ -1,7 +1,7 @@
 
 export function jobTypeLabel(type: string): string {
   if (type === 'archive_track') return '歌曲归档'
-  if (type === 'sync_emby_track') return 'Emby 同步'
+  if (type === 'sync_webdav_track') return 'WebDAV 归档'
   if (type === 'tag_track_file') return '标签整理'
   return type
 }

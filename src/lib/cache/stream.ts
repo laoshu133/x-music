@@ -6,7 +6,7 @@ import { Readable } from 'node:stream'
 import { appConfig } from '@/lib/config'
 import { enqueueTagJob, fileExtensionFromContentType, isPlayableAudioFileName, upsertTrackFileStatus } from '@/lib/cache/store'
 import { triggerInlineTagging } from '@/lib/tagging/inline'
-import { requestUserTrackSync } from '@/lib/emby/sync'
+import { requestUserTrackSync } from '@/lib/webdav/sync'
 import type { MusicQuality, TrackRecord } from '@/lib/types'
 import { isEncryptedQQAudioFileName } from './decrypt'
 import { createQmc2Decryptor, detectDecryptedAudioExtension } from './um-crypto'
@@ -29,12 +29,12 @@ interface EncryptedTeeResult {
 }
 
 export const streamLocalFile = async (filePath: string, request: Request): Promise<Response> => {
-  const fileStat = await stat(filePath)
+  const fileStat = await stat(/* turbopackIgnore: true */ filePath)
   const range = request.headers.get('range')
   const contentType = contentTypeFromPath(filePath)
 
   if (!range) {
-    return new Response(request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(filePath)) as BodyInit, {
+    return new Response(request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(/* turbopackIgnore: true */ filePath)) as BodyInit, {
       status: 200,
       headers: {
         'content-type': contentType,
@@ -56,7 +56,7 @@ export const streamLocalFile = async (filePath: string, request: Request): Promi
   }
 
   const { start, end } = parsedRange
-  return new Response(request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(filePath, { start, end })) as BodyInit, {
+  return new Response(request.method === 'HEAD' ? null : Readable.toWeb(fs.createReadStream(/* turbopackIgnore: true */ filePath, { start, end })) as BodyInit, {
     status: 206,
     headers: {
       'content-type': contentType,
@@ -128,8 +128,8 @@ export const createUpstreamTeeResponse = async (
     throw new Error(`upstream returned unsupported audio container: ${extension}`)
   }
   const cacheKey = `${track.source}-${safeFilePart(track.songmid)}-${quality}-${Date.now()}`
-  const partPath = path.join(appConfig.stagingDir, `${cacheKey}.part`)
-  const inboxPath = path.join(appConfig.inboxDir, `${cacheKey}${extension}`)
+  const partPath = path.join(/* turbopackIgnore: true */ appConfig.stagingDir, `${cacheKey}.part`)
+  const inboxPath = path.join(/* turbopackIgnore: true */ appConfig.inboxDir, `${cacheKey}${extension}`)
   const shouldCache = !range
 
   if (shouldCache) {
@@ -177,7 +177,7 @@ async function createEncryptedUpstreamResponse({
   userId?: string
 }): Promise<TeeResult> {
   const cacheKey = `${track.source}-${safeFilePart(track.songmid)}-${quality}-${Date.now()}`
-  const partPath = path.join(appConfig.stagingDir, `${cacheKey}.part`)
+  const partPath = path.join(/* turbopackIgnore: true */ appConfig.stagingDir, `${cacheKey}.part`)
   upsertTrackFileStatus(track.id, quality, 'streaming_and_caching', {
     rawPath: partPath,
   })
@@ -225,11 +225,11 @@ async function createPossiblyPlainEncryptedUpstreamResponse({
   userId?: string
 }): Promise<TeeResult> {
   const cacheKey = `${track.source}-${safeFilePart(track.songmid)}-${quality}-${Date.now()}`
-  const partPath = path.join(appConfig.stagingDir, `${cacheKey}.part`)
+  const partPath = path.join(/* turbopackIgnore: true */ appConfig.stagingDir, `${cacheKey}.part`)
   const reader = upstreamBody.getReader()
   const initial = await readInitialPlainChunks(reader)
   const extension = initial.extension ?? fallbackExtension
-  const inboxPath = path.join(appConfig.inboxDir, `${cacheKey}${extension}`)
+  const inboxPath = path.join(/* turbopackIgnore: true */ appConfig.inboxDir, `${cacheKey}${extension}`)
   upsertTrackFileStatus(track.id, quality, 'streaming_and_caching', {
     rawPath: partPath,
   })
@@ -446,7 +446,7 @@ const teeEncryptedUpstreamToClientAndCache = ({
       if (writeFailed) throw writeFailed
 
       const extension = finalExtension ?? '.mp3'
-      const inboxPath = path.join(appConfig.inboxDir, `${cacheKey}${extension}`)
+      const inboxPath = path.join(/* turbopackIgnore: true */ appConfig.inboxDir, `${cacheKey}${extension}`)
       await rename(partPath, inboxPath)
       const completedFile = upsertTrackFileStatus(track.id, quality, librarySync ? 'tagging' : 'cached_raw', {
         rawPath: inboxPath,

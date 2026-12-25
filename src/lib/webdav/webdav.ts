@@ -3,10 +3,9 @@ import path from 'node:path'
 import { appConfig } from '@/lib/config'
 import type { AccountRecord } from '@/lib/db/accounts'
 import type { MusicQuality } from '@/lib/types'
-import { embyConfigForAccount } from './config'
 
 export interface WebdavSyncedMedia {
-  embyPath: string
+  relativePath: string
   uploadedPaths: string[]
 }
 
@@ -16,23 +15,22 @@ export interface WebdavPlaybackCandidate {
 }
 
 export async function existingWebdavSyncedMedia(input: {
-  embyPath: string
+  relativePath: string
   account?: AccountRecord
 }): Promise<WebdavSyncedMedia | undefined> {
-  const settings = embyConfigForAccount(input.account)
-  const dsn = settings.sourceWebdavDsn
+  const dsn = input.account?.webdavDsn
   if (!dsn) return undefined
 
-  const embyPath = input.embyPath.replaceAll('\\', '/').replace(/^\/+/, '')
-  const normalizedPath = path.posix.normalize(embyPath)
+  const relativePath = input.relativePath.replaceAll('\\', '/').replace(/^\/+/, '')
+  const normalizedPath = path.posix.normalize(relativePath)
   if (!normalizedPath || normalizedPath === '.' || normalizedPath.startsWith('../') || path.posix.isAbsolute(normalizedPath)) {
     return undefined
   }
 
   const config = parseWebdavDsn(dsn)
-  if (!(await remoteFileExists(config, normalizedPath, settings.proxyTimeoutMs))) return undefined
+  if (!(await remoteFileExists(config, normalizedPath, 30000))) return undefined
   return {
-    embyPath: normalizedPath,
+    relativePath: normalizedPath,
     uploadedPaths: [],
   }
 }
@@ -49,14 +47,13 @@ interface WebdavConfig {
   authHeader?: string
 }
 
-export async function syncMediaFilesToEmbyWebdav(input: {
+export async function syncMediaFilesToWebdav(input: {
   finalPath: string
   lyricsPath?: string
   coverPath?: string
   account?: AccountRecord
 }): Promise<WebdavSyncedMedia | undefined> {
-  const settings = embyConfigForAccount(input.account)
-  const dsn = settings.sourceWebdavDsn
+  const dsn = input.account?.webdavDsn
   if (!dsn) return undefined
 
   const relativeFinalPath = relativeMusicPath(input.finalPath)
@@ -70,33 +67,32 @@ export async function syncMediaFilesToEmbyWebdav(input: {
   const uploadedPaths: string[] = []
   const createdDirectories = new Set<string>()
 
-  if (await remoteFileExists(config, relativeFinalPath, settings.proxyTimeoutMs)) {
+  if (await remoteFileExists(config, relativeFinalPath, 30000)) {
     return {
-      embyPath: toPosixPath(relativeFinalPath),
+      relativePath: toPosixPath(relativeFinalPath),
       uploadedPaths,
     }
   }
 
   for (const filePath of files) {
     const relativePath = relativeMusicPath(filePath)
-    await ensureRemoteDirectories(config, path.dirname(relativePath), createdDirectories, settings.proxyTimeoutMs)
-    await putFile(config, relativePath, filePath, settings.proxyTimeoutMs)
+    await ensureRemoteDirectories(config, path.dirname(relativePath), createdDirectories, 30000)
+    await putFile(config, relativePath, filePath, 30000)
     uploadedPaths.push(relativePath)
   }
 
   return {
-    embyPath: toPosixPath(relativeFinalPath),
+    relativePath: toPosixPath(relativeFinalPath),
     uploadedPaths,
   }
 }
 
-export async function streamEmbyWebdavMedia(input: {
+export async function streamWebdavMedia(input: {
   candidate: WebdavPlaybackCandidate
   request: Request
   account?: AccountRecord
 }): Promise<Response | undefined> {
-  const settings = embyConfigForAccount(input.account)
-  const dsn = settings.sourceWebdavDsn
+  const dsn = input.account?.webdavDsn
   if (!dsn) return undefined
 
   const config = parseWebdavDsn(dsn)
@@ -108,9 +104,9 @@ export async function streamEmbyWebdavMedia(input: {
   if (range) headers.set('range', range)
 
   const response = await webdavFetch(config, input.candidate.relativePath, {
-    method: 'GET',
+    method: input.request.method === 'HEAD' ? 'HEAD' : 'GET',
     headers,
-  }, settings.proxyTimeoutMs)
+  }, 30000)
   if (response.status === 404) return undefined
   if (!response.ok && response.status !== 206) {
     throw new Error(`WebDAV GET ${input.candidate.relativePath} failed with ${response.status}: ${(await response.text().catch(() => '')).slice(0, 300)}`)
@@ -150,7 +146,7 @@ function relativeMusicPath(filePath: string): string {
   return relativePath
 }
 
-export function relativeEmbyWebdavMusicPath(filePath: string): string | undefined {
+export function relativeWebdavMusicPath(filePath: string): string | undefined {
   const relativePath = path.relative(appConfig.musicDir, filePath)
   if (!relativePath || relativePath.startsWith('..') || path.isAbsolute(relativePath)) return undefined
   return toPosixPath(relativePath)
@@ -211,15 +207,19 @@ async function webdavFetch(config: WebdavConfig, relativePath: string, init: Req
   const url = webdavUrl(config.baseUrl, relativePath)
   const headers = new Headers(init.headers)
   if (config.authHeader && !headers.has('authorization')) headers.set('authorization', config.authHeader)
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), timeoutMs)
   return fetch(url, {
     ...init,
     headers,
     cache: 'no-store',
-    signal: AbortSignal.timeout(timeoutMs),
-  })
+    redirect: 'error',
+    signal: controller.signal,
+  }).finally(() => clearTimeout(timeout))
 }
 
 function webdavUrl(baseUrl: URL, relativePath: string): URL {
+  if (relativePath.split('/').some(part => part === '..' || part === '.')) throw new Error('Invalid WebDAV path')
   const url = new URL(baseUrl.href)
   const basePath = url.pathname.endsWith('/') ? url.pathname.slice(0, -1) : url.pathname
   const encodedRelativePath = toPosixPath(relativePath)

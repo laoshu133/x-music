@@ -1,5 +1,5 @@
 import { getAccountByQQ } from '@/lib/db/accounts'
-import { replayFailedEmbyTrackSyncs } from '@/lib/emby/sync'
+import { replayFailedWebdavTrackSyncs } from '@/lib/webdav/sync'
 
 function optionValue(name: string): string | undefined {
   const index = process.argv.indexOf(name)
@@ -16,6 +16,6 @@ if (qqUin && !userId) {
 } else {
   const parsedLimit = Number(optionValue('--limit') ?? 25)
   const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.trunc(parsedLimit)) : 25
-  const result = replayFailedEmbyTrackSyncs({ userId, dryRun: !apply, limit })
+  const result = replayFailedWebdavTrackSyncs({ userId, dryRun: !apply, limit })
   console.log(JSON.stringify({ dryRun: !apply, limit, ...result }))
 }

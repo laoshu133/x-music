@@ -6,11 +6,10 @@
   "main": "index.js",
   "scripts": {
     "dev": "next dev -p 3004",
-    "build": "next build",
+    "build": "next build && node scripts/check-standalone.mjs",
     "start": "next start -p 8098",
     "worker": "tsx --tsconfig tsconfig.json src/worker/index.ts",
-    "ops:cleanup-emby-duplicate-audio": "tsx scripts/ops/cleanup-emby-duplicate-audio.ts",
-    "ops:replay-failed-emby-syncs": "tsx scripts/ops/replay-failed-emby-syncs.ts",
+    "ops:replay-failed-webdav-syncs": "tsx scripts/ops/replay-failed-webdav-syncs.ts",
     "diagnostics:lx-source": "node --env-file-if-exists=.env scripts/diagnostics/probe-lx-source.mjs",
     "diagnostics:lx-desktop": "node --env-file-if-exists=.env scripts/diagnostics/probe-lx-desktop.mjs",
     "lint": "next lint",

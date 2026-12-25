@@ -1,18 +1,19 @@
 # XMusic
 
-XMusic is a private **Emby + OpenSubsonic music gateway**. Browse local albums and search QQ Music from the same player. Both protocols use one server address and one player password per account.
+XMusic is a private music server with **OpenSubsonic and Emby** endpoints. Browse local albums and search QQ Music from the same player. Both protocols use one server address and one player password per account.
 
 The app is for personal/private deployment. It is not designed as a public multi-user music service.
+
+See the [protocol adapter design and compatibility checklist](docs/protocol-adapters.md) for routing, service boundaries and client verification.
 
 ## Core Features
 
 - [OpenSubsonic / Subsonic 1.16.1](docs/subsonic.md) for TrackFerry, Symfonium, Amperfy, Feishin and DSub. Sync local files, search live QQ results, stream original files or MP3, manage playlists, star songs and scrobble plays.
 - XMusic username/password registration and multi-device sessions. Each user binds an independent QQ Music authorization by QR code, mobile authorization, or pasted y.qq.com Cookie.
-- Emby-compatible music gateway for ampcast and other clients. XMusic exposes authentication, user views, a virtual music library, merged songs/albums/playlists/genres, favorites, most-played and recently-played lists, artwork routes, lyrics/subtitle routes, and QQ virtual audio playback from the service root.
-- Optional merged upstream Emby and QQ Music library views. Real Emby music items are proxied from the configured upstream server, while QQ playlists, albums, recommendations, top lists, favorites, and play history are expanded into virtual Emby-compatible items. Without upstream Emby, the local gateway still supports player login, browsing, and QQ virtual playback.
-- Private local playback cache and archive pipeline. Non-encrypted QQ/LX audio URLs are returned to clients with a 302 redirect. Encrypted QQ audio is cached locally and decrypted as a stream. Playback completion and favorite actions enqueue archive jobs that transfer songs, lyrics, and covers into the local library.
-- Metadata and library organization pipeline. Background workers handle archive downloads, tagging, lyric and cover collection, file organization, Emby-friendly sidecar generation, duplicate cleanup, and optional upstream Emby/WebDAV sync.
-- Optional restricted upstream Emby account binding. When upstream Emby is configured, generated upstream users are limited to the music library, with channel access, remote control, and shared device control disabled.
+- Emby-compatible music gateway for existing clients. XMusic exposes authentication, user views, a virtual music library, merged songs/albums/playlists/genres, favorites, most-played and recently-played lists, artwork routes, lyrics/subtitle routes, and QQ virtual audio playback from the service root.
+- Both protocols expose the local library, the current user’s WebDAV archives and QQ Music search results.
+- Private playback cache. Uncached virtual songs use the QQ/LX resolver. Clients receive a redirect for plain audio or a decrypted stream for encrypted audio.
+- With WebDAV configured, favorites and completed plays can trigger background downloads, tagging and uploads of music, lyrics and covers.
 - SQLite-backed persistence for accounts, tracks, cached files, jobs, play events, favorites, virtual items, remote mappings, and runtime settings.
 - Management UI and APIs for login, connection information, runtime configuration, user administration, job status, health checks, and cache/job visibility.
 
@@ -43,8 +44,8 @@ npm run typecheck
 npm test
 ```
 
-The maintenance commands `npm run ops:cleanup-emby-duplicate-audio` and
-`npm run ops:replay-failed-emby-syncs` preview changes by default. Use
+The maintenance command `npm run ops:replay-failed-webdav-syncs` previews
+failed uploads by default. Pass `-- --apply` to enqueue retries. Use
 `npm run diagnostics:lx-source -- --help` or `npm run diagnostics:lx-desktop -- --help`
 to see the probe options.
 
@@ -58,7 +59,7 @@ docker compose up --build
 Compose starts four services:
 
 - `web`: Next.js UI, APIs, and Emby / Subsonic gateways on port `8098`.
-- `worker`: SQLite job poller for cache, tagging, resource/candidate cleanup, and Emby sync jobs.
+- `worker`: SQLite job poller for cache, tagging, cleanup and WebDAV uploads.
 - `lx-obscura`: isolated Obscura 0.2.9 (`no-render`) sidecar container (`network_mode: none`, `read_only: true`, nonroot) that runs configured LX source scripts, communicating with `web` and `worker` over the shared `/run/lx/runner.sock` Unix socket volume (`lx-runner`). Compose uses the GHCR image by default.
 - `ampcast`: bundled ampcast web player on port `8000`, used by XMusic's same-origin `/@player` proxy.
 
@@ -75,25 +76,25 @@ pass `OBSCURA_VERSION` and the release archive's architecture-specific
 
 XMusic uses the internal player URL `http://ampcast:8000/` by default, so the
 embedded player no longer depends on the public `https://ampcast.app/` service.
-The same-origin `/@player` proxy is available without an XMusic session. The
-`/@player/auto-init` entry applies the current account configuration when a
-session exists, or redirects to the regular player for manual setup otherwise.
+The same-origin `/@player` proxy is available without an XMusic session.
+For signed-in users, `/@player/auto-init` connects ampcast to OpenSubsonic.
+Use `/@player/auto-init?service=emby` with an active QQ authorization to connect over Emby. See [ampcast setup and account switching](docs/ampcast.md). Anonymous visitors
+can configure the regular player manually.
 You can still open the player directly from the host at:
 
 ```text
 http://localhost:8000
 ```
 
-Emby itself is optional and is no longer started by this project. If you want
-to merge or sync with an upstream Emby library, run Emby separately and save
-that server URL in each user's account Emby config. The saved URL must be
-reachable from the XMusic container. Use `host.docker.internal` for a
-host-machine Emby service where supported, or a LAN/reverse-proxy address for
-another machine.
+The standalone output of `npm run build` excludes local environment files and the data directory. Provide runtime settings separately and mount persistent data for both web and worker processes.
 
-For Emby sync jobs, configure the upstream Emby music library or WebDAV target
-so it can see the same final organized music path layout produced under
-XMusic's shared data directory.
+## WebDAV storage
+
+Set a writable directory such as `https://user:password@host/dav/music` in your account settings. URL-encode special characters in credentials. Both web and worker containers need access. WebDAV is the only external storage option.
+
+XMusic indexes its own uploads by account and relative path. Both player protocols can read these files after local cache eviction. Arbitrary files already on the server are not scanned. Keep the same directory layout when moving storage.
+
+Leave the field empty to disable remote storage. Existing files remain in place. The local cache and QQ Music playback still work.
 
 Web and Worker share the application data directory:
 
@@ -135,11 +136,7 @@ are handled directly from the root.
 After registering an XMusic account and binding QQ, use the connection information shown in the UI:
 
 - Username: the canonical XMusic username
-- Password: the separate player password, editable in the account Emby config
-
-Each user can also configure their own upstream Emby server URL, API key,
-WebDAV storage DSN, and proxy timeout in the same account Emby config. These
-values are stored per account, not in `.env`.
+- Password: the separate player password shared with Subsonic, editable in account settings
 
 The exposed virtual music library uses `x-music-music`.
 
@@ -178,13 +175,12 @@ Optional:
 - The worker handles queued jobs using SQLite-backed job rows.
 - QQ Music private APIs are used conservatively and must be treated as unstable.
 - With the Obscura socket configured, script sources go directly to the isolated runner. Direct API sources retain their configured authentication. See [source diagnostics](docs/lx-source-diagnostics.md).
-- Upstream Emby URL, API key, WebDAV DSN, and proxy timeout are per-user settings managed from the UI. Player-facing passwords and random revocable tokens are maintained locally by XMusic.
+- XMusic manages player authentication locally. WebDAV credentials are stored per user and masked in settings responses.
 - `user_id` is the ownership key for sessions, favorites, history, mappings, and user jobs. QQ UIN is retained only in each user's QQ authorization and QQ protocol calls.
 - QQ authorization expiry does not sign the XMusic user out. Personal music and Emby features return `QQ_AUTH_REQUIRED` until that user refreshes authorization.
-- Generated QQ upstream Emby users are intentionally restricted to the music library only when upstream Emby is configured.
 
 ## Current Risks
 
 - Real end-to-end playback and cache reuse depend on a working `LX_MUSIC_SOURCE_SCRIPT`.
-- Emby scan/sync jobs require optional upstream Emby or WebDAV configuration and the upstream server to see the same final music path layout.
+- Archived playback requires access to the configured WebDAV directory. Seeking depends on HTTP Range support.
 - Existing ampcast sessions may keep using legacy IDs until the client refreshes its library view.
