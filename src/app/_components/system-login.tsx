@@ -20,7 +20,7 @@ export function SystemLoginPage({ account, username, password, mode, onUsernameC
     <section className="login-card system-login-card">
       <div className="brand-lockup login-brand">
         <div className="brand-mark"><img src="/public/logo.svg" alt="" /></div>
-        <div><h1>XMusic</h1><span>把音乐装进自己口袋</span></div>
+        <div><h1>XMusic</h1><span>Emby 与 Subsonic 私人音乐网关</span></div>
       </div>
       <div className="login-tabs" role="tablist" aria-label="帐号操作">
         <button type="button" className={mode === 'login' ? 'active' : ''} aria-selected={mode === 'login'} onClick={() => onModeChange('login')}><LogIn size={16} /><span>登录</span></button>

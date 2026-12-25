@@ -1,11 +1,12 @@
 # XMusic
 
-XMusic (code: `x-music`) is a private QQ Music to Emby-compatible gateway. It lets Emby-compatible players, especially ampcast, browse and play QQ Music virtual content, with optional upstream Emby merge and sync.
+XMusic is a private **Emby + OpenSubsonic music gateway**. Browse local albums and search QQ Music from the same player. Both protocols use one server address and one player password per account.
 
 The app is for personal/private deployment. It is not designed as a public multi-user music service.
 
 ## Core Features
 
+- [OpenSubsonic / Subsonic 1.16.1](docs/subsonic.md) for TrackFerry, Symfonium, Amperfy, Feishin and DSub. Sync local files, search live QQ results, stream original files or MP3, manage playlists, star songs and scrobble plays.
 - XMusic username/password registration and multi-device sessions. Each user binds an independent QQ Music authorization by QR code, mobile authorization, or pasted y.qq.com Cookie.
 - Emby-compatible music gateway for ampcast and other clients. XMusic exposes authentication, user views, a virtual music library, merged songs/albums/playlists/genres, favorites, most-played and recently-played lists, artwork routes, lyrics/subtitle routes, and QQ virtual audio playback from the service root.
 - Optional merged upstream Emby and QQ Music library views. Real Emby music items are proxied from the configured upstream server, while QQ playlists, albums, recommendations, top lists, favorites, and play history are expanded into virtual Emby-compatible items. Without upstream Emby, the local gateway still supports player login, browsing, and QQ virtual playback.
@@ -56,9 +57,9 @@ docker compose up --build
 
 Compose starts four services:
 
-- `web`: Next.js UI, APIs, and Emby gateway on port `8098`.
+- `web`: Next.js UI, APIs, and Emby / Subsonic gateways on port `8098`.
 - `worker`: SQLite job poller for cache, tagging, resource/candidate cleanup, and Emby sync jobs.
-- `lx-obscura`: isolated Obscura 0.2.9 (`no-render`) sidecar container (`network_mode: none`, `read_only: true`, nonroot) that runs LX source scripts when the legacy direct endpoint is retired, communicating with `web` and `worker` over the shared `/run/lx/runner.sock` Unix socket volume (`lx-runner`). Compose uses the GHCR image by default.
+- `lx-obscura`: isolated Obscura 0.2.9 (`no-render`) sidecar container (`network_mode: none`, `read_only: true`, nonroot) that runs configured LX source scripts, communicating with `web` and `worker` over the shared `/run/lx/runner.sock` Unix socket volume (`lx-runner`). Compose uses the GHCR image by default.
 - `ampcast`: bundled ampcast web player on port `8000`, used by XMusic's same-origin `/@player` proxy.
 
 To build and use the sidecar locally, run these commands from the project root.
@@ -103,6 +104,15 @@ data/
   inbox/            # completed raw downloads awaiting tagging
   music/            # final tagged music library
 ```
+
+## Subsonic Gateway
+
+1. In the XMusic dashboard copy the server root, username and player password. Use HTTPS for remote access.
+2. Select Subsonic in your client. Enter the root URL, for example `https://music.example.com`. Clients append `/rest` themselves.
+3. Choose token authentication. TrackFerry generates a salt and token from the shared player password. No separate API key is needed.
+4. Sync the library to enumerate local files. Enter a search term to include QQ Music. Keep QQ authorization current for virtual playback.
+
+The Docker image includes FFmpeg for on-demand local MP3 conversion. For native development, install FFmpeg with libmp3lame on PATH. See [protocol coverage and diagnostics](docs/subsonic.md).
 
 ## Emby Gateway
 
@@ -164,10 +174,10 @@ Optional:
 
 ## Architecture Notes
 
-- Next.js serves the UI, API routes, and Emby-compatible gateway.
+- Next.js serves the UI, API routes, and Emby and Subsonic gateways.
 - The worker handles queued jobs using SQLite-backed job rows.
 - QQ Music private APIs are used conservatively and must be treated as unstable.
-- XMusic statically parses LX source settings and sends the configured HTTP requests; when a configured script URL's legacy endpoint returns HTTP 404/410, each process lazily switches to the isolated LX script runner (`lx-obscura` sidecar over UDS in Docker Compose, or Node 24 `--permission` subprocess locally) with same-origin allowlisted HTTP relay and cross-platform candidate matching (expired candidate cache records are pruned by the cleanup worker). See [Local LX source diagnostics](docs/lx-source-diagnostics.md) for architecture details and troubleshooting.
+- With the Obscura socket configured, script sources go directly to the isolated runner. Direct API sources retain their configured authentication. See [source diagnostics](docs/lx-source-diagnostics.md).
 - Upstream Emby URL, API key, WebDAV DSN, and proxy timeout are per-user settings managed from the UI. Player-facing passwords and random revocable tokens are maintained locally by XMusic.
 - `user_id` is the ownership key for sessions, favorites, history, mappings, and user jobs. QQ UIN is retained only in each user's QQ authorization and QQ protocol calls.
 - QQ authorization expiry does not sign the XMusic user out. Personal music and Emby features return `QQ_AUTH_REQUIRED` until that user refreshes authorization.

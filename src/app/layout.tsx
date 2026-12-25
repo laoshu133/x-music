@@ -3,7 +3,7 @@ import './styles.css'
 
 export const metadata: Metadata = {
   title: 'XMusic | 把 QQ 音乐装进自己口袋',
-  description: '把 QQ 音乐收藏、歌单和播放记录带到自己的播放器。',
+  description: '通过 Emby 和 OpenSubsonic 浏览本地曲库、搜索 QQ 音乐并同步收藏。',
   icons: {
     icon: '/favicon.ico',
     shortcut: '/favicon.ico',

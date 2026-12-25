@@ -5,6 +5,10 @@ import { formatDateTime, maskedSecret } from './format'
 import { InfoCard, Status } from './shared'
 
 const playerRecommendations = [
+  { name: 'TrackFerry', platform: 'Subsonic · NAS', href: 'https://github.com/madrays/trackferry' },
+  { name: 'Symfonium', platform: 'Subsonic · Android', href: 'https://symfonium.app/' },
+  { name: 'Amperfy', platform: 'Subsonic · iOS / macOS', href: 'https://github.com/BLeeEZ/amperfy' },
+  { name: 'Feishin', platform: 'Subsonic · Desktop', href: 'https://github.com/jeffvli/feishin' },
   { name: 'ampcast', platform: 'Web / Desktop', href: 'https://ampcast.app/' },
   { name: '箭头音乐', platform: 'iOS / Android', href: 'https://cn.amcfy.com/' },
   { name: '音流', platform: 'iOS / Android / Desktop', href: 'https://music.aqzscn.cn/' },
@@ -82,8 +86,8 @@ export function HomePanel({
     <div className="home-layout">
       <section className="home-banner">
         <div className="home-banner-copy">
-          <h2>把音乐装进自己口袋</h2>
-          <p>连接 QQ 音乐与播放器，同步你的收藏、歌单和播放记录。</p>
+          <h2>一个曲库，连接 Emby 和 Subsonic</h2>
+          <p>在常用播放器里浏览本地曲库，搜索 QQ 音乐，管理自己的歌单和收藏。</p>
         </div>
         <div className="toolbar">
           <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>
@@ -92,14 +96,18 @@ export function HomePanel({
       </section>
       <section className="connect-panel">
         <div className="section-head">
-          <h3>播放器</h3>
+          <h3>连接播放器</h3>
           <button className="secondary-button compact-button" onClick={onOpenConfig}><Settings size={15} />管理</button>
         </div>
         <div className="connection-copy-grid">
-          <InfoCard icon={Link2} title="地址" value={connection.server || '-'} copyValue={connection.server} />
+          <InfoCard icon={Link2} title="Emby / Subsonic 服务器地址" value={connection.server || '-'} copyValue={connection.server} />
           <InfoCard icon={UserRound} title="用户名" value={connection.username || '-'} copyValue={connection.username} />
-          <InfoCard icon={KeyRound} title="密码" value={maskedSecret(connection.password)} copyValue={connection.password} />
+          <InfoCard icon={KeyRound} title="播放器密码" value={maskedSecret(connection.password)} copyValue={connection.password} />
         </div>
+        <p className="protocol-note">
+          在 TrackFerry、Symfonium、Amperfy 或 Feishin 中选择 <strong>Subsonic</strong>，填入上面的根地址、用户名和播放器密码。
+          客户端自动生成盐值令牌，无需添加 /rest。
+        </p>
       </section>
       <section className="connect-panel">
         <div className="section-head">

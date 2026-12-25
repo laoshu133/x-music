@@ -47,10 +47,10 @@ export function ConfigPanel({
   return (
     <div className="config-grid">
       <section>
-        <h3>播放器</h3>
+        <h3>Emby / Subsonic 连接信息</h3>
         <dl className="connection-list">
           <div>
-            <dt>地址</dt>
+            <dt>服务器根地址</dt>
             <dd><span>{connection.server || '-'}</span><CopyButton value={connection.server} label="复制地址" iconOnly /></dd>
           </div>
           <div>
@@ -58,7 +58,7 @@ export function ConfigPanel({
             <dd><span>{connection.username || '-'}</span><CopyButton value={connection.username} label="复制用户名" iconOnly /></dd>
           </div>
           <div>
-            <dt>密码</dt>
+            <dt>共用播放器密码</dt>
             <dd>
               <input
                 type={showPassword ? 'text' : 'password'}
@@ -75,6 +75,7 @@ export function ConfigPanel({
             </dd>
           </div>
         </dl>
+        <p className="protocol-note">Subsonic 1.16.1 支持盐值令牌和密码登录。更改后，请在两种协议的客户端更新密码。</p>
         <Status state={embyConfig} />
       </section>
       <section>

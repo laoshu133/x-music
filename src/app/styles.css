@@ -1280,6 +1280,17 @@ a {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.protocol-note {
+  margin: 14px 0 0;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.protocol-note strong {
+  color: var(--accent-strong);
+}
+
 .player-card {
   display: grid;
   gap: 5px;
