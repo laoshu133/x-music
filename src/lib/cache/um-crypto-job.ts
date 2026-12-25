@@ -15,8 +15,12 @@ export interface RefreshUmCryptoJobPayload {
   scheduledAt: string
 }
 
-export function enqueueRefreshUmCryptoJob(input: { reason: RefreshUmCryptoJobPayload['reason'] }): void {
-  if (input.reason !== 'manual' && db.prepare(`
+export function enqueueRefreshUmCryptoJob(input: { reason: RefreshUmCryptoJobPayload['reason'] }): number | undefined {
+  return db.transaction(() => enqueue(input.reason)).immediate()
+}
+
+function enqueue(reason: RefreshUmCryptoJobPayload['reason']) {
+  if (reason !== 'manual' && db.prepare(`
     SELECT 1 FROM jobs WHERE type='system.dependencies.refresh'
       AND datetime(updated_at) > datetime('now', CASE WHEN error LIKE '%403%' THEN '-3 days' ELSE '-1 day' END)
       AND id=(SELECT MAX(id) FROM jobs WHERE type='system.dependencies.refresh')
@@ -28,15 +32,15 @@ export function enqueueRefreshUmCryptoJob(input: { reason: RefreshUmCryptoJobPay
       AND status IN ('queued', 'running')
     LIMIT 1
   `).get() as { id: number } | undefined
-  if (existing) return
+  if (existing) return existing.id
 
-  createJob<RefreshUmCryptoJobPayload>({
+  return createJob<RefreshUmCryptoJobPayload>({
     type: 'system.dependencies.refresh',
     payload: {
-      reason: input.reason,
+      reason,
       scheduledAt: new Date().toISOString(),
     },
-  })
+  }).id
 }
 
 export async function processOneRefreshUmCryptoJob(maxAttempts: number): Promise<boolean> {

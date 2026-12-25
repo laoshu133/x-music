@@ -48,7 +48,10 @@ test('403 ends scheduled updates immediately, respects cooldown on restart and a
     db.prepare("UPDATE jobs SET updated_at=datetime('now','-48 hours') WHERE id=?").run(job.id)
     enqueueRefreshUmCryptoJob({ reason: 'startup' })
     assert.equal(listJobs({ type: 'system.dependencies.refresh' }).length, 1)
-    enqueueRefreshUmCryptoJob({ reason: 'manual' })
+    const manual = enqueueRefreshUmCryptoJob({ reason: 'manual' })
+    assert.ok(manual)
+    assert.equal(enqueueRefreshUmCryptoJob({ reason: 'manual' }), manual)
+    assert.equal(getJob(manual)?.status, 'queued')
     assert.equal(listJobs({ type: 'system.dependencies.refresh' }).length, 2)
   } finally {
     globalThis.fetch = original
