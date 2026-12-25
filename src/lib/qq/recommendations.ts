@@ -338,6 +338,7 @@ function extractSongs(data: QQRecommendationsResponse): QQSong[] {
 }
 
 export async function getQQRecommendations(input: {
+  deadline?: number
   cookie?: string
   limit?: number
 } = {}): Promise<RecommendationResult> {
@@ -354,7 +355,7 @@ export async function getQQRecommendations(input: {
   let stopReason = 'max-batches'
 
   for (let batch = 0; batch < maxBatches && list.length < limit; batch += 1) {
-    const remainingMs = totalTimeoutMs - (Date.now() - startedAt)
+    const remainingMs = Math.min(startedAt + totalTimeoutMs, input.deadline ?? Infinity) - Date.now()
     if (remainingMs <= 0) {
       if (!list.length) throw recommendationsTimeout(limit, list.length, batches)
       stopReason = 'total-timeout'
@@ -418,7 +419,7 @@ export async function getQQRecommendations(input: {
 
 export async function getQQRecommendationsForAccount(
   account: AccountRecord,
-  input: { limit?: number } = {},
+  input: { limit?: number; deadline?: number } = {},
 ): Promise<RecommendationResult> {
   const recentFailure = qqRadioAuthFailures.get(account.userId)
   if (recentFailure?.cookie === account.qqCookie
@@ -428,7 +429,7 @@ export async function getQQRecommendationsForAccount(
   if (recentFailure) qqRadioAuthFailures.delete(account.userId)
 
   try {
-    const result = await getQQRecommendations({ cookie: account.qqCookie, limit: input.limit })
+    const result = await getQQRecommendations({ cookie: account.qqCookie, limit: input.limit, deadline: input.deadline })
     qqRadioAuthFailures.delete(account.userId)
     return result
   } catch (error) {
@@ -456,6 +457,7 @@ export async function getQQRecommendationsForAccount(
   try {
     const result = await getQQRecommendations({
       cookie: refreshed.account.qqCookie,
+      deadline: input.deadline,
       limit: input.limit,
     })
     qqRadioAuthFailures.delete(account.userId)

@@ -46,7 +46,7 @@ With active QQ authorization, `getPlaylists` includes 每日推荐 (`qq_daily`) 
 
 The XML and JSON list and detail responses include the owner, visibility, duration in seconds, timestamps and song count. QQ dates fall back to the account creation time when unavailable. The detail response returns the full ordered entry list. Its count includes duplicate entries. Album artwork from the first song backs up missing playlist images. Pass the returned coverArt value to getCoverArt with the same account.
 
-QQ snapshots are scoped to the signed-in account and authorization for two minutes. The list checks up to 32 uncached details with four concurrent requests and a three-second preview budget. Cold lists beyond that budget use provider counts until opened. The ampcast adapter loads details on demand. Playlist diagnostics record the method, client category, response format, pagination parameter names, status, count and latency. They omit playlist IDs, credentials and titles.
+QQ snapshots are scoped to the signed-in account and authorization for two minutes. The list checks up to 32 uncached details with four concurrent requests and a three-second preview budget. For 猜你喜欢, slow radio batches stop just before the preview deadline and the list and detail reuse the tracks already collected. Cold lists beyond that budget use provider counts until opened. The ampcast adapter loads details on demand. Playlist diagnostics record the method, client category, response format, pagination parameter names, status, count and latency. They omit playlist IDs, credentials and titles.
 
 ## Sync and playback checks
 

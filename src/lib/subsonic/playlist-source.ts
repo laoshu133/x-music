@@ -48,13 +48,13 @@ function detailKey(key: string, id: string, info?: QQPlaylistInfo) {
   return [key, id, info?.time, info?.total].join(':')
 }
 
-export async function remotePlaylist(account: AccountRecord, id: string) {
+export async function remotePlaylist(account: AccountRecord, id: string, deadline?: number) {
   const key = scope(account)
   const rec = recommendations.find(p => p.id === id)
   const info = rec ? undefined : (await userLists(account)).find(p => 'qq_' + p.id === id)
   if (!rec && !info) throw new ProtocolError(70, 'Playlist not found')
   const value = await cached(details, detailKey(key, id, info), async () => {
-    if (rec) return { songs: await recommendationSongs(account, rec.kind) }
+    if (rec) return { songs: await recommendationSongs(account, rec.kind, 30, deadline) }
     const detail = await getQQPlaylistDetail(info!.id)
     return { songs: detail.list, image: detail.info.img }
   })
@@ -79,7 +79,8 @@ export async function previewPlaylists(account: AccountRecord, qq: QQPlaylistInf
   async function worker() {
     while (next < Math.min(ids.length, 32) && Date.now() < deadline) {
       const id = ids[next++]
-      const value = await remotePlaylist(account, id).catch(() => undefined)
+      // Finish radio batching before the summary deadline so detail sees the same partial set.
+      const value = await remotePlaylist(account, id, deadline - 300).catch(() => undefined)
       if (value) result.set(id, value)
     }
   }

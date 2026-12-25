@@ -437,6 +437,26 @@ test('QQ guess recommendations return collected songs when a later batch times o
   assert.equal(result.list.length, 5)
 })
 
+test('playlist preview deadline stops radio batching without discarding available tracks', async t => {
+  let now = Date.now()
+  t.mock.method(Date, 'now', () => now)
+  let batches = 0
+  globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body))
+    if (body.req?.module === 'music.getSession.session') return qqRadioSessionResponse()
+    batches++
+    now += 1000
+    return Response.json({ code: 0, req: { code: 0, data: {
+      tracks: [{ id: batches, mid: 'budget-' + batches, title: 'Fixture' }],
+    } } })
+  }) as typeof fetch
+  const result = await getQQRecommendations({
+    cookie: 'uin=o123479; qm_keyst=test-key', limit: 30, deadline: now + 1500,
+  })
+  assert.equal(batches, 2)
+  assert.equal(result.list.length, 2)
+})
+
 test('QQ guess recommendations fail with 504 when the first batch times out', async () => {
   process.env.QQ_RECOMMENDATION_BATCH_TIMEOUT_MS = '10'
   process.env.QQ_RECOMMENDATION_TOTAL_TIMEOUT_MS = '100'
