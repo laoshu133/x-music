@@ -1,3 +1,7 @@
+import { getTrack } from '@/lib/cache/store'
+import { qqArtworkUrl } from '@/lib/qq/artwork'
+import { db } from '@/lib/db'
+import { loadVirtualAlbumSongs, loadVirtualSong } from './virtual-store'
 import { getPlayableTrackFile } from '@/lib/cache/store'
 import { cachedResourceResponse } from '@/lib/cache/resources'
 import type { AccountRecord } from '@/lib/db/accounts'
@@ -93,4 +97,15 @@ function imageContentTypeFromPath(filePath: string): string {
   if (ext === '.png') return 'image/png'
   if (ext === '.webp') return 'image/webp'
   return 'image/jpeg'
+}
+
+export function albumArtworkUrl(albumId: string, taggedSongMid?: string): string | undefined {
+  if (taggedSongMid) {
+    const song = loadVirtualSong(taggedSongMid)?.song ?? getTrack('tx', taggedSongMid)
+    if (song?.albumId === albumId) return qqArtworkUrl(albumId)
+  }
+  const albumSongs = loadVirtualAlbumSongs(albumId)
+  if (albumSongs.length) return albumSongs.find(song => song.img)?.img ?? qqArtworkUrl(albumId)
+  const knownAlbum = db.prepare("SELECT 1 FROM tracks WHERE source = 'tx' AND album_id = ? LIMIT 1").get(albumId)
+  if (knownAlbum && !getTrack('tx', albumId)) return qqArtworkUrl(albumId)
 }

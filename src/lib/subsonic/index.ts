@@ -1,16 +1,18 @@
-import { personal, starredGroups } from './personal'
-import { db } from '@/lib/db'
+import { PlaylistError } from '@/lib/core/playlist-scope'
+import { personal } from './personal'
+import { randomShuffle } from '@/lib/core/shared'
 import { favoriteSongs, favoriteTimes } from '@/lib/core/favorites'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { withPlayerCors } from '@/lib/core/cors'
 import { getTrackArtwork } from '@/lib/core/artwork'
 import { fetchLyrics, parseLrcLyrics } from '@/lib/core/lyrics'
 import { loadOrFetchVirtualSong, resolveSongVirtualId } from '@/lib/core/track-mapping'
-import { library as mediaLibrary } from '@/lib/media-library'
-import { listVirtualSongs, rememberVirtualSong } from '@/lib/core/virtual-store'
+import { library as mediaLibrary } from '@/lib/core/media-library'
+import { findTrackByTitle } from '@/lib/core/search'
 import { QQAuthExpiredError } from '@/lib/qq/auth-state'
 import type { MusicInfo } from '@/lib/types'
-import { artistNames, browse, child, groups, library, search, tags } from './catalog'
+import { child, search } from './catalog'
+import { albumList, artistNames, browse, groups, library, relatedArtists, setRating, starredGroups, tags } from '@/lib/core/catalog'
 import { stream } from './media'
 import { logServiceEvent } from '@/lib/request-log'
 import { playlistArtwork, playlists } from './playlists'
@@ -23,14 +25,6 @@ async function resolve(id: string, account: AccountRecord): Promise<MusicInfo> {
   const decoded = await resolveSongVirtualId(id, account)
   if (!decoded || typeof decoded.songmid !== 'string' || !/^[\w-]{1,128}$/.test(decoded.songmid)) missing()
   return (await loadOrFetchVirtualSong(decoded.songmid, decoded.playlistId))?.song ?? missing()
-}
-
-function shuffle<T>(items: T[]) {
-  for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1))
-    ;[items[i], items[j]] = [items[j], items[i]]
-  }
-  return items
 }
 
 async function dispatch(method: string, request: Request, p: URLSearchParams, account: AccountRecord) {
@@ -50,14 +44,13 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
       return stream(request, p, account, track, mediaLibrary(account, track.songmid).files.get(track.songmid) ?? [], method === 'download')
     }
     case 'getCoverArt':
-      if (/^(pl_|qq_|[a-f0-9]{8}-[a-f0-9-]{27}$)/i.test(id)) return playlistArtwork(request, account, id, song)
+      if (/^(pl_|qq_|[a-f0-9]{8}-[a-f0-9-]{27}$)/i.test(id)) return playlistArtwork(request, account, id)
       return getTrackArtwork(request, await song(id), account)
     case 'getLyrics':
     case 'getLyricsBySongId': {
       const title = p.get('title')
       const artist = p.get('artist')
-      const track = id ? await song(id) : [...mediaLibrary(account).songs.values(), ...listVirtualSongs().map(v => v.song)]
-        .find(s => s.name === title && (!artist || artist === s.singer))
+      const track = id ? await song(id) : findTrackByTitle(account, title, artist)
       if (!track) return method === 'getLyrics' ? { lyrics: {} } : missing()
       const text = await fetchLyrics(track.songmid, undefined, account) ?? ''
       if (method === 'getLyrics') return { lyrics: { artist: track.singer, title: track.name, value: text } }
@@ -138,14 +131,9 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
     }
     case 'getArtistInfo2':
     case 'getSimilarSongs2': {
-      const { artists, members } = browse(lib, id)
-      const artist = artists.find(a => a.id === id) ?? missing()
-      const songs = [...members.values()].flat().filter(s => artistNames(s).includes(artist.name))
-      const similarArtist = groups(songs, lib).artists.filter(a => a.id !== id)
-      if (method === 'getArtistInfo2') return { artistInfo2: { biography: '', similarArtist: similarArtist.slice(0, count) } }
-      const names = new Set([artist.name, ...similarArtist.map(a => a.name)])
-      const related = local.filter(s => artistNames(s).some(name => names.has(name)))
-      return { similarSongs2: { song: entries(shuffle(related.length ? related : songs).slice(0, count)) } }
+      const { similar, tracks } = relatedArtists(lib, id) ?? missing()
+      if (method === 'getArtistInfo2') return { artistInfo2: { biography: '', similarArtist: similar.slice(0, count) } }
+      return { similarSongs2: { song: entries(randomShuffle(tracks).slice(0, count)) } }
     }
     case 'getAlbumInfo':
     case 'getAlbumInfo2':
@@ -159,9 +147,7 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
         const catalog = browse(lib, id)
         if (!catalog.members.has(id) && !catalog.artists.some(a => a.id === id)) missing()
       }
-      const key = 'subsonic.rating.' + user + '.' + id
-      if (rating === '0') db.prepare('DELETE FROM app_settings WHERE key=?').run(key)
-      else db.prepare('INSERT OR REPLACE INTO app_settings(key,value_json) VALUES (?,?)').run(key, rating)
+      setRating(user, id, Number(rating))
       return {}
     }
     case 'getArtist': {
@@ -180,7 +166,7 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
       const played = type === 'recent' || type === 'frequent'
       const songs = played ? [...new Map([...lib.history, ...lib.songs]).values()] : local
       let { albums } = groups(songs, lib)
-      if (type === 'random') shuffle(albums)
+      if (type === 'random') randomShuffle(albums)
       else if (type === 'newest') albums.reverse()
       else if (played) {
         albums = albums.filter(a => a.playCount).sort((a, b) => type === 'recent'
@@ -197,7 +183,7 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
       else albums.sort((a, b) => a.name.localeCompare(b.name))
       return { albumList2: { album: albums.slice(offset, offset + size) } }
     }
-    case 'getRandomSongs': return { randomSongs: { song: shuffle(local).slice(0, size).map(s => child(s, lib)) } }
+    case 'getRandomSongs': return { randomSongs: { song: randomShuffle(local).slice(0, size).map(s => child(s, lib)) } }
     case 'getPlaylists':
     case 'getPlaylist':
     case 'createPlaylist':
@@ -205,9 +191,6 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
     case 'deletePlaylist': return playlists(method, p, account, lib, song)
     case 'getStarred2': {
       const favorites = await favoriteSongs(account)
-      db.transaction(() => {
-        for (const track of favorites) if (!lib.stars.has(track.songmid)) rememberVirtualSong(track)
-      })()
       lib.stars = favoriteTimes(account)
       return { starred2: { ...starredGroups(user, lib), song: entries(favorites) } }
     }
@@ -240,7 +223,8 @@ export async function handleSubsonic(request: Request): Promise<Response> {
     entries = playlistEntryCount(result)
     response = result instanceof Response ? result : envelope(params, result)
   } catch (error) {
-    const failure = error instanceof ProtocolError ? error : error instanceof QQAuthExpiredError
+    const failure = error instanceof PlaylistError ? new ProtocolError(error.reason === 'missing' ? 70 : 50, error.message)
+      : error instanceof ProtocolError ? error : error instanceof QQAuthExpiredError
       ? new ProtocolError(50, 'Refresh QQ Music authorization') : new ProtocolError(0, 'Music service unavailable')
     failureCode = failure.code
     response = envelope(params, { error: { code: failure.code, message: failure.message } })

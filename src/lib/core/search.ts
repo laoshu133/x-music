@@ -1,9 +1,10 @@
 import { db } from '@/lib/db'
-import type { Library } from '@/lib/media-library'
+import type { AccountRecord } from '@/lib/db/accounts'
+import { library, type Library } from '@/lib/core/media-library'
 import { searchQQMusic } from '@/lib/qq'
 import type { MusicInfo } from '@/lib/types'
 import { dedupeSongs, normalizeText } from './shared'
-import { rememberVirtualSong } from './virtual-store'
+import { listVirtualSongs, rememberVirtualSong } from './virtual-store'
 
 const pageSize = 50
 const maxPages = 10
@@ -31,4 +32,9 @@ export async function searchTracks(lib: Library, query: string, wanted: number):
     for (const song of online) rememberVirtualSong(song)
   })()
   return dedupeSongs([...local, ...online])
+}
+
+export function findTrackByTitle(account: AccountRecord, title: string | null, artist: string | null) {
+  return [...library(account).songs.values(), ...listVirtualSongs().map(v => v.song)]
+    .find(s => s.name === title && (!artist || artist === s.singer))
 }

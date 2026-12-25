@@ -29,13 +29,29 @@ QQ Music / LX 解析器、SQLite、本地缓存、WebDAV、后台任务
 | --- | --- |
 | 协议匹配与分发 | `src/lib/protocols/registry.ts` |
 | 认证和会话 | `src/lib/core/auth.ts`、`tokens.ts` |
-| 本地文件和用户归档 | `src/lib/media-library.ts`、`src/lib/webdav/` |
+| 本地文件和用户归档 | `src/lib/core/media-library.ts`、`src/lib/webdav/` |
 | 资源解析与搜索 | `src/lib/core/virtual-ids.ts`、`track-mapping.ts`、`search.ts` |
 | 拉流和媒体资源 | `src/lib/core/playback.ts`、`artwork.ts`、`lyrics.ts` |
+| 曲库分组、流派、艺人、评分 | `src/lib/core/catalog.ts` |
+| 歌单目录、快照、推荐分页与封面 | `src/lib/core/playlist-library.ts`、`playlist-source.ts`、`playlist-radio.ts` |
 | 私人内容 | `src/lib/core/playlists.ts`、`favorites.ts`、`history.ts`、`recommendations.ts` |
 | 客户端适配 | `src/lib/subsonic/`、`src/lib/emby/` |
 
 Subsonic 私人歌单支持编辑。Emby 可按原顺序只读浏览同一份歌单，重复曲目会保留。切换协议后播放器队列单独保存。Subsonic 在收到有效的 scrobble 提交时记录播放，仅发起拉流、下载和进度上报不会增加计数。
+
+## 共享歌单与缓存边界
+
+两个协议调用同一套目录、详情、分页与封面服务。私人歌单按系统用户读取，保留顺序、重复曲目和备注。QQ 歌单与推荐按用户和当前授权隔离，进程内快照有效期为两分钟。同一歌单的并发读取共享进行中的请求。公开搜索结果仅在发起搜索的账号内暂存，不能用全局歌单 ID 绕过归属检查。
+
+列表预取最多 32 张歌单，四路并发，等待上限为三秒。已取得快照时按实际曲目数和逐曲秒数汇总。播放器的延迟加载模式、超时或未预取的歌单先使用上游数量和零时长，详情成功后更新。封面优先使用可信来源的歌单图片，缺图或取图失败时尝试首曲。直接访问连续推荐分页时保留滚动加载的总数提示。
+
+协议层负责 ID、owner/public、只读标记、置顶展示和时长单位转换。分层规则见 [AGENTS.md](../AGENTS.md)，跨协议契约见 `tests/protocol-adapters.test.ts`。
+
+## 后续收口顺序
+
+1. 统一 Emby 收藏专辑分组与 Subsonic 目录分组。先对无专辑 ID、同名专辑和多艺人曲目补齐协议对照测试，保留客户端已保存的 ID。
+2. 将 Emby 本地曲库与收藏合并、Subsonic 流派索引与热门曲目排序收口为核心查询。按各客户端的排序和分页参数验证结果，保持空查询不访问 QQ。
+3. 将 Emby 兼容路径的匿名停止事件和旧虚拟缓存删除纳入统一服务。先验证既有客户端的起播、停止、重试与归档次数，避免重复记账或误删跨账号缓存。
 
 ## 扩展方式
 

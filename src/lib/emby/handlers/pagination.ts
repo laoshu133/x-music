@@ -5,14 +5,6 @@ export type PageParams = {
   limit?: number
 }
 
-export type WindowResult<T> = {
-  items: T[]
-  total: number
-  totalReliable?: boolean
-  rawCount?: number
-  complete?: boolean
-}
-
 function optionalNumberParam(url: URL, key: string): number | undefined {
   const value = url.searchParams.get(key) ?? url.searchParams.get(key.toLowerCase())
   const parsed = Number(value)
@@ -47,14 +39,6 @@ export function cappedPageParams(page: PageParams, maxLimit: number): PageParams
     startIndex: page.startIndex,
     limit: Math.min(page.limit ?? maxLimit, maxLimit),
   }
-}
-
-export function reachedFetchLimit(count: number, limit: number): boolean {
-  return Number.isFinite(limit) && count >= limit
-}
-
-export function sliceToFetchLimit<T>(items: T[], limit: number): T[] {
-  return Number.isFinite(limit) ? items.slice(0, limit) : items
 }
 
 export function pagedItemsResponse(items: any[], page: PageParams, totalRecordCount = items.length): Response {

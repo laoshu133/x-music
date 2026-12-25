@@ -1,13 +1,15 @@
-import { createHash } from 'node:crypto'
+import { playlistScope, PlaylistError } from './playlist-scope'
+import { radioPage } from './playlist-radio'
+import { dedupePlaylists } from './shared'
+import { isRecentlyUnplayableSong } from '@/lib/music-url/unplayable'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { recommendationSongs } from '@/lib/core/recommendations'
 import { getQQPlaylistDetail, getQQUserPlaylists } from '@/lib/qq'
 import type { MusicInfo, QQPlaylistInfo } from '@/lib/types'
-import { ProtocolError } from './protocol'
 
 export const recommendations = [
-  { id: 'qq_daily', name: '每日推荐', kind: 'daily' },
-  { id: 'qq_guess', name: '猜你喜欢', kind: 'guess' },
+  { id: 'daily', name: '每日推荐', kind: 'daily' },
+  { id: 'guess', name: '猜你喜欢', kind: 'guess' },
 ] as const
 
 type Snapshot = { songs: MusicInfo[]; image?: string }
@@ -32,16 +34,37 @@ function cached<T>(cache: Map<string, Item<T>>, key: string, load: () => Promise
   return value
 }
 
-function scope(account: AccountRecord) {
-  if (account.qqAuthState !== 'active' || !account.qqCookie) throw new ProtocolError(50, 'QQ authorization required')
-  return account.userId + ':' + createHash('sha256').update(account.qqCookie).digest('hex')
+export function userLists(account: AccountRecord) {
+  return cached(lists, playlistScope(account), async () => {
+    const result = await getQQUserPlaylists({ cookie: account.qqCookie, limit: 1000 })
+    return dedupePlaylists(result.list)
+  })
 }
 
-export function userLists(account: AccountRecord) {
-  return cached(lists, scope(account), async () => {
-    const result = await getQQUserPlaylists({ cookie: account.qqCookie, limit: 1000 })
-    return result.list.filter(p => /^\d+$/.test(p.id))
-  })
+// Public search results are available to the searching account without granting access to another user's lists.
+const searches = new Map<string, { info: QQPlaylistInfo; expires: number }>()
+
+export function rememberPlaylistSearch(account: AccountRecord, items: QQPlaylistInfo[]) {
+  const key = playlistScope(account)
+  for (const info of items) {
+    if (searches.size >= 1000) searches.delete(searches.keys().next().value!)
+    searches.set(key + ':' + info.id, { info, expires: Date.now() + 30 * 60_000 })
+  }
+}
+
+export async function remoteInfo(account: AccountRecord, id: string) {
+  const key = playlistScope(account)
+  const list = lists.get(key)
+  const owned = list && list.expires > Date.now() && list.ready?.find(p => p.id === id)
+  if (owned) return owned
+  const result = searches.get(key + ':' + id)
+  if (result && result.expires > Date.now()) return result.info
+  return (await userLists(account)).find(p => p.id === id)
+}
+
+export function currentSnapshot(account: AccountRecord, id: string, info?: QQPlaylistInfo) {
+  const hit = details.get(detailKey(playlistScope(account), id, info))
+  return hit && hit.expires > Date.now() ? hit.ready : undefined
 }
 
 function detailKey(key: string, id: string, info?: QQPlaylistInfo) {
@@ -49,28 +72,32 @@ function detailKey(key: string, id: string, info?: QQPlaylistInfo) {
 }
 
 export async function remotePlaylist(account: AccountRecord, id: string, deadline?: number) {
-  const key = scope(account)
+  const key = playlistScope(account)
   const rec = recommendations.find(p => p.id === id)
-  const info = rec ? undefined : (await userLists(account)).find(p => 'qq_' + p.id === id)
-  if (!rec && !info) throw new ProtocolError(70, 'Playlist not found')
+  const info = rec ? undefined : await remoteInfo(account, id)
+  if (!rec && !info) throw new PlaylistError('missing')
   const value = await cached(details, detailKey(key, id, info), async () => {
-    if (rec) return { songs: await recommendationSongs(account, rec.kind, 30, deadline) }
-    const detail = await getQQPlaylistDetail(info!.id)
+    if (rec) {
+      const songs = rec.kind === 'guess'
+        ? (await radioPage(account, { startIndex: 0, limit: 30 }, deadline)).items
+        : await recommendationSongs(account, rec.kind, 30, deadline)
+      return { songs: songs.filter(song => !isRecentlyUnplayableSong(song)) }
+    }
+    const detail = await getQQPlaylistDetail(id)
     return { songs: detail.list, image: detail.info.img }
   })
-  return { ...value, info, name: rec?.name ?? info!.name }
+  return { ...value, info }
 }
 
 // QQ's reported total may include unavailable songs. Bound cold-start work for large libraries.
 export async function previewPlaylists(account: AccountRecord, qq: QQPlaylistInfo[], lazy: boolean) {
   const result = new Map<string, Snapshot>()
-  const key = scope(account)
   const ids: string[] = []
-  const infoById = new Map(qq.map(p => ['qq_' + p.id, p]))
-  for (const id of [...recommendations.map(p => p.id), ...qq.map(p => 'qq_' + p.id)]) {
+  const infoById = new Map(qq.map(p => [p.id, p]))
+  for (const id of [...recommendations.map(p => p.id), ...qq.map(p => p.id)]) {
     const info = infoById.get(id)
-    const hit = details.get(detailKey(key, id, info))
-    if (hit?.ready && hit.expires > Date.now()) result.set(id, hit.ready)
+    const hit = currentSnapshot(account, id, info)
+    if (hit) result.set(id, hit)
     else if (!lazy) ids.push(id)
   }
   if (!ids.length) return result

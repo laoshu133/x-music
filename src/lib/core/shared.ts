@@ -2,7 +2,7 @@ import { qqArtworkUrl } from '@/lib/qq/artwork'
 import { qualityFallbacks } from '@/lib/music-url/resolve'
 import type { MusicInfo, MusicQuality, QQPlaylistInfo } from '@/lib/types'
 import { decodeVirtualId, type VirtualId } from './virtual-ids'
-import { loadVirtualAlbumSongs, loadVirtualPlaylist, loadVirtualSong } from './virtual-store'
+import { loadVirtualAlbumSongs, loadVirtualSong } from './virtual-store'
 import crypto from 'node:crypto'
 import path from 'node:path'
 
@@ -115,13 +115,10 @@ function normalizeTimestampMs(value: number): number {
 export function virtualImageUrl(id: ReturnType<typeof decodeVirtualId>): string | undefined {
   if (!id) return undefined
   if (id.kind === 'qq-song') return loadVirtualSong(id.songmid)?.song.img || undefined
-  if (id.kind === 'qq-playlist') return loadVirtualPlaylist(id.id)?.img || undefined
   if (id.kind === 'qq-album') {
     return loadVirtualAlbumSongs(id.id).find(song => song.img)?.img
       ?? (looksLikeQQSongMid(id.id) ? qqArtworkUrl(id.id) : undefined)
   }
-  if (id.kind === 'qq-daily') return loadVirtualPlaylist('__daily__')?.img || undefined
-  if (id.kind === 'qq-guess') return loadVirtualPlaylist('__guess__')?.img || undefined
   return undefined
 }
 
@@ -235,3 +232,4 @@ export function normalizeText(value: string): string {
 export function compactRecord(record: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(record).filter(([, value]) => value !== undefined && value !== ''))
 }
+export const duration = (song: MusicInfo) => Math.round((intervalToTicks(song.interval) ?? 0) / 10_000_000)

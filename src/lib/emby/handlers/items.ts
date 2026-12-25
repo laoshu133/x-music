@@ -1,12 +1,12 @@
-import type { PrivatePlaylist } from '@/lib/core/playlists'
+import { songGenres, songProductionYear } from '@/lib/core/catalog'
+import type { PlaylistSummary } from '@/lib/core/playlist-library'
 import type { MusicInfo, MusicQuality, QQPlaylistInfo } from '@/lib/types'
-import { albumVirtualId, encodeVirtualId, genreVirtualId, playlistVirtualId, songVirtualId, type VirtualId } from '../virtual-ids'
-import { loadVirtualAlbumSongs, loadVirtualPlaylist, rememberVirtualAlbumSongs } from '../virtual-store'
+import { albumVirtualId, encodeVirtualId, genreVirtualId, songVirtualId, type VirtualId } from '../virtual-ids'
+import { loadVirtualAlbumSongs, rememberVirtualAlbumSongs } from '../virtual-store'
 import type { AccountRecord } from '@/lib/db/accounts'
 import {
   LOCAL_SERVER_ID,
   VIRTUAL_RECOMMENDATION_PLAYLIST_PLAY_COUNT,
-  QQ_RECOMMENDATION_INITIAL_TOTAL_HINT,
   QQ_FAVORITE_ORDER_BASE_MS,
   FAVORITE_SORT_TIME,
 } from './constants'
@@ -17,7 +17,6 @@ import {
   nonEmptyString,
   readNestedRawValue,
   highestAvailableSongQuality,
-  readNestedString,
   dedupeSongs,
   splitArtists,
   dedupeStrings,
@@ -27,19 +26,6 @@ import {
 } from './shared'
 
 export function virtualContainerToEmbyItem(decoded: VirtualId): any | undefined {
-  if (decoded.kind === 'qq-playlist') {
-    const playlist = loadVirtualPlaylist(decoded.id)
-    return playlist ? playlistToEmbyItem(playlist) : undefined
-  }
-
-  if (decoded.kind === 'qq-daily') {
-    return playlistToEmbyItem(loadVirtualPlaylist('__daily__') ?? defaultVirtualPlaylist('__daily__'))
-  }
-
-  if (decoded.kind === 'qq-guess') {
-    return playlistToEmbyItem(loadVirtualPlaylist('__guess__') ?? defaultVirtualPlaylist('__guess__'))
-  }
-
   if (decoded.kind === 'qq-album') {
     const songs = loadVirtualAlbumSongs(decoded.id)
     const first = songs[0]
@@ -82,19 +68,6 @@ export function virtualContainerToEmbyItem(decoded: VirtualId): any | undefined 
   }
 
   return undefined
-}
-
-export function defaultVirtualPlaylist(id: '__daily__' | '__guess__'): QQPlaylistInfo {
-  const now = new Date().toISOString()
-  return {
-    source: 'tx',
-    id,
-    name: id === '__daily__' ? 'QQ 每日推荐' : 'QQ 猜你喜欢',
-    author: 'QQ 音乐',
-    total: QQ_RECOMMENDATION_INITIAL_TOTAL_HINT,
-    playCount: VIRTUAL_RECOMMENDATION_PLAYLIST_PLAY_COUNT,
-    time: now,
-  }
 }
 
 export function favoriteItemTimeCandidates(item: any): unknown[] {
@@ -178,84 +151,21 @@ export function favoriteSongsToGenreItems(songs: MusicInfo[]) {
     }))
 }
 
-export function songGenres(song: MusicInfo): string[] {
-  const raw = song.raw
-  if (!raw || typeof raw !== 'object') return []
-  const record = raw as Record<string, unknown>
-  const values = [
-    record.genre,
-    record.genres,
-    record.genreName,
-    record.genre_name,
-  ]
-  return dedupeStrings(values.flatMap(readGenreValues))
-}
-
-function readGenreValues(value: unknown): string[] {
-  if (typeof value === 'string') {
-    return value.split(/[、,，/;；]+/).map(item => item.trim()).filter(Boolean)
-  }
-  if (!Array.isArray(value)) return []
-  return value.flatMap(item => {
-    if (typeof item === 'string') return [item]
-    if (item && typeof item === 'object') {
-      const record = item as Record<string, unknown>
-      return typeof record.name === 'string' ? [record.name] : []
-    }
-    return []
-  }).map(item => item.trim()).filter(Boolean)
-}
-
-export function privatePlaylistItem(playlist: PrivatePlaylist) {
+export function playlistToEmbyItem(playlist: PlaylistSummary) {
+  const id = encodeVirtualId(playlist.ref)
+  const dynamic = playlist.ref.kind === 'qq-daily' || playlist.ref.kind === 'qq-guess'
+  const playCount = dynamic ? Number(VIRTUAL_RECOMMENDATION_PLAYLIST_PLAY_COUNT) : playlistPlayCountNumber(playlist)
   return {
-    Id: encodeVirtualId({ kind: 'private-playlist', id: playlist.id }),
-    ServerId: LOCAL_SERVER_ID, Name: playlist.name, Type: 'Playlist', MediaType: 'Audio',
-    IsFolder: true, CanDelete: false, CanEdit: false, DateCreated: playlist.created,
-    DateLastMediaAdded: playlist.changed, RecursiveItemCount: playlist.songIds.length,
-    Overview: playlist.comment ?? undefined,
-  }
-}
-
-export function playlistToEmbyItem(playlist: QQPlaylistInfo) {
-  const id = playlist.id === '__daily__'
-    ? encodeVirtualId({ kind: 'qq-daily' })
-    : playlist.id === '__guess__'
-      ? encodeVirtualId({ kind: 'qq-guess' })
-      : playlistVirtualId(playlist.id)
-  const updatedAt = playlistUpdatedAt(playlist)
-  return {
-    Name: playlist.name,
-    ServerId: LOCAL_SERVER_ID,
-    Id: id,
-    Type: 'Playlist',
-    MediaType: 'Audio',
-    IsFolder: true,
-    DateCreated: updatedAt,
-    PremiereDate: updatedAt,
-    DateLastMediaAdded: updatedAt,
-    RecursiveItemCount: playlist.total ?? 0,
-    Overview: playlist.desc,
-    ImageTags: playlist.img ? { Primary: playlist.id } : {},
+    Id: id, ServerId: LOCAL_SERVER_ID, Name: dynamic ? 'QQ ' + playlist.name : playlist.name,
+    Type: 'Playlist', MediaType: 'Audio', IsFolder: true, CanDelete: false, CanEdit: false,
+    DateCreated: playlist.created, PremiereDate: playlist.created, DateLastMediaAdded: playlist.changed,
+    RecursiveItemCount: playlist.songCount, ChildCount: playlist.songCount, RunTimeTicks: playlist.duration * 10_000_000,
+    Overview: playlist.comment, ImageTags: playlist.hasCover ? { Primary: id } : {},
     UserData: {
-      PlaybackPositionTicks: 0,
-      PlayCount: playlistPlayCountNumber(playlist),
-      LastPlayedDate: updatedAt,
-      IsFavorite: false,
-      Played: playlistPlayCountNumber(playlist) > 0,
+      PlaybackPositionTicks: 0, PlayCount: playCount, LastPlayedDate: playlist.changed,
+      IsFavorite: false, Played: playCount > 0,
     },
   }
-}
-
-function playlistUpdatedAt(playlist: QQPlaylistInfo): string {
-  if (playlist.id === '__daily__' || playlist.id === '__guess__') return new Date().toISOString()
-  const time = playlistTimeMs(playlist)
-  return time > 0 ? new Date(time).toISOString() : '2000-01-01T00:00:00.000Z'
-}
-
-export function playlistTimeMs(playlist: Pick<QQPlaylistInfo, 'time'>): number {
-  if (!playlist.time) return 0
-  const time = Date.parse(playlist.time)
-  return Number.isFinite(time) ? time : 0
 }
 
 function playlistPlayCountNumber(playlist: Pick<QQPlaylistInfo, 'playCount'>): number {
@@ -477,16 +387,4 @@ function readSongQualitySize(song: MusicInfo, quality: MusicQuality): number | u
 function songImageTag(song: MusicInfo, itemId = songVirtualId(song)): string | undefined {
   if (!song.img) return undefined
   return itemId
-}
-
-function songProductionYear(song: MusicInfo): number | undefined {
-  const raw = song.raw
-  if (!raw || typeof raw !== 'object') return undefined
-  const value = readNestedString(raw as Record<string, unknown>, ['year'])
-    ?? readNestedString(raw as Record<string, unknown>, ['time_public'])
-    ?? readNestedString(raw as Record<string, unknown>, ['album', 'time_public'])
-  const year = value?.match(/\d{4}/)?.[0]
-  if (!year) return undefined
-  const parsed = Number(year)
-  return Number.isInteger(parsed) ? parsed : undefined
 }

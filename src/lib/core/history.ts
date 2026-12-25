@@ -1,8 +1,8 @@
-import { ensureTrack, insertPlayEvent } from '@/lib/cache/store'
+import { ensureTrack, insertPlayEvent, listPlayHistory } from '@/lib/cache/store'
 import { syncQQPlayHistoryBestEffort } from '@/lib/qq/history'
 import { db } from '@/lib/db'
 import type { AccountRecord } from '@/lib/db/accounts'
-import type { MusicInfo, MusicQuality } from '@/lib/types'
+import type { MusicInfo, MusicQuality, PlayHistoryRecord } from '@/lib/types'
 import { enqueueArchiveAndSyncForSong } from './track-mapping'
 
 export function recordPlay(account: AccountRecord, song: MusicInfo, quality: MusicQuality, playedAt?: string, playlistId?: string) {
@@ -34,4 +34,25 @@ export function submitPlays(account: AccountRecord, plays: SubmittedPlay[]) {
   for (const { song, quality, playedAt } of inserted) {
     syncQQPlayHistoryBestEffort({ cookie: account.qqCookie, musicInfo: song, quality, playedAt })
   }
+}
+
+// A bounded history counts events within the requested window, unlike all-time playHistory.
+export function recentPlays(account: AccountRecord, limit: number) {
+  const grouped = new Map<string, { song: PlayHistoryRecord; playCount: number; lastPlayedAt: string }>()
+  for (const event of listPlayHistory(account.userId, limit)) {
+    const key = `${event.source}:${event.songmid}`
+    const existing = grouped.get(key)
+    if (existing) {
+      existing.playCount += 1
+      if (event.playedAt > existing.lastPlayedAt) existing.lastPlayedAt = event.playedAt
+      continue
+    }
+    grouped.set(key, {
+      song: event,
+      playCount: 1,
+      lastPlayedAt: event.playedAt,
+    })
+  }
+
+  return [...grouped.values()]
 }

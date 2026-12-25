@@ -11,7 +11,7 @@ import {
   isEncryptedQQAudioFileName,
   isEncryptedQQAudioRequiresKeyError,
 } from '@/lib/cache/decrypt'
-import { archivedMedia, type LocalFile } from '@/lib/media-library'
+import { archivedMedia, type LocalFile } from '@/lib/core/media-library'
 import {
   isMusicUrlUnavailableError,
   isMusicUrlUnavailableMessage,

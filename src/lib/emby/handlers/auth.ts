@@ -7,7 +7,6 @@ import {
   type AccountRecord,
 } from '@/lib/db/accounts'
 import { QQAuthExpiredError, qqAuthExpiredResponse, requireActiveQQAccount } from '@/lib/qq/auth-state'
-import crypto from 'node:crypto'
 import { createLocalAccessToken, findAccountByAccessToken, localEmbyUserId } from '../tokens'
 import { readClientAccessToken } from '../client-compat'
 import { readRequestIp } from '@/lib/request-ip'
@@ -258,14 +257,4 @@ export function qqCookieForRequest(request: Request): string | undefined {
   return authorizedLocalAccount(request)?.qqCookie
     ?? request.headers.get('x-qq-music-cookie')
     ?? undefined
-}
-
-export function localLibraryCacheKey(request: Request): string {
-  const account = authorizedLocalAccount(request)
-  if (account?.userId) return `account:${account.userId}`
-  return favoriteCacheKey(qqCookieForRequest(request))
-}
-
-export function favoriteCacheKey(cookie?: string): string {
-  return crypto.createHash('sha1').update(cookie ?? '').digest('hex')
 }

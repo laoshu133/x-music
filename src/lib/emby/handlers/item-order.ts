@@ -1,5 +1,4 @@
-import { listPlayHistory } from '@/lib/cache/store'
-import type { PlayHistoryRecord } from '@/lib/types'
+import { recentPlays } from '@/lib/core/history'
 import { rememberVirtualSong } from '../virtual-store'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { FAVORITE_SORT_TIME } from './constants'
@@ -8,23 +7,7 @@ import { favoriteItemTimeCandidates, songToEmbyItem } from './items'
 
 export function localPlayHistoryToEmbyItems(limit: number, account?: AccountRecord): any[] {
   if (!account) return []
-  const grouped = new Map<string, { song: PlayHistoryRecord; playCount: number; lastPlayedAt: string }>()
-  for (const event of listPlayHistory(account.userId, limit)) {
-    const key = `${event.source}:${event.songmid}`
-    const existing = grouped.get(key)
-    if (existing) {
-      existing.playCount += 1
-      if (event.playedAt > existing.lastPlayedAt) existing.lastPlayedAt = event.playedAt
-      continue
-    }
-    grouped.set(key, {
-      song: event,
-      playCount: 1,
-      lastPlayedAt: event.playedAt,
-    })
-  }
-
-  return [...grouped.values()].map(({ song, playCount, lastPlayedAt }) => {
+  return recentPlays(account, limit).map(({ song, playCount, lastPlayedAt }) => {
     rememberVirtualSong(song)
     const item = songToEmbyItem(song, undefined, false, account)
     const userData = item.UserData as { PlayCount: number; LastPlayedDate?: string }

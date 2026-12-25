@@ -1,32 +1,11 @@
 import type { AccountRecord } from '@/lib/db/accounts'
 import { setSongFavorite } from '@/lib/core/favorites'
 import { submitPlays } from '@/lib/core/history'
-import { db } from '@/lib/db'
+import { browse, changeStars, library } from '@/lib/core/catalog'
 import { loadVirtualSong } from '@/lib/core/virtual-store'
 import { highestAvailableQuality } from '@/lib/quality'
 import type { MusicInfo } from '@/lib/types'
-import { browse, groups, library, type Library } from './catalog'
 import { ProtocolError } from './protocol'
-
-type Kind = 'artist' | 'album'
-type Catalog = ReturnType<typeof groups>
-
-export function starredGroups(user: string, lib: Library) {
-  const result: { artist: Catalog['artists']; album: Catalog['albums'] } = { artist: [], album: [] }
-  const rows = db.prepare('SELECT kind, item_json, starred FROM subsonic_stars WHERE user_id=? ORDER BY starred DESC')
-    .all(user) as { kind: Kind; item_json: string; starred: string }[]
-  const catalog = groups([...new Map([...lib.history, ...lib.songs]).values()], lib)
-  const current = {
-    album: new Map(catalog.albums.map(item => [item.id, item])),
-    artist: new Map(catalog.artists.map(item => [item.id, item])),
-  }
-  for (const row of rows) {
-    const saved = JSON.parse(row.item_json)
-    const item = current[row.kind].get(saved.id) ?? saved
-    result[row.kind].push({ ...item, starred: row.starred, userRating: lib.rating.get(saved.id) })
-  }
-  return result
-}
 
 export async function personal(method: string, p: URLSearchParams, account: AccountRecord, resolve: (id: string) => Promise<MusicInfo>) {
   const user = account.userId
@@ -57,13 +36,7 @@ export async function personal(method: string, p: URLSearchParams, account: Acco
     if (!item) throw new ProtocolError(70, 'Unknown album or artist')
     return { id, kind, item }
   })
-  db.transaction(() => {
-    for (const { id, kind, item } of changes) {
-      if (!item) db.prepare('DELETE FROM subsonic_stars WHERE user_id=? AND item_id=?').run(user, id)
-      else db.prepare(`INSERT OR IGNORE INTO subsonic_stars(user_id,item_id,kind,item_json,starred)
-        VALUES (?,?,?,?,?)`).run(user, id, kind, JSON.stringify(item), new Date().toISOString())
-    }
-  })()
+  changeStars(user, changes)
   for (const track of new Map(tracks.map(s => [s.songmid, s])).values()) {
     await setSongFavorite(account, track, method === 'star', loadVirtualSong(track.songmid)?.playlistId)
   }

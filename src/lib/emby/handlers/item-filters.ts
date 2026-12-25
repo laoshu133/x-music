@@ -1,7 +1,6 @@
-import type { MusicInfo } from '@/lib/types'
 import { decodeVirtualId, type VirtualId } from '../virtual-ids'
 import { loadVirtualSong } from '../virtual-store'
-import { splitArtists, dedupeStrings, isMusicLibraryId, normalizeText } from './shared'
+import { splitArtists, dedupeStrings, isMusicLibraryId } from './shared'
 import type { PinnedRecommendationItemType } from './recommendations'
 
 export function virtualGenreIds(url: URL): string[] {
@@ -88,11 +87,6 @@ export function shouldIncludePlaylistTracks(requestedTypes: Set<string>): boolea
   return requestedTypes.size === 0 || requestedTypes.has('audio') || requestedTypes.has('musicvideo')
 }
 
-export function matchesSongSearch(song: MusicInfo, searchTerm?: string | null): boolean {
-  const normalizedSearchTerm = normalizeText(searchTerm?.trim() ?? '')
-  if (!normalizedSearchTerm) return true
-  return normalizeText(`${song.name} ${song.singer} ${song.albumName}`).includes(normalizedSearchTerm)
-}
 
 function parseFilters(filters: string): Set<string> {
   return new Set(filters.split(',').map(item => item.trim().toLowerCase()).filter(Boolean))

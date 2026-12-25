@@ -33,6 +33,11 @@ test('the core and adapters do not depend on sibling protocol implementations', 
         if (peer === 'emby' || peer === 'subsonic') assert.equal(peer, layer, layer + '/' + file + ' imports ' + target)
         assert.notEqual(target, 'protocols/registry')
         if (layer === 'core') assert.notEqual(peer, 'protocols')
+        if (layer !== 'core' && /(?:playlists|recommendations|favorites|catalog|personal|images)\.ts$/.test(file)) {
+          assert.ok(!['qq', 'cache', 'webdav', 'archive'].includes(peer) && target !== 'db',
+            layer + '/' + file + ' must call core instead of ' + target)
+          assert.doesNotMatch(source, /^const \w+\s*=\s*new Map/m)
+        }
       }
     }
   }
@@ -88,4 +93,63 @@ test('a private Subsonic playlist appears in Emby only for its owner, preserving
   assert.equal((await emby(path, 1)).status, 404)
   assert.equal((await emby('/Items/' + found.Id, 1)).status, 404)
   assert.equal((await emby(path)).status, 200)
+})
+
+test('Emby and Subsonic share one QQ snapshot, ordered tracks and first-track cover per authorization', async t => {
+  const { createUser } = await import('@/lib/db/users')
+  const { bindQQAuthorization } = await import('@/lib/db/accounts')
+  const { createLocalAccessToken } = await import('@/lib/core/tokens')
+  const { user, playerPassword } = await createUser({ username: 'shared_snapshot', password: crypto.randomUUID() })
+  const other = await createUser({ username: 'different_snapshot', password: crypto.randomUUID() })
+  const cookie = 'uin=o706611; qm_keyst=snapshot; euin=fixture'
+  const token = createLocalAccessToken(bindQQAuthorization(user.id, cookie))
+  const otherToken = createLocalAccessToken(bindQQAuthorization(other.user.id, cookie.replace('706611', '706612')))
+  const emby = (path: string, key = token) => dispatchPlayerRequest(new Request('https://local' + path, {
+    headers: { 'X-Emby-Token': key },
+  }))
+  const sonic = (method: string, id = '') => dispatchPlayerRequest(new Request('https://local/rest/' + method + '?' +
+    new URLSearchParams({ id, u: user.username, p: playerPassword, c: 'Amperfy', f: 'json', v: '1.16.1' })))
+  let lists = 0
+  let details = 0
+  t.mock.method(globalThis, 'fetch', async (input: string, init?: RequestInit) => {
+    const href = String(input)
+    if (href.startsWith('https://y.gtimg.cn/')) {
+      return new Response(href.includes('sharedAlbum') ? 'first' : 'wrong', { headers: { 'content-type': 'image/jpeg' } })
+    }
+    if (href.includes('disstid=')) {
+      details++
+      const first = { mid: 'sharedFirst', id: 111, title: 'first', interval: 60, album: { mid: 'sharedAlbum' } }
+      const second = { mid: 'sharedSecond', id: 112, title: 'second', interval: 17, album: { mid: 'otherAlbum' } }
+      return Response.json({ code: 0, cdlist: [{ songlist: [first, {}, second, first] }] })
+    }
+    const req = JSON.parse(String(init?.body)).req
+    if (req?.method !== 'GetPlaylistByUin') throw Error('recommendations offline')
+    lists++
+    const rows = lists === 1 ? [{ tid: 432, dirName: 'Shared fixture', songNum: 18 }] : []
+    return Response.json({ code: 0, req: { code: 0, data: { v_playlist: rows } } })
+  })
+  const [a, b] = await Promise.all([sonic('getPlaylists'), emby('/Items?ParentId=x-music-music&IncludeItemTypes=Playlist')])
+  const list = (await a.json())['subsonic-response'].playlists.playlist.find((p: {id: string}) => p.id === 'qq_432')
+  const item = (await b.json()).Items.find((p: {Name: string}) => p.Name === list.name)
+  assert.equal(list.songCount, 3)
+  assert.equal(list.duration, 137)
+  assert.equal(item.RecursiveItemCount, list.songCount)
+  assert.equal(item.RunTimeTicks, list.duration * 10_000_000)
+  assert.ok(item.ImageTags.Primary)
+  const path = '/Playlists/' + item.Id + '/Items'
+  const entries = (await (await sonic('getPlaylist', list.id)).json())['subsonic-response'].playlist.entry
+  const page = await (await emby(path)).json()
+  assert.equal(page.TotalRecordCount, 3)
+  assert.deepEqual(page.Items.map((s: {Id: string}) => s.Id), entries.map((s: {id: string}) => s.id))
+  const image = '/Items/' + item.Id + '/Images/Primary'
+  assert.equal(await (await emby(image)).text(), 'first')
+  assert.equal(await (await sonic('getCoverArt', list.coverArt)).text(), 'first')
+  assert.equal(lists, 1)
+  assert.equal(details, 1)
+  assert.equal((await emby(path, otherToken)).status, 404)
+  assert.equal((await emby(image, otherToken)).status, 204)
+  bindQQAuthorization(user.id, 'uin=o706611; qm_keyst=changed; euin=fixture')
+  assert.equal((await (await sonic('getPlaylist', list.id)).json())['subsonic-response'].error.code, 70)
+  assert.equal(lists, 3)
+  assert.equal(details, 1)
 })
