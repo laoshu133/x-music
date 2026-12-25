@@ -215,6 +215,14 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
   }
 }
 
+function playlistEntryCount(result: unknown) {
+  if (!result || typeof result !== 'object') return
+  if ('playlist' in result && result.playlist && typeof result.playlist === 'object'
+    && 'entry' in result.playlist && Array.isArray(result.playlist.entry)) return result.playlist.entry.length
+  if ('playlists' in result && result.playlists && typeof result.playlists === 'object'
+    && 'playlist' in result.playlists && Array.isArray(result.playlists.playlist)) return result.playlists.playlist.length
+}
+
 export async function handleSubsonic(request: Request): Promise<Response> {
   const params = new URL(request.url).searchParams
   const started = Date.now()
@@ -229,8 +237,7 @@ export async function handleSubsonic(request: Request): Promise<Response> {
     const account = await authenticate(request, params)
     if (!account) throw new ProtocolError(40, 'Wrong username or password')
     const result = await dispatch(method, request, params, account)
-    if ('playlist' in result && result.playlist) entries = result.playlist.entry.length
-    if ('playlists' in result && result.playlists) entries = result.playlists.playlist.length
+    entries = playlistEntryCount(result)
     response = result instanceof Response ? result : envelope(params, result)
   } catch (error) {
     const failure = error instanceof ProtocolError ? error : error instanceof QQAuthExpiredError
