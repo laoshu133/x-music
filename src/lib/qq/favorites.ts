@@ -76,7 +76,7 @@ export type FavoriteMutationResult = {
   raw?: unknown
 }
 
-function buildQQFavoriteComm(login: QQLoginState) {
+export function buildQQFavoriteComm(login: QQLoginState) {
   if (!login.qqmusicKey) {
     throw new QQMusicError('QQ Music key is required for favorite requests', 401, {
       actionable: '重新完成 QQ 授权登录后再继续操作收藏。',
@@ -131,7 +131,7 @@ function buildFavoriteMutationPayload(
   songInfo: FavoriteSongInfo = {},
 ): FavoriteMutationPayload {
   const songId = resolveSongId(songInfo)
-  if (!Number.isFinite(songId)) {
+  if (!Number.isSafeInteger(songId) || songId <= 0) {
     throw new QQMusicError('QQ favorite sync requires numeric songId', 400, {
       actionable: 'Refresh the song from QQ Music search/playlist data so raw.songId is available before syncing favorites.',
       songmid,
@@ -183,13 +183,13 @@ function readRawNumber(raw: unknown, keys: string[]): number | undefined {
 }
 
 function mutationSucceeded(item: QQFavoriteMutationItem | undefined): boolean {
-  if (!item) return false
+  if (!item || (item.code !== 0 && item.code !== 80105)) return false
   const data = item.data
-  if (!data || typeof data !== 'object') return true
+  if (!data || typeof data !== 'object') return item.code === 0
   const record = data as { result?: unknown; ret?: unknown; retCode?: unknown }
-  const resultCode = record.retCode ?? record.ret
+  const resultCode = record.retCode ?? record.ret ?? (typeof record.result === 'number' ? record.result : undefined)
   if (resultCode !== undefined && resultCode !== 0) return false
-  if (item.code === 0 || item.code === undefined) return true
+  if (item.code === 0) return true
   return item.code === 80105 && resultCode === 0
 }
 
@@ -197,7 +197,7 @@ function assertRemoteSuccess(data: QQFavoriteMutationResponse, action: string) {
   if (data.code === 0 && mutationSucceeded(data.req_0 ?? data.req)) return
 
   throw new QQMusicError(`QQ favorite ${action} request was rejected`, 502, {
-    actionable: 'QQ 音乐拒绝了收藏写入，系统会在授权刷新后自动重试。',
+    actionable: 'QQ 音乐拒绝了收藏写入。',
     response: data,
   })
 }
@@ -212,6 +212,7 @@ export async function getQQFavoriteSongs(input: {
   const limit = input.limit ?? 50
 
   const data = await qqSignedEncryptedPost<QQFavoriteListResponse>(buildFavoriteListPayload(login, page, limit), {
+    signal: AbortSignal.timeout(10_000),
     headers: {
       cookie: login.cookie,
       referer: 'https://y.qq.com/n/ryqq/profile/like/song',
@@ -226,6 +227,9 @@ export async function getQQFavoriteSongs(input: {
     })
   }
 
+  if (!Array.isArray(item.data?.songlist) && item.data?.total_song_num !== 0 && item.data?.total !== 0) {
+    throw new QQMusicError('Missing QQ favorite list', 502)
+  }
   const list = compactSongs(item.data?.songlist ?? [])
   const total = item.data?.total_song_num ?? item.data?.total ?? list.length
   return {
@@ -254,11 +258,13 @@ export async function setQQFavoriteSong(input: {
   }
   if (!Number.isFinite(resolveSongId(songInfo))) {
     const detail = await getQQSongDetail(input.songmid)
+    if (detail.songmid !== input.songmid) throw new QQMusicError('QQ returned a different song', 502)
     songInfo.raw = detail.raw
   }
   const data = await qqSignedEncryptedPost<QQFavoriteMutationResponse>(
     buildFavoriteMutationPayload(login, input.songmid, input.favorited, songInfo),
     {
+      signal: AbortSignal.timeout(10_000),
       headers: {
         cookie: login.cookie,
         referer: 'https://y.qq.com/n/ryqq/profile/like/song',
@@ -272,6 +278,7 @@ export async function setQQFavoriteSong(input: {
     favorited: input.favorited,
   })
 
+  if (!verified) throw new QQMusicError('QQ favorite verification unavailable', 502)
   return {
     source: 'tx',
     songmid: input.songmid,
@@ -297,6 +304,7 @@ export async function isQQSongFavorited(input: {
       },
     },
   }, {
+    signal: AbortSignal.timeout(10_000),
     headers: {
       cookie: login.cookie,
       referer: 'https://y.qq.com/n/ryqq/profile/like/song',
@@ -322,7 +330,7 @@ async function verifyFavoriteMutation(input: {
     if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 150))
   }
   throw new QQMusicError('QQ Music favorite state did not match the requested action', 502, {
-    actionable: 'QQ 收藏写入未生效，系统会保留本地操作并自动重试。',
+    actionable: 'QQ 收藏写入未生效。',
     songmid: input.songmid,
     expected: input.favorited,
   })

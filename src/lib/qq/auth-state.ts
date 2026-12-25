@@ -15,7 +15,7 @@ export class QQAuthExpiredError extends QQMusicError {
   constructor(message = 'QQ authorization has expired. Reauthorize QQ Music to continue.', payload?: unknown) {
     super(message, 401, {
       code: 'QQ_AUTH_EXPIRED',
-      actionable: '重新完成 QQ 授权登录后再继续使用 XMusic。',
+      actionable: '请重新授权 QQ 音乐后重试。',
       ...(payload && typeof payload === 'object' ? payload as Record<string, unknown> : { detail: payload }),
     })
     this.name = 'QQAuthExpiredError'
@@ -134,7 +134,7 @@ export function qqAuthExpiredResponse(error?: unknown): Response {
   return Response.json({
     error: '当前帐号需要完成 QQ 授权。',
     code: 'QQ_AUTH_REQUIRED',
-    actionable: '完成或刷新当前帐号的 QQ 授权后再继续使用 XMusic。',
+    actionable: '请在首页完成或刷新 QQ 授权后重试。',
   }, { status: 428 })
 }
 

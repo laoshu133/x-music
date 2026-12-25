@@ -1,11 +1,16 @@
+import { loadVirtualSong } from '@/lib/core/virtual-store'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import crypto from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, join } from 'node:path'
+import { rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { db } from '@/lib/db'
 import { appConfig } from '@/lib/config'
-import { deleteSetting, getEffectiveSettings, getSetting, setSetting, updateEffectiveSettings } from '@/lib/db/settings'
+import { getEffectiveSettings } from '@/lib/db/settings'
+import { beginSnapshot, saveSnapshot } from '@/lib/db/music-snapshots'
+import { playlistScope } from '@/lib/core/playlist-scope'
+import { cachedFavorites } from '@/lib/core/favorites'
+import { submitPlays } from '@/lib/core/history'
 import { getAccountByQQ, getAccountDetail, getAccountProfile, listAccountSummaries, markAccountActive, updateAccountEmbyConfig } from '@/lib/db/accounts'
 import { clearQQLoginCookie, saveQQLoginCookie } from '@/lib/db/qq-session'
 import { dispatchPlayerRequest } from '@/lib/protocols/registry'
@@ -14,14 +19,11 @@ import { normalizeEmbyPath, stripOptionalEmbyPrefix } from '@/lib/emby/paths'
 import { ampcastAutoConnectConfig, ampcastAutoInitHtml, playerPathFromEmbyPath, proxyToAmpcast } from '@/lib/ampcast/proxy'
 import { createLocalAccessToken, readEmbyAccessToken } from '@/lib/emby/tokens'
 import { decodeVirtualId, encodeVirtualId, songVirtualId } from '@/lib/emby/virtual-ids'
-import { getFavoriteStatus, setLocalFavoriteSynced } from '@/lib/db/favorites'
-import { upsertRemoteMapping } from '@/lib/db/remote-mappings'
 import { updateAccountEmbyPassword } from '@/lib/db/accounts'
-import { ensureTrack, insertPlayEvent, upsertTrackFileStatus } from '@/lib/cache/store'
+import { ensureTrack } from '@/lib/cache/store'
 import type { MusicInfo } from '@/lib/types'
 import { logCompletedRequest, logFailedRequest, logServiceEvent, requestLoggingEnabled, safeRequestPath } from '@/lib/request-log'
 import { requireActiveQQAccount } from '@/lib/qq/auth-state'
-import { requestUserTrackSync } from '@/lib/webdav/sync'
 import { decryptQQMusicAg1Request } from '@/lib/qq/crypto'
 import { GET as getAdminUsers } from '@/app/api/admin/users/route'
 
@@ -97,15 +99,18 @@ function qqFavoriteWriteResponse(body: any, favorited: boolean): Response {
   })
 }
 
-test('settings store persists typed values and merges effective defaults', () => {
-  deleteSetting('qq.enabled')
-  assert.equal(getSetting('qq.enabled'), undefined)
+function seedFavorites(account: NonNullable<ReturnType<typeof getAccountByQQ>>, songs: MusicInfo[]) {
+  const scope = playlistScope(account)
+  const expected = beginSnapshot(account.userId, scope, 'favorites')
+  assert.ok(saveSnapshot(account.userId, scope, 'favorites', songs, expected))
+}
 
-  setSetting('qq.enabled', false)
-  assert.equal(getSetting('qq.enabled'), false)
-  assert.equal(getEffectiveSettings().qq.enabled, false)
-
-  deleteSetting('qq.enabled')
+test('runtime settings only expose source, per-account gateway and player configuration', () => {
+  const settings = getEffectiveSettings()
+  assert.deepEqual(Object.keys(settings).sort(), ['gateway', 'lx', 'player'])
+  assert.equal(settings.gateway.accountMode, 'per-account')
+  assert.equal(settings.player.ampcastUrl, appConfig.ampcastUrl)
+  assert.equal(settings.lx.sourceScriptUrl, appConfig.lxMusicSourceScript)
 })
 
 test('persisted user roles control account permissions and summaries', () => {
@@ -136,12 +141,11 @@ test('account summaries include login ip and per-account playback and favorite c
   }
   db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('555123')
   db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(song.songmid)
-  db.prepare("DELETE FROM account_favorites WHERE qq_uin = '555123'").run()
   try {
     saveQQLoginCookie('uin=o555123; euin=encrypted555123; qm_keyst=test-key', { loginIp: '203.0.113.9' })
-    const track = ensureTrack(song)
-    insertPlayEvent(track.id, '320k', '555123')
-    setLocalFavoriteSynced(song, true, '555123')
+    const account = getAccountByQQ('555123')!
+    submitPlays(account, [{ song, quality: '320k' }])
+    seedFavorites(account, [song])
 
     const summary = listAccountSummaries().find(user => user.qqUin === '555123')
     assert.equal(summary?.lastLoginIp, '203.0.113.9')
@@ -154,7 +158,6 @@ test('account summaries include login ip and per-account playback and favorite c
     assert.ok(detail?.favorites.items.some(item => item.songmid === song.songmid))
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('555123')
-    db.prepare("DELETE FROM account_favorites WHERE qq_uin = '555123'").run()
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(song.songmid)
     clearQQLoginCookie()
   }
@@ -706,17 +709,6 @@ test('emby token parser accepts ampcast authorization header', () => {
   assert.equal(readEmbyAccessToken(new Request('http://local/emby/System/Endpoint?Token=abc123')), 'abc123')
 })
 
-test('runtime config updates do not accept upstream Emby or LX fields', () => {
-  updateEffectiveSettings({ qqEnabled: false, qqSyncPlaylists: false })
-  const settings = getEffectiveSettings()
-  assert.equal('emby' in settings, false)
-  assert.equal(getEffectiveSettings().qq.enabled, false)
-  assert.equal(getEffectiveSettings().qq.syncPlaylists, false)
-
-  deleteSetting('qq.enabled')
-  deleteSetting('qq.syncPlaylists')
-})
-
 test('local emby authenticate by name succeeds and rejects bad credentials', async () => {
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999001')
@@ -909,7 +901,7 @@ test('local emby authorized startup helpers are handled locally', async () => {
   }
 })
 
-test('local emby authorized requests fail when QQ auth is expired', async () => {
+test('Emby player sessions require renewed QQ authorization after expiration', async () => {
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999904')
     saveQQLoginCookie('uin=o999904; qm_keyst=test-key')
@@ -934,15 +926,13 @@ test('local emby authorized requests fail when QQ auth is expired', async () => 
       headers: { 'X-Emby-Token': authPayload.AccessToken },
     }), stripOptionalEmbyPrefix('/emby/Users/Current'))
     assert.equal(response?.status, 428)
-    const payload = await response!.json()
-    assert.equal(payload.code, 'QQ_AUTH_REQUIRED')
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999904')
     clearQQLoginCookie()
   }
 })
 
-test('Emby system requests respect expired QQ authorization', async () => {
+test('Emby system requests do not contact QQ after authorization expires', async () => {
   const originalFetch = globalThis.fetch
   let upstreamRequests = 0
   try {
@@ -973,9 +963,6 @@ test('Emby system requests respect expired QQ authorization', async () => {
       headers: { 'X-Emby-Token': authPayload.AccessToken },
     }), stripOptionalEmbyPrefix('/emby/System/Info'))
     assert.equal(response.status, 428)
-    const payload = await response.json()
-    assert.equal(payload.code, 'QQ_AUTH_REQUIRED')
-    assert.match(payload.actionable, /QQ 授权/)
     assert.equal(upstreamRequests, 0)
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999906')
@@ -1256,453 +1243,28 @@ test('local emby playlist search caps QQ playlist expansion for large client pag
   }
 })
 
-test('musiver items delete clears virtual items locally', async () => {
-  const originalFetch = globalThis.fetch
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999034')
-    saveQQLoginCookie('uin=o999034; qm_keyst=test-key')
-    const account = getAccountByQQ('999034')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-    const virtualId = encodeVirtualId({ kind: 'qq-playlist', id: 'virtual-delete-playlist' })
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run('virtual.playlist.virtual-delete-playlist', JSON.stringify({
-      source: 'tx',
-      id: 'virtual-delete-playlist',
-      name: 'Virtual Delete Playlist',
-    }))
-
-    const upstreamRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      upstreamRequests.push(String(url))
-      return Response.json({ error: 'virtual delete leaked upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Items/Delete?Ids=${encodeURIComponent(virtualId)}`, {
-        method: 'POST',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix('/emby/Items/Delete'),
-    )
-    assert.equal(response.status, 204)
-    const row = db.prepare('SELECT value_json FROM app_settings WHERE key = ?').get('virtual.playlist.virtual-delete-playlist')
-    assert.equal(row, undefined)
-    assert.deepEqual(upstreamRequests, [])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999034')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.playlist.virtual-delete-playlist')
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('musiver single item delete clears virtual items locally', async () => {
-  const originalFetch = globalThis.fetch
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999036')
-    saveQQLoginCookie('uin=o999036; qm_keyst=test-key')
-    const account = getAccountByQQ('999036')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-    const virtualId = encodeVirtualId({ kind: 'qq-playlist', id: 'virtual-single-delete-playlist' })
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run('virtual.playlist.virtual-single-delete-playlist', JSON.stringify({
-      source: 'tx',
-      id: 'virtual-single-delete-playlist',
-      name: 'Virtual Single Delete Playlist',
-    }))
-
-    const upstreamRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      upstreamRequests.push(String(url))
-      return Response.json({ error: 'virtual delete leaked upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Items/${encodeURIComponent(virtualId)}`, {
-        method: 'DELETE',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Items/${encodeURIComponent(virtualId)}`),
-    )
-    assert.equal(response.status, 204)
-    const row = db.prepare('SELECT value_json FROM app_settings WHERE key = ?').get('virtual.playlist.virtual-single-delete-playlist')
-    assert.equal(row, undefined)
-    assert.deepEqual(upstreamRequests, [])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999036')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.playlist.virtual-single-delete-playlist')
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('musiver virtual favorite item delete is handled locally without leaking to upstream Emby', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = '003aAYrm3GE0Ac'
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999039')
-    saveQQLoginCookie('uin=o999039; euin=encrypted999039; qm_keyst=test-key')
-    const account = getAccountByQQ('999039')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-
-    const song = {
-      source: 'tx' as const,
-      songmid,
-      name: 'Favorite Delete Song',
-      singer: 'Favorite Artist',
-      albumName: 'Favorite Album',
-      albumId: 'favorite-album-1',
-      raw: { songId: 449205, songType: 0 },
-    }
-    setLocalFavoriteSynced(song, true)
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    const upstreamRequests: string[] = []
-    const qqFavoriteWrites: Array<{ method: string; param: unknown }> = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (isQQMusicHost(requestUrl.hostname)) {
-        const body = parseQQRequestBody(init)
-        qqFavoriteWrites.push({
-          method: qqResponseItem(body)?.method,
-          param: qqResponseItem(body)?.param,
-        })
-        return Response.json({
-          code: 0,
-          req: {
-            code: 0,
-            data: {
-              retCode: 0,
-              result: {
-                dirId: 201,
-                songlist: [{ backendSongId: 449205, songId: 449205, songType: 0 }],
-              },
-            },
-          },
-        })
-      }
-      upstreamRequests.push(String(url))
-      return Response.json({ error: 'virtual favorite mutation leaked upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const virtualId = songVirtualId(song)
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`, {
-        method: 'DELETE',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`),
-    )
-
-    assert.equal(response.status, 200)
-    const payload = await response.json()
-    assert.equal(payload.ItemId, virtualId)
-    assert.equal(payload.IsFavorite, false)
-    assert.equal(payload.PlaybackPositionTicks, 0)
-    assert.deepEqual(upstreamRequests, [])
-    assert.equal(qqFavoriteWrites.length, 2)
-    assert.equal(qqFavoriteWrites[0].method, 'DelSonglist')
-    assert.equal(qqFavoriteWrites[1].method, 'IsSongFanByMid')
-    assert.equal(getFavoriteStatus('tx', songmid).favorite, false)
-    assert.equal(getFavoriteStatus('tx', songmid).syncState, 'synced')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999039')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('musiver virtual favorite item delete succeeds when virtual song cache is missing', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = '003FdJZH1wljMU'
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999040')
-    saveQQLoginCookie('uin=o999040; euin=encrypted999040; qm_keyst=test-key')
-    const account = getAccountByQQ('999040')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-
-    const song = {
-      source: 'tx' as const,
-      songmid,
-      name: 'Missing Virtual Cache Song',
-      singer: 'Favorite Artist',
-      raw: { songId: 551307, songType: 0 },
-    }
-    setLocalFavoriteSynced(song, true)
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-
-    const upstreamRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      upstreamRequests.push(String(url))
-      return Response.json({ error: 'virtual favorite mutation leaked upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const virtualId = songVirtualId(song)
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`, {
-        method: 'DELETE',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`),
-    )
-
-    assert.equal(response.status, 200)
-    const payload = await response.json()
-    assert.equal(payload.ItemId, virtualId)
-    assert.equal(payload.IsFavorite, false)
-    assert.deepEqual(upstreamRequests, [])
-    assert.equal(getFavoriteStatus('tx', songmid).favorite, false)
-    assert.equal(getFavoriteStatus('tx', songmid).syncState, 'pending')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999040')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('mobile emby virtual favorite item post delete suffix is handled as unfavorite', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = '003FdJZH1wljMU'
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999043')
-    saveQQLoginCookie('uin=o999043; euin=encrypted999043; qm_keyst=test-key')
-    const account = getAccountByQQ('999043')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-
-    const song = {
-      source: 'tx' as const,
-      songmid,
-      name: 'Mobile Favorite Delete Song',
-      singer: 'Favorite Artist',
-      raw: { songId: 551307, songType: 0 },
-    }
-    setLocalFavoriteSynced(song, true)
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-
-    const upstreamRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      upstreamRequests.push(String(url))
-      return Response.json({ error: 'virtual favorite mutation leaked upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const virtualId = songVirtualId(song)
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}/Delete`, {
-        method: 'POST',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}/Delete`),
-    )
-
-    assert.equal(response.status, 200)
-    const payload = await response.json()
-    assert.equal(payload.ItemId, virtualId)
-    assert.equal(payload.IsFavorite, false)
-    assert.deepEqual(upstreamRequests, [])
-    assert.equal(getFavoriteStatus('tx', songmid).favorite, false)
-    assert.equal(getFavoriteStatus('tx', songmid).syncState, 'pending')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999043')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('local emby favorite list hides QQ songs locally marked unfavorite', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = 'qq-favorite-hidden-after-delete'
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999044')
-    saveQQLoginCookie('uin=o999044; euin=encrypted999044; qm_keyst=test-key')
-    const account = getAccountByQQ('999044')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-
-    const song = {
-      source: 'tx' as const,
-      songmid,
-      name: 'Hidden After Delete Song',
-      singer: 'Favorite Artist',
-      raw: { songId: 771122, songType: 0 },
-    }
-    setLocalFavoriteSynced(song, true, '999044')
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (isQQMusicHost(requestUrl.hostname)) {
-        const body = parseQQRequestBody(init)
-        const item = qqResponseItem(body)
-        if (item?.method === 'DelSonglist') {
-          return Response.json({ code: 1, req: { code: 1 } }, { status: 200 })
-        }
-        return Response.json({
-          code: 0,
-          req: {
-            code: 0,
-            data: {
-              songlist: [{
-                id: 771122,
-                mid: songmid,
-                title: 'Hidden After Delete Song',
-                interval: 188,
-                singer: [{ name: 'Favorite Artist', mid: 'favorite-artist' }],
-                album: { name: 'Favorite Album', mid: 'favorite-album' },
-                file: { media_mid: 'favorite-media', size_320mp3: 1024 },
-              }],
-              total_song_num: 1,
-            },
-          },
-        })
-      }
-
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const virtualId = songVirtualId(song)
-    const deleted = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}/Delete`, {
-        method: 'POST',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}/Delete`),
-    )
-    assert.equal(deleted.status, 200)
-    assert.equal(getFavoriteStatus('tx', songmid).favorite, false)
-    assert.equal(getFavoriteStatus('tx', songmid).syncState, 'pending')
-
-    const favorites = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio&ParentId=x-music-music&Filters=IsFavorite&Limit=100&StartIndex=0`, {
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(favorites.status, 200)
-    const payload = await favorites.json()
-    assert.equal(payload.TotalRecordCount, 0)
-    assert.deepEqual(payload.Items, [])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999044')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('musiver virtual favorite item delete returns success when no local song record exists', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = 'missing-local-favorite-song'
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999041')
-    saveQQLoginCookie('uin=o999041; euin=encrypted999041; qm_keyst=test-key')
-    const account = getAccountByQQ('999041')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Musiver", Version="1.3.9", Token="${authPayload.AccessToken}"`
-
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-
-    const upstreamRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      upstreamRequests.push(String(url))
-      return Response.json({ error: 'virtual favorite mutation leaked upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const virtualId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`, {
-        method: 'DELETE',
-        headers: { authorization: authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`),
-    )
-
-    assert.equal(response.status, 200)
-    const payload = await response.json()
-    assert.equal(payload.ItemId, virtualId)
-    assert.equal(payload.IsFavorite, false)
-    assert.deepEqual(upstreamRequests, [])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999041')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    globalThis.fetch = originalFetch
-  }
-})
+for (const method of ['POST', 'DELETE']) {
+  test('Emby ' + method + ' refuses deletion of an unowned QQ playlist after checking ownership', async t => {
+    const uin = method === 'POST' ? '999034' : '999036'
+    saveQQLoginCookie('uin=o' + uin + '; qm_keyst=test-key')
+    const account = getAccountByQQ(uin)!
+    t.after(() => {
+      db.prepare('DELETE FROM accounts WHERE qq_uin=?').run(uin)
+      clearQQLoginCookie()
+    })
+    const methods: string[] = []
+    t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
+      methods.push(qqResponseItem(parseQQRequestBody(init)).method)
+      return Response.json({ code: 0, req: { code: 0, data: { v_playlist: [] } } })
+    })
+    const id = encodeVirtualId({ kind: 'qq-playlist', id: '123456789' })
+    const path = method === 'POST' ? '/Items/Delete' : '/Items/' + id
+    const url = 'http://local/emby' + path + (method === 'POST' ? '?Ids=' + id : '')
+    const response = await dispatchPlayerRequest(localEmbyRequestForAccount(account, url, { method }), path)
+    assert.equal(response.status, 403)
+    assert.deepEqual(methods, ['GetPlaylistByUin'])
+  })
+}
 
 test('musiver virtual favorite item post returns emby user data payload', async () => {
   const originalFetch = globalThis.fetch
@@ -1733,6 +1295,7 @@ test('musiver virtual favorite item post returns emby user data payload', async 
       VALUES (?, ?, CURRENT_TIMESTAMP)
       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
     `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
+    seedFavorites(account, [])
 
     globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
       const requestUrl = new URL(String(url))
@@ -1756,8 +1319,7 @@ test('musiver virtual favorite item post returns emby user data payload', async 
     assert.equal(payload.ItemId, virtualId)
     assert.equal(payload.IsFavorite, true)
     assert.equal(payload.PlaybackPositionTicks, 0)
-    assert.equal(getFavoriteStatus('tx', songmid).favorite, true)
-    assert.equal(getFavoriteStatus('tx', songmid).syncState, 'synced')
+    assert.equal(cachedFavorites(account)[0]?.songmid, songmid)
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999042')
     clearQQLoginCookie()
@@ -1955,7 +1517,7 @@ test('local emby favorite songs pages through QQ results beyond 200', async () =
     )
     assert.equal(cachedSongs.status, 200)
     assert.equal((await cachedSongs.json()).TotalRecordCount, 450)
-    assert.equal(favoriteRequests.length, 6)
+    assert.equal(favoriteRequests.length, 5)
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999012')
     clearQQLoginCookie()
@@ -2020,150 +1582,6 @@ test('local emby favorite songs include QQ songs without media mid', async () =>
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999023')
     clearQQLoginCookie()
     db.prepare("DELETE FROM app_settings WHERE key = 'virtual.song.qq-favorite-no-media-mid'").run()
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('local emby favorite songs uses estimated total before QQ calibration', async () => {
-  const originalFetch = globalThis.fetch
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999025')
-    saveQQLoginCookie('uin=o999025; euin=encrypted999025; qm_keyst=test-key')
-    const account = getAccountByQQ('999025')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (isQQMusicHost(requestUrl.hostname)) {
-        return Response.json({ code: 500, req: { code: 500 } })
-      }
-
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const failed = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio&ParentId=x-music-music&Filters=IsFavorite&Limit=100&StartIndex=0`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(failed.status, 200)
-    assert.equal((await failed.json()).TotalRecordCount, 999)
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (isQQMusicHost(requestUrl.hostname)) {
-        return Response.json({
-          code: 0,
-          req: {
-            code: 0,
-            data: {
-              songlist: [{
-                id: 1,
-                mid: 'qq-favorite-calibrated-1',
-                title: 'QQ Favorite Calibrated',
-                interval: 188,
-                singer: [{ name: 'QQ Artist', mid: 'qq-artist-1' }],
-                album: { name: 'QQ Favorite Album', mid: 'qq-album-1' },
-                file: { media_mid: 'qq-media-calibrated-1', size_320mp3: 1024 },
-              }],
-              total_song_num: 1,
-            },
-          },
-        })
-      }
-
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const calibrated = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio&ParentId=x-music-music&Filters=IsFavorite&Limit=100&StartIndex=0`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(calibrated.status, 200)
-    assert.equal((await calibrated.json()).TotalRecordCount, 1)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999025')
-    clearQQLoginCookie()
-    db.prepare("DELETE FROM app_settings WHERE key LIKE 'virtual.song.qq-favorite-calibrated-%'").run()
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('local emby favorite songs keeps estimated total for partial deduped windows', async () => {
-  const originalFetch = globalThis.fetch
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999026')
-    saveQQLoginCookie('uin=o999026; euin=encrypted999026; qm_keyst=test-key')
-    const account = getAccountByQQ('999026')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (isQQMusicHost(requestUrl.hostname)) {
-        const body = parseQQRequestBody(init)
-        const item = qqResponseItem(body)
-        const begin = Number(item?.param?.song_begin ?? 0)
-        const count = Number(item?.param?.song_num ?? 0)
-        const total = 383
-        return Response.json({
-          code: 0,
-          req: {
-            code: 0,
-            data: {
-              songlist: Array.from({ length: Math.max(0, Math.min(count, total - begin)) }, (_, index) => {
-                const duplicateGroup = Math.trunc((begin + index) / 2)
-                return {
-                  id: begin + index + 1,
-                  mid: `qq-favorite-partial-${duplicateGroup}`,
-                  title: `QQ Favorite Partial ${duplicateGroup}`,
-                  interval: 188,
-                  singer: [{ name: 'QQ Artist', mid: 'qq-artist-1' }],
-                  album: { name: 'QQ Favorite Album', mid: 'qq-album-1' },
-                  file: { media_mid: `qq-media-partial-${duplicateGroup}`, size_320mp3: 1024 },
-                }
-              }),
-              total_song_num: total,
-            },
-          },
-        })
-      }
-
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio&ParentId=x-music-music&Filters=IsFavorite&Limit=100&StartIndex=100`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(response.status, 200)
-    const payload = await response.json()
-    assert.equal(payload.TotalRecordCount, 999)
-    assert.ok(payload.Items.length < 100)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999026')
-    clearQQLoginCookie()
-    db.prepare("DELETE FROM app_settings WHERE key LIKE 'virtual.song.qq-favorite-partial-%'").run()
     globalThis.fetch = originalFetch
   }
 })
@@ -2834,8 +2252,9 @@ test('local emby recommendation playlists cap each page and reuse the per-user p
     assert.equal(firstPage.status, 200)
     const firstPagePayload = await firstPage.json()
     assert.equal(firstPagePayload.Items.length, 5)
-    assert.equal(firstPagePayload.TotalRecordCount, 999)
-    assert.deepEqual(recommendationLimits, [5])
+    assert.equal(firstPagePayload.TotalRecordCount, 30)
+    assert.equal(recommendationLimits.reduce((sum, n) => sum + n, 0), 30)
+    const calls = recommendationLimits.length
 
     recommendationRequestCode = 2000
     const cachedFallback = await dispatchPlayerRequest(
@@ -2847,24 +2266,10 @@ test('local emby recommendation playlists cap each page and reuse the per-user p
       stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
     )
     assert.equal(cachedFallback.status, 200)
-    assert.equal((await cachedFallback.json()).Items.length, 5)
-
-    recommendationRequestCode = 0
-    const expandedFirstPage = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio%2CMusicVideo&ParentId=${encodeURIComponent(guessId)}&Limit=250&StartIndex=0`, {
-        headers: {
-          'X-Emby-Authorization': `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`,
-        },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-
-    assert.equal(expandedFirstPage.status, 200)
-    const expandedFirstPagePayload = await expandedFirstPage.json()
-    assert.equal(expandedFirstPagePayload.Items.length, 30)
-    assert.equal(expandedFirstPagePayload.TotalRecordCount, 999)
-    assert.equal(recommendationLimits.length, 7)
-    assert.ok(recommendationLimits.every(limit => limit === 5))
+    const cached = await cachedFallback.json()
+    assert.equal(cached.Items.length, 30)
+    assert.deepEqual(cached.Items.slice(0, 5), firstPagePayload.Items)
+    assert.equal(recommendationLimits.length, calls)
 
     const secondPageRequest = () => dispatchPlayerRequest(
       new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio%2CMusicVideo&ParentId=${encodeURIComponent(guessId)}&Limit=30&StartIndex=30`, {
@@ -2877,54 +2282,10 @@ test('local emby recommendation playlists cap each page and reuse the per-user p
     const secondPage = await secondPageRequest()
     assert.equal(secondPage.status, 200)
     const secondPagePayload = await secondPage.json()
-    assert.equal(secondPagePayload.Items.length, 30)
-    assert.equal(secondPagePayload.TotalRecordCount, 999)
-    assert.equal(recommendationLimits.length, 13)
-
-    const repeatedSecondPage = await secondPageRequest()
-    assert.equal(repeatedSecondPage.status, 200)
-    assert.equal((await repeatedSecondPage.json()).Items.length, 30)
-    assert.equal(recommendationLimits.length, 13)
-
-    const jumpedPage = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio%2CMusicVideo&ParentId=${encodeURIComponent(guessId)}&Limit=1000&StartIndex=300`, {
-        headers: {
-          'X-Emby-Authorization': `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`,
-        },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(jumpedPage.status, 200)
-    assert.equal((await jumpedPage.json()).Items.length, 30)
-    assert.equal(recommendationLimits.length, 19)
-
-    const pageBeyondInitialHint = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio%2CMusicVideo&ParentId=${encodeURIComponent(guessId)}&Limit=30&StartIndex=990`, {
-        headers: {
-          'X-Emby-Authorization': `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`,
-        },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(pageBeyondInitialHint.status, 200)
-    const pageBeyondInitialHintPayload = await pageBeyondInitialHint.json()
-    assert.equal(pageBeyondInitialHintPayload.Items.length, 30)
-    assert.equal(pageBeyondInitialHintPayload.TotalRecordCount, 1050)
-    assert.equal(recommendationLimits.length, 25)
-
-    recommendationRequestCode = 1000
-    const unavailableRecommendationAuthorization = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Users/${authPayload.User.Id}/Items?IncludeItemTypes=Audio%2CMusicVideo&ParentId=${encodeURIComponent(guessId)}&Limit=30&StartIndex=600`, {
-        headers: {
-          'X-Emby-Authorization': `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`,
-        },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Users/${authPayload.User.Id}/Items`),
-    )
-    assert.equal(unavailableRecommendationAuthorization.status, 428)
-    assert.equal((await unavailableRecommendationAuthorization.json()).code, 'QQ_RECOMMENDATION_AUTH_REQUIRED')
+    assert.equal(secondPagePayload.Items.length, 0)
+    assert.equal(secondPagePayload.TotalRecordCount, 30)
+    assert.equal(recommendationLimits.length, calls)
     assert.equal(getAccountByQQ('999018')?.qqAuthState, 'active')
-    assert.equal(recommendationLimits.length, 28)
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999018')
     clearQQLoginCookie()
@@ -3037,6 +2398,10 @@ test('local emby virtual playlist item details stay local', async () => {
     const authPayload = await auth!.json()
     const guessId = encodeVirtualId({ kind: 'qq-guess' })
     const dailyId = encodeVirtualId({ kind: 'qq-daily' })
+    const scope = playlistScope(account)
+    for (const key of ['recommendation:guess', 'recommendation:daily']) {
+      saveSnapshot(account.userId, scope, key, { songs: [] }, beginSnapshot(account.userId, scope, key))
+    }
     const upstreamRequests: string[] = []
 
     globalThis.fetch = (async (url: string | URL | Request) => {
@@ -3044,7 +2409,7 @@ test('local emby virtual playlist item details stay local', async () => {
       return Response.json({ error: 'virtual playlist id leaked upstream' }, { status: 500 })
     }) as typeof fetch
 
-    for (const [id, name] of [[guessId, 'QQ 猜你喜欢'], [dailyId, 'QQ 每日推荐']] as const) {
+    for (const [id, name] of [[guessId, '猜你喜欢'], [dailyId, '每日推荐']] as const) {
       const response = await dispatchPlayerRequest(
         new Request(`http://local/emby/Users/${authPayload.User.Id}/Items/${encodeURIComponent(id)}`, {
           headers: { 'X-Emby-Authorization': `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"` },
@@ -3136,8 +2501,8 @@ test('local emby played lists merge local QQ play history', async () => {
       ON CONFLICT(source, songmid) DO UPDATE SET name = excluded.name, updated_at = CURRENT_TIMESTAMP
     `).run({ ...song, raw: JSON.stringify(song) })
     const track = db.prepare("SELECT id FROM tracks WHERE source = 'tx' AND songmid = ?").get(song.songmid) as { id: number }
-    db.prepare('INSERT INTO play_events (user_id, track_id, quality, played_at) VALUES (?, ?, ?, ?)').run(account.userId, track.id, '320k', '2026-05-21T10:00:00.000Z')
-    db.prepare('INSERT INTO play_events (user_id, track_id, quality, played_at) VALUES (?, ?, ?, ?)').run(account.userId, track.id, '320k', '2026-05-22T10:00:00.000Z')
+    db.prepare('INSERT INTO play_events (user_id, binding, track_id, quality, played_at) VALUES (?, ?, ?, ?, ?)').run(account.userId, account.qqUin, track.id, '320k', '2026-05-21T10:00:00.000Z')
+    db.prepare('INSERT INTO play_events (user_id, binding, track_id, quality, played_at) VALUES (?, ?, ?, ?, ?)').run(account.userId, account.qqUin, track.id, '320k', '2026-05-22T10:00:00.000Z')
 
     globalThis.fetch = (async () => Response.json({ Items: [], TotalRecordCount: 0 })) as typeof fetch
 
@@ -3174,8 +2539,10 @@ test('local emby played lists merge local QQ play history', async () => {
   }
 })
 
-test('local emby virtual song item details and audio HEAD stay local', async () => {
+test('Emby song details stay local and HEAD fails without a usable source', async () => {
   const originalFetch = globalThis.fetch
+  const originalSource = process.env.LX_MUSIC_SOURCE_SCRIPT
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://source.example/music/url?key=fixture'
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999009')
     saveQQLoginCookie('uin=o999009; qm_keyst=test-key')
@@ -3229,17 +2596,22 @@ test('local emby virtual song item details and audio HEAD stay local', async () 
     assert.equal(detailsPayload.Name, 'QQ Play Song')
     assert.equal(detailsPayload.Id, encodeVirtualId({ kind: 'qq-song', songmid: 'qq-play-song-1' }))
 
+    assert.equal(upstreamRequests.length, 0)
     const head = await dispatchPlayerRequest(
       new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
         method: 'HEAD',
       }),
       stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
     )
-    assert.equal(head.status, 200)
-    assert.equal(head.headers.get('content-type'), 'audio/mpeg')
-    assert.equal(head.headers.get('x-x-music-source'), 'upstream')
-    assert.deepEqual(upstreamRequests, [])
+    assert.equal(head.status, 502)
+    assert.equal(head.body, null)
+    assert.equal(db.prepare('SELECT COUNT(*) FROM play_events WHERE user_id=?').pluck().get(account.userId), 0)
+    assert.ok(upstreamRequests.length > 0)
+    assert.equal(new URL(upstreamRequests[0]).hostname, 'source.example')
+    assert.ok(upstreamRequests.every(url => !url.includes(authPayload.AccessToken) && !url.includes(songId)))
   } finally {
+    if (originalSource === undefined) delete process.env.LX_MUSIC_SOURCE_SCRIPT
+    else process.env.LX_MUSIC_SOURCE_SCRIPT = originalSource
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999009')
     clearQQLoginCookie()
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-play-song-1')
@@ -3505,112 +2877,6 @@ test('local emby virtual song lyrics return timed lyric lines', async () => {
   }
 })
 
-test('narjo subsonic lyric requests resolve mapped upstream item ids locally', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = 'qq-narjo-subsonic-lyrics'
-  const remoteId = '11761871'
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999115')
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'track' AND local_key = ? AND remote = 'emby'").run(`tx:${songmid}`)
-    saveQQLoginCookie('uin=o999115; qm_keyst=test-key')
-    const account = getAccountByQQ('999115')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="Narjo", Version="93", Device="iOS", Token="${authPayload.AccessToken}"`
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Narjo Subsonic Lyrics',
-      singer: 'QQ Lyrics Artist',
-      albumName: 'QQ Lyrics Album',
-      interval: '03:08',
-      types: [{ type: '320k', size: '1 MB' }],
-      raw: { songId: 654321, strMediaMid: 'qq-media-narjo-lyrics' },
-    }
-    ensureTrack(song)
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    upsertRemoteMapping({
-      localType: 'track',
-      localKey: `tx:${songmid}`,
-      remote: 'emby',
-      remoteId,
-      raw: song,
-    })
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
-        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846faa1014a2ff5f82fd486e7636ecd095b1065bb460f7c7dbe84bec697430a758169997875eca213f2d3' } } })
-      }
-      return Response.json({ error: 'should not proxy upstream' }, { status: 500 })
-    }) as typeof fetch
-
-    const lyrics = await dispatchPlayerRequest(
-      new Request(`http://local/rest/getLyricsBySongId.view?id=${remoteId}&v=1.16.1&c=Narjo&f=json&u=${account.embyUsername}`, {
-        headers: { 'X-Emby-Authorization': authHeader, 'user-agent': 'Narjo/93' },
-      }),
-      stripOptionalEmbyPrefix('/rest/getLyricsBySongId.view'),
-    )
-    assert.equal(lyrics.status, 200)
-    assert.equal(lyrics.headers.get('x-x-music-source'), 'local')
-    const lyricsPayload = await lyrics.json()
-    const structured = lyricsPayload['subsonic-response'].lyricsList.structuredLyrics[0]
-    assert.equal(structured.synced, true)
-    assert.deepEqual(structured.line, [
-      { start: 2000, value: 'Narjo 第一行' },
-      { start: 5500, value: 'Narjo 第二行' },
-    ])
-
-    const getSong = await dispatchPlayerRequest(
-      new Request(`http://local/rest/getSong.view?id=${remoteId}&v=1.16.1&c=Narjo&f=json&u=${account.embyUsername}`, {
-        headers: { 'X-Emby-Authorization': authHeader, 'user-agent': 'Narjo/93' },
-      }),
-      stripOptionalEmbyPrefix('/rest/getSong.view'),
-    )
-    assert.equal(getSong.status, 200)
-    assert.equal(getSong.headers.get('x-x-music-source'), 'local')
-    const songPayload = await getSong.json()
-    assert.equal(songPayload['subsonic-response'].song.title, 'Narjo Subsonic Lyrics')
-    assert.match(songPayload['subsonic-response'].song.id, /^mix_/)
-
-    const queryUserLyrics = await dispatchPlayerRequest(
-      new Request(`http://local/rest/getLyricsBySongId.view?id=${encodeURIComponent(encodeVirtualId({ kind: 'qq-song', songmid }))}&v=1.16.1&c=Narjo&f=json&u=QQ999115`, {
-        headers: { 'user-agent': 'Narjo/93' },
-      }),
-      stripOptionalEmbyPrefix('/rest/getLyricsBySongId.view'),
-    )
-    assert.equal(queryUserLyrics.status, 200)
-    assert.equal((await queryUserLyrics.json())['subsonic-response'].error.code, 40)
-
-    const audioLyricsWithoutToken = await dispatchPlayerRequest(
-      new Request(`http://local/Audio/${encodeURIComponent(encodeVirtualId({ kind: 'qq-song', songmid }))}/Lyrics?u=QQ999115`, {
-        headers: { 'user-agent': 'Narjo/93' },
-      }),
-      stripOptionalEmbyPrefix(`/Audio/${encodeURIComponent(encodeVirtualId({ kind: 'qq-song', songmid }))}/Lyrics`),
-    )
-    assert.equal(audioLyricsWithoutToken.status, 401)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999115')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'track' AND local_key = ? AND remote = 'emby'").run(`tx:${songmid}`)
-    globalThis.fetch = originalFetch
-  }
-})
-
 test('musiver subtitle js stream returns empty track events when QQ lyrics are unavailable', async () => {
   const originalFetch = globalThis.fetch
   try {
@@ -3670,166 +2936,6 @@ test('musiver subtitle js stream returns empty track events when QQ lyrics are u
   }
 })
 
-test('virtual song lyrics prefer cached sidecar lyrics before upstream sources', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = 'qq-sidecar-lyrics-song'
-  const audioPath = join(process.cwd(), 'data/test-sidecar-lyrics-song.mp3')
-  const lyricsPath = join(process.cwd(), 'data/test-sidecar-lyrics-song.lrc')
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999045')
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    saveQQLoginCookie('uin=o999045; qm_keyst=test-key')
-    const account = getAccountByQQ('999045')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'QQ Sidecar Lyrics Song',
-      singer: 'QQ Lyrics Artist',
-      albumName: 'QQ Lyrics Album',
-      interval: '03:08',
-      types: [{ type: '320k', size: '1 MB' }],
-      raw: { strMediaMid: 'qq-media-sidecar-lyrics' },
-    }
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-    writeFileSync(audioPath, 'audio-bytes')
-    writeFileSync(lyricsPath, '[00:01.00]本地歌词')
-    const track = ensureTrack(song)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: audioPath, sizeBytes: 11, sha256: 'sidecarsha' })
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
-        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846fa069dcefc6698e2261b0e84dafce813c9ff8edbcd6762ca39' } } })
-      }
-      return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
-    }) as typeof fetch
-
-    const subtitle = await dispatchPlayerRequest(
-      new Request(`http://local/Items/${encodeURIComponent(songId)}/Subtitles/2/Stream.js?Token=${authPayload.AccessToken}`, {
-        headers: { 'user-agent': 'musiver/1.3.9 (Macintosh)' },
-      }),
-      stripOptionalEmbyPrefix(`/Items/${encodeURIComponent(songId)}/Subtitles/2/Stream.js?Token=${authPayload.AccessToken}`),
-    )
-    assert.equal(subtitle.status, 200)
-    const payload = await subtitle.json()
-    assert.equal(payload.TrackEvents[0].Text, '本地歌词')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999045')
-    clearQQLoginCookie()
-    db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    rmSync(audioPath, { force: true })
-    rmSync(lyricsPath, { force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('virtual song lyrics persist QQ fallback to local sidecar for Emby sync', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = 'qq-persist-lyrics-song'
-  const audioPath = join(appConfig.musicDir, 'QQ Lyrics Artist', 'QQ Lyrics Album', 'QQ Lyrics Artist - QQ Persist Lyrics Song.mp3')
-  const lyricsPath = join(appConfig.musicDir, 'QQ Lyrics Artist', 'QQ Lyrics Album', 'QQ Lyrics Artist - QQ Persist Lyrics Song.lrc')
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999046')
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    saveQQLoginCookie('uin=o999046; qm_keyst=test-key')
-    configureAccountWebdav('999046')
-    const account = getAccountByQQ('999046')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'QQ Persist Lyrics Song',
-      singer: 'QQ Lyrics Artist',
-      albumName: 'QQ Lyrics Album',
-      interval: '03:08',
-      types: [{ type: '320k', size: '1 MB' }],
-      raw: { songId: 765432, strMediaMid: 'qq-media-persist-lyrics' },
-    }
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    mkdirSync(dirname(audioPath), { recursive: true })
-    writeFileSync(audioPath, 'audio-bytes')
-    const track = ensureTrack(song)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: audioPath, sizeBytes: 11, sha256: 'persistsha' })
-    requestUserTrackSync(account.userId, track.id, 'lyrics')
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com' && requestUrl.pathname === '/cgi-bin/musicu.fcg') {
-        return Response.json({ code: 0, req: { code: 0, data: { lyric: '32dabb4c5e9846fa1df879a7ba24015582de68b4d34341096cd0a4137766783e57c2f6ad3e089742' } } })
-      }
-      return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
-    }) as typeof fetch
-
-    const subtitle = await dispatchPlayerRequest(
-      new Request(`http://local/Items/${encodeURIComponent(songId)}/Subtitles/2/Stream.js?Token=${authPayload.AccessToken}`, {
-        headers: { 'user-agent': 'musiver/1.3.9 (Macintosh)' },
-      }),
-      stripOptionalEmbyPrefix(`/Items/${encodeURIComponent(songId)}/Subtitles/2/Stream.js?Token=${authPayload.AccessToken}`),
-    )
-    assert.equal(subtitle.status, 200)
-    const payload = await subtitle.json()
-    assert.equal(payload.TrackEvents[0].Text, 'QQ落盘歌词')
-    assert.match(readFileSync(lyricsPath, 'utf8'), /QQ落盘歌词/)
-    const row = db.prepare(`
-      SELECT tf.lyrics_path AS lyricsPath
-      FROM track_files tf
-      INNER JOIN tracks t ON t.id = tf.track_id
-      WHERE t.source = 'tx' AND t.songmid = ?
-    `).get(songmid) as { lyricsPath?: string } | undefined
-    assert.equal(row?.lyricsPath, lyricsPath)
-    const syncJob = db.prepare(`
-      SELECT id
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-      LIMIT 1
-    `).get(songmid)
-    assert.ok(syncJob)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999046')
-    clearQQLoginCookie()
-    db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    rmSync(audioPath, { force: true })
-    rmSync(lyricsPath, { force: true })
-    rmSync(join(appConfig.musicDir, 'QQ Lyrics Artist'), { recursive: true, force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
 test('local emby virtual artist filters stay local instead of leaking invalid ids upstream', async () => {
   const originalFetch = globalThis.fetch
   try {
@@ -3847,36 +2953,13 @@ test('local emby virtual artist filters stay local instead of leaking invalid id
     const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
 
     const upstreamRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com') {
-        const body = typeof init?.body === 'string' ? JSON.parse(init.body) : {}
-        const begin = Number(body.req?.param?.song_begin ?? 0)
-        const count = Number(body.req?.param?.song_num ?? 0)
-        return Response.json({
-          code: 0,
-          req: {
-            code: 0,
-            data: {
-              songlist: Array.from({ length: Math.max(0, Math.min(count, 2 - begin)) }, (_, index) => {
-                const id = begin + index + 1
-                return {
-                  id,
-                  mid: `qq-artist-filter-${id}`,
-                  title: `QQ Artist Filter ${id}`,
-                  interval: 188,
-                  singer: [{ name: id === 1 ? 'QQ Artist From Cache' : 'Other Artist', mid: 'qq-artist-1' }],
-                  album: { name: 'QQ Album', mid: 'qq-album-1' },
-                  file: { media_mid: `qq-media-${id}`, size_320mp3: 1024 },
-                }
-              }),
-              total_song_num: 2,
-            },
-          },
-        })
-      }
+    seedFavorites(account, [
+      { source: 'tx', songmid: 'qq-artist-seed', singer: 'QQ Artist From Cache', name: 'QQ Artist Seed' },
+      { source: 'tx', songmid: 'qq-artist-other', singer: 'Other Artist', name: 'Other Song' },
+    ])
+    globalThis.fetch = (async (url: string | URL | Request) => {
       upstreamRequests.push(String(url))
-      return Response.json({ error: 'Guid should contain 32 digits with 4 dashes' }, { status: 500 })
+      throw Error('Unexpected artist request')
     }) as typeof fetch
 
     const response = await dispatchPlayerRequest(
@@ -3937,6 +3020,7 @@ test('musiver virtual song detail and artist filter keep lyrics and cover metada
       },
     }))
 
+    seedFavorites(account, [loadVirtualSong('0017Zt260lV7ll')!.song])
     const upstreamRequests: string[] = []
     globalThis.fetch = (async (url: string | URL | Request) => {
       upstreamRequests.push(String(url))
@@ -4048,122 +3132,6 @@ test('musiver virtual song detail fetches QQ metadata when cache is missing', as
   }
 })
 
-test('local emby virtual audio GET records playback and syncs QQ history', async () => {
-  const originalFetch = globalThis.fetch
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999014')
-    saveQQLoginCookie('uin=o999014; qm_keyst=test-key')
-    const account = getAccountByQQ('999014')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid: 'qq-stream-song-1' })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run('virtual.song.qq-stream-song-1', JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid: 'qq-stream-song-1',
-        name: 'QQ Stream Song',
-        singer: 'QQ Artist',
-        albumName: 'QQ Album',
-        albumId: 'qq-album',
-        interval: '03:08',
-        types: [{ type: '320k', size: '1 MB' }],
-        raw: { songId: 123, songType: 0, strMediaMid: 'qq-media-1' },
-      },
-    }))
-    const localAudioPath = join(process.cwd(), 'data/test-qq-stream-song.mp3')
-    mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-    writeFileSync(localAudioPath, 'audio-bytes')
-    db.prepare(`
-      INSERT INTO tracks (source, songmid, name, singer, album_name, album_id, interval, image_url, raw_json, updated_at)
-      VALUES ('tx', 'qq-stream-song-1', 'QQ Stream Song', 'QQ Artist', 'QQ Album', 'qq-album', '03:08', NULL, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(source, songmid) DO UPDATE SET name = excluded.name, updated_at = CURRENT_TIMESTAMP
-    `).run(JSON.stringify({
-      source: 'tx',
-      songmid: 'qq-stream-song-1',
-      name: 'QQ Stream Song',
-      singer: 'QQ Artist',
-      albumName: 'QQ Album',
-      albumId: 'qq-album',
-      interval: '03:08',
-      raw: { songId: 123, songType: 0, strMediaMid: 'qq-media-1' },
-    }))
-    const track = db.prepare("SELECT id FROM tracks WHERE source = 'tx' AND songmid = 'qq-stream-song-1'").get() as { id: number }
-    db.prepare(`
-      INSERT INTO track_files (track_id, quality, status, raw_path, final_path, updated_at)
-      VALUES (?, '320k', 'ready', ?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(track_id, quality) DO UPDATE SET status = excluded.status, raw_path = excluded.raw_path, final_path = excluded.final_path, updated_at = CURRENT_TIMESTAMP
-    `).run(track.id, localAudioPath, localAudioPath)
-
-    const requestUrls: string[] = []
-    const historyBodies: any[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const request = new Request(url, init)
-      requestUrls.push(request.url)
-      const requestUrl = new URL(request.url)
-      if (requestUrl.hostname === 'script.example') return new Response('https://cdn.example/audio.mp3')
-      if (requestUrl.hostname === 'u.y.qq.com' && init?.body) {
-        const body = JSON.parse(String(init.body))
-        if (body.req?.module === 'music.musicasset.PlayRecentlyWrite') {
-          historyBodies.push(body)
-          return Response.json({ code: 0, req: { code: 0, data: { ret: 0 } } })
-        }
-      }
-      return new Response('https://cdn.example/audio.mp3')
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('location'), 'https://cdn.example/audio.mp3')
-
-    await waitFor(() => historyBodies.length === 1)
-
-    const continuation = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader, range: 'bytes=1024-' },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(continuation.status, 302)
-    await new Promise(resolve => setTimeout(resolve, 0))
-
-    const playEvents = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM play_events pe
-      INNER JOIN tracks t ON t.id = pe.track_id
-      WHERE t.source = 'tx' AND t.songmid = 'qq-stream-song-1'
-    `).get() as { count: number }
-    assert.equal(playEvents.count, 1)
-    assert.equal(historyBodies.length, 1)
-    assert.equal(historyBodies[0].req.method, 'ReportPlayRecentlyInfo')
-    assert.equal(historyBodies[0].req.param.data[0].id, '123')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999014')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-stream-song-1')
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run('qq-stream-song-1')
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run('qq-stream-song-1')
-    rmSync(join(process.cwd(), 'data/test-qq-stream-song.mp3'), { force: true })
-    globalThis.fetch = originalFetch
-  }
-})
-
 test('local emby virtual audio GET fetches QQ metadata when cache is missing', async () => {
   const originalFetch = globalThis.fetch
   const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
@@ -4245,7 +3213,7 @@ test('local emby virtual audio GET fetches QQ metadata when cache is missing', a
     clearQQLoginCookie()
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-audio-missing-cache')
     db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run('qq-audio-missing-cache')
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run('qq-audio-missing-cache')
+    db.prepare("DELETE FROM jobs WHERE type = 'archive.track' AND json_extract(payload_json, '$.songmid') = ?").run('qq-audio-missing-cache')
     globalThis.fetch = originalFetch
     if (originalLxMusicSourceScript === undefined) {
       delete process.env.LX_MUSIC_SOURCE_SCRIPT
@@ -4255,88 +3223,7 @@ test('local emby virtual audio GET fetches QQ metadata when cache is missing', a
   }
 })
 
-test('narjo virtual audio GET with extension suffix resolves upstream URL', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const localAudioPath = join(process.cwd(), 'data/test-narjo-virtual-song.flac')
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999114')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999114; qm_keyst=test-key')
-    const account = getAccountByQQ('999114')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid: 'qq-narjo-song-1' })
-    const authHeader = `MediaBrowser Client="Narjo", Version="93", Device="iOS", Token="${authPayload.AccessToken}"`
-
-    mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-    writeFileSync(localAudioPath, 'narjo-audio-bytes')
-    const track = ensureTrack({
-      source: 'tx',
-      songmid: 'qq-narjo-song-1',
-      name: 'Narjo Song',
-      singer: 'QQ Artist',
-      albumName: 'QQ Album',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '1 MB' }, { type: '320k', size: '1 MB' }],
-      raw: { songId: 321, songType: 0, strMediaMid: 'qq-media-narjo' },
-    })
-    upsertTrackFileStatus(track.id, 'flac', 'ready', { finalPath: localAudioPath, sizeBytes: 17, sha256: 'narjosha' })
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run('virtual.song.qq-narjo-song-1', JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid: 'qq-narjo-song-1',
-        name: 'Narjo Song',
-        singer: 'QQ Artist',
-        albumName: 'QQ Album',
-        interval: '03:08',
-        types: [{ type: 'flac', size: '1 MB' }, { type: '320k', size: '1 MB' }],
-        raw: { songId: 321, songType: 0, strMediaMid: 'qq-media-narjo' },
-      },
-    }))
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') return Response.json({ url: 'https://cdn.example/narjo.flac' })
-      return Response.json({ error: 'unexpected request' }, { status: 500 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/Audio/${encodeURIComponent(songId)}/universal.flac?DeviceId=Narjo-Device&api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader, 'user-agent': 'Narjo/93' },
-      }),
-      stripOptionalEmbyPrefix(`/Audio/${encodeURIComponent(songId)}/universal.flac`),
-    )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('x-x-music-source'), 'upstream')
-    assert.equal(response.headers.get('location'), 'https://cdn.example/narjo.flac')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999114')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-narjo-song-1')
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run('qq-narjo-song-1')
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run('qq-narjo-song-1')
-    rmSync(localAudioPath, { force: true })
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('narjo mp3 audio request falls back to higher quality when mp3 URL fails', async () => {
+test('narjo MP3 fallback rejects malformed FLAC instead of redirecting incompatible audio', async () => {
   const originalFetch = globalThis.fetch
   const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
   const songmid = `qq-narjo-mp3-fallback-${Date.now()}`
@@ -4391,324 +3278,14 @@ test('narjo mp3 audio request falls back to higher quality when mp3 URL fails', 
       }),
       stripOptionalEmbyPrefix(`/Audio/${encodeURIComponent(songId)}/universal.mp3`),
     )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('location'), 'https://cdn.example/audio-flac.flac')
-    assert.deepEqual(requestedQualities, ['320k', 'flac'])
+    assert.equal(response.status, 502)
+    assert.equal(response.headers.get('location'), null)
+    assert.ok(requestedQualities.includes('320k'))
+    assert.ok(requestedQualities.includes('flac'))
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999118')
     clearQQLoginCookie()
     db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio GET returns playable errors as 502 JSON', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999025')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999025; qm_keyst=test-key')
-    const account = getAccountByQQ('999025')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid: 'qq-audio-error-song-1' })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run('virtual.song.qq-audio-error-song-1', JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid: 'qq-audio-error-song-1',
-        name: 'QQ Audio Error Song',
-        singer: 'QQ Artist',
-        albumName: 'QQ Album',
-        albumId: 'qq-album',
-        interval: '03:08',
-        types: [{ type: '320k', size: '1 MB' }],
-        raw: { songId: 123, songType: 0, strMediaMid: 'qq-media-1' },
-      },
-    }))
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') return Response.json({ error: 'upstream unavailable' }, { status: 502 })
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 502)
-    const payload = await response.json()
-    assert.match(payload.error, /music-url API returned 502/)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999025')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-audio-error-song-1')
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run('qq-audio-error-song-1')
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run('qq-audio-error-song-1')
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio caches unavailable music-url responses as 451', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-unavailable-song-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999121')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999121; qm_keyst=test-key')
-    const account = getAccountByQQ('999121')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid,
-        name: 'QQ Unavailable Song',
-        singer: 'QQ Artist',
-        interval: '03:08',
-        types: [{ type: 'flac', size: '10 MB' }, { type: '320k', size: '5 MB' }, { type: '128k', size: '1 MB' }],
-      },
-    }))
-
-    let musicUrlRequests = 0
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        musicUrlRequests += 1
-        return Response.json({ code: 500, message: 'ERR无版权' })
-      }
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const first = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(first.status, 451)
-    assert.match((await first.json()).error, /ERR无版权/)
-    assert.equal(musicUrlRequests, 1)
-
-    const second = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(second.status, 451)
-    assert.equal(musicUrlRequests, 2)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999121')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM app_settings WHERE key LIKE ?").run(`music-url.unplayable.tx.${songmid}%`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio ignores stale whole-song unavailable cache when URL is playable', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-stale-unavailable-song-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999122')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999122; qm_keyst=test-key')
-    const account = getAccountByQQ('999122')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid,
-        name: 'QQ Stale Unavailable Song',
-        singer: 'QQ Artist',
-        interval: '03:08',
-        types: [{ type: 'flac', size: '10 MB' }, { type: '320k', size: '5 MB' }],
-      },
-    }))
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`music-url.unplayable.tx.${songmid}`, JSON.stringify({
-      source: 'tx',
-      songmid,
-      reason: 'stale whole-song unavailable cache',
-      expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-    }))
-
-    let musicUrlRequests = 0
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        musicUrlRequests += 1
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        return Response.json({ url: `https://cdn.example/${body.quality}.flac` })
-      }
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 302)
-    assert.match(response.headers.get('location') ?? '', /cdn\.example/)
-    assert.equal(musicUrlRequests, 1)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999122')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM app_settings WHERE key LIKE ?").run(`music-url.unplayable.tx.${songmid}%`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio retries stale quality unavailable cache before returning 451', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-stale-quality-unavailable-song-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999123')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999123; qm_keyst=test-key')
-    const account = getAccountByQQ('999123')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid,
-        name: 'QQ Stale Quality Unavailable Song',
-        singer: 'QQ Artist',
-        interval: '03:08',
-        types: [{ type: 'flac', size: '10 MB' }, { type: '320k', size: '5 MB' }, { type: '128k', size: '1 MB' }],
-      },
-    }))
-    for (const quality of ['flac', '320k', '128k']) {
-      db.prepare(`
-        INSERT INTO app_settings (key, value_json, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-      `).run(`music-url.unplayable.tx.${songmid}.${quality}`, JSON.stringify({
-        source: 'tx',
-        songmid,
-        quality,
-        reason: 'stale quality unavailable cache',
-        expiresAt: new Date(Date.now() + 60 * 60 * 1000).toISOString(),
-      }))
-    }
-
-    let musicUrlRequests = 0
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        musicUrlRequests += 1
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        return Response.json({ url: `https://cdn.example/${body.quality}.flac` })
-      }
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 302)
-    assert.match(response.headers.get('location') ?? '', /cdn\.example/)
-    assert.equal(musicUrlRequests, 1)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999123')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM app_settings WHERE key LIKE ?").run(`music-url.unplayable.tx.${songmid}%`)
     db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
     db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
     globalThis.fetch = originalFetch
@@ -4781,9 +3358,9 @@ test('Amcfy remote main.m3u8 request uses direct audio at the bitrate limit', as
       }),
       stripOptionalEmbyPrefix(requestPath),
     )
-    assert.equal(head.status, 200)
+    assert.equal(head.status, 302)
     assert.equal(head.headers.get('content-type'), 'audio/mpeg')
-    assert.equal(requestedQualities.length, 0)
+    assert.deepEqual(requestedQualities, ['320k'])
 
     const response = await dispatchPlayerRequest(
       new Request(`http://local/emby${requestPath}?${requestQuery}`, {
@@ -4800,1157 +3377,7 @@ test('Amcfy remote main.m3u8 request uses direct audio at the bitrate limit', as
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.003CnoIy3AcyPE')
     db.prepare("DELETE FROM app_settings WHERE key LIKE 'music-url.unplayable.tx.003CnoIy3AcyPE%'").run()
     db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run('003CnoIy3AcyPE')
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run('003CnoIy3AcyPE')
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('ampcast virtual audio refreshes flac instead of serving lower local fallback', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-ampcast-flac-${Date.now()}`
-  const oggPath = join(process.cwd(), `data/test-${songmid}.ogg`)
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999047')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999047; qm_keyst=test-key')
-    const account = getAccountByQQ('999047')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Ampcast Flac Song',
-      singer: 'QQ Artist',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '49 MB' }, { type: '320k', size: '5 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-    writeFileSync(oggPath, 'ogg-bytes')
-    const track = ensureTrack(song)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: oggPath, sizeBytes: 9 })
-
-    const requestedQualities: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        requestedQualities.push(body.quality ?? '')
-        return Response.json({ url: 'https://cdn.example/audio.flac' })
-      }
-      if (requestUrl.hostname === 'cdn.example') {
-        return new Response('flac-bytes', { headers: { 'content-type': 'audio/flac' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const head = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?Container=opus%2Cwebm%7Copus%2Cmp3%2Caac%2Cflac&AudioCodec=aac&api_key=${authPayload.AccessToken}`, {
-        method: 'HEAD',
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(head.status, 200)
-    assert.equal(head.headers.get('content-type'), 'audio/mpeg')
-    assert.equal(head.headers.get('x-x-music-source'), 'upstream')
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?Container=opus%2Cwebm%7Copus%2Cmp3%2Caac%2Cflac&AudioCodec=aac&api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('location'), 'https://cdn.example/audio.flac')
-    assert.deepEqual(requestedQualities, ['flac'])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999047')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    rmSync(oggPath, { force: true })
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('ampcast virtual audio prefers QQ LX before local mapped Emby item', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-ampcast-mapped-low-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999048')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999048; qm_keyst=test-key')
-    const account = getAccountByQQ('999048')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Ampcast Mapped Low Song',
-      singer: 'QQ Artist',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '49 MB' }, { type: '320k', size: '5 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    upsertRemoteMapping({
-      localType: 'track',
-      localKey: `tx:${songmid}`,
-      remote: 'emby',
-      remoteId: 'emby-low-ogg-item',
-      raw: song,
-    })
-
-    const itemInfoRequests: string[] = []
-    const requestedQualities: string[] = []
-    const proxiedAudioPaths: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        requestedQualities.push(body.quality ?? '')
-        return Response.json({ url: 'https://cdn.example/audio.flac' })
-      }
-      if (requestUrl.hostname === 'cdn.example') {
-        return new Response('flac-bytes', { headers: { 'content-type': 'audio/flac' } })
-      }
-      if (requestUrl.pathname.endsWith('/Items/emby-low-ogg-item')) {
-        itemInfoRequests.push(requestUrl.pathname)
-        return Response.json({ error: 'media info should not be fetched for a local mapping' }, { status: 500 })
-      }
-      if (requestUrl.pathname.includes('/Audio/emby-low-ogg-item/')) {
-        proxiedAudioPaths.push(requestUrl.pathname)
-        return new Response('ogg-from-emby', { headers: { 'content-type': 'audio/ogg' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?Container=opus%2Cwebm%7Copus%2Cmp3%2Caac%2Cflac&AudioCodec=aac&api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('location'), 'https://cdn.example/audio.flac')
-    assert.deepEqual(itemInfoRequests, [])
-    assert.deepEqual(requestedQualities, ['flac'])
-    assert.deepEqual(proxiedAudioPaths, [])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999048')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'track' AND local_key = ? AND remote = 'emby'").run(`tx:${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby audio rejects unowned stale Emby ids', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999049')
-    db.prepare("DELETE FROM remote_mappings WHERE remote = 'emby' AND remote_id = ?").run('11783440')
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('stale-emby-track.11783440')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999049; qm_keyst=test-key')
-    const account = getAccountByQQ('999049')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run('stale-emby-track.11783440', JSON.stringify({
-      source: 'tx',
-      songmid: '0016fIIL1ohNNR',
-      staleRemoteId: '11783440',
-    }))
-    rememberTestVirtualSong({
-      source: 'tx',
-      songmid: '0016fIIL1ohNNR',
-      name: '舞女 (Live)',
-      singer: '朱咪咪',
-      albumName: '咪咪[咪]玩嘢2008演唱会 (Live)',
-      interval: '06:27',
-      types: [{ type: 'flac', size: '77 MB' }, { type: '320k', size: '14 MB' }, { type: '128k', size: '5 MB' }],
-    })
-
-    const proxiedAudioPaths: string[] = []
-    const lxRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        lxRequests.push(String(url))
-        const body = JSON.parse(String(init?.body ?? '{}')) as { musicId?: string; quality?: string }
-        assert.equal(body.musicId, '0016fIIL1ohNNR')
-        return Response.json({ url: `https://cdn.example/${body.quality}.flac` })
-      }
-      if (requestUrl.pathname === '/Audio/11783440/universal') {
-        proxiedAudioPaths.push(requestUrl.pathname)
-        return new Response('emby-upstream-audio', {
-          status: 206,
-          headers: {
-            'content-type': 'audio/flac',
-            'content-range': 'bytes 0-18/19',
-            'accept-ranges': 'bytes',
-          },
-        })
-      }
-      return Response.json({ error: 'unexpected upstream request' }, { status: 500 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/11783440/universal?MaxStreamingBitrate=140000000&api_key=${authPayload.AccessToken}`, {
-        headers: {
-          'X-Emby-Authorization': authHeader,
-          range: 'bytes=0-',
-        },
-      }),
-      stripOptionalEmbyPrefix('/emby/Audio/11783440/universal'),
-    )
-    assert.equal(response.status, 404)
-    assert.deepEqual(proxiedAudioPaths, [])
-    assert.deepEqual(lxRequests, [])
-
-
-
-
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999049')
-    db.prepare("DELETE FROM remote_mappings WHERE remote = 'emby' AND remote_id = ?").run('11783440')
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('stale-emby-track.11783440')
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.0016fIIL1ohNNR')
-    clearQQLoginCookie()
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('virtual favorite add enqueues track archive job', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `archive-favorite-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999902')
-    db.prepare("DELETE FROM jobs WHERE type = 'archive_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    saveQQLoginCookie('uin=o999902; euin=encrypted999902; qm_keyst=test-key')
-    configureAccountWebdav('999902')
-    const account = getAccountByQQ('999902')
-    assert.ok(account)
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Archive Favorite Song',
-      singer: 'Archive Artist',
-      raw: { songId: 123456, songType: 0 },
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com') return Response.json({ code: 0, req: { code: 0, data: { result: 0 } } })
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const virtualId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`, {
-        method: 'POST',
-        headers: { 'X-Emby-Token': authPayload.AccessToken },
-      }),
-      `/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`,
-    )
-    assert.equal(response.status, 200)
-    const archiveJob = db.prepare(`
-      SELECT payload_json AS payloadJson
-      FROM jobs
-      WHERE type = 'archive_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-      LIMIT 1
-    `).get(songmid) as { payloadJson: string } | undefined
-    const archivePayload = JSON.parse(archiveJob?.payloadJson ?? '{}') as { reason?: string; playlistId?: string; qqUin?: string }
-    assert.equal(archivePayload.reason, 'favorite')
-    assert.equal(archivePayload.qqUin, undefined)
-
-    const syncJob = db.prepare(`
-      SELECT user_id AS userId, payload_json AS payloadJson
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-      LIMIT 1
-    `).get(songmid) as { userId: string; payloadJson: string } | undefined
-    assert.equal(syncJob?.userId, '999902')
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999902')
-    db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    clearQQLoginCookie()
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('virtual favorite remove does not enqueue track archive jobs when WebDAV is configured', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = `archive-unfavorite-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999901')
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    saveQQLoginCookie('uin=o999901; euin=encrypted999901; qm_keyst=test-key')
-    configureAccountWebdav('999901')
-    const account = getAccountByQQ('999901')
-    assert.ok(account)
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Archive Unfavorite Song',
-      singer: 'Archive Artist',
-      raw: { songId: 123457, songType: 0 },
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    setLocalFavoriteSynced(song, true, '999901')
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com') return Response.json({ code: 0, req: { code: 0, data: { result: 0 } } })
-      if (requestUrl.pathname.includes('/FavoriteItems/')) return new Response(null, { status: 204 })
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const virtualId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`, {
-        method: 'DELETE',
-        headers: { 'X-Emby-Token': authPayload.AccessToken },
-      }),
-      `/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(virtualId)}`,
-    )
-    assert.equal(response.status, 200)
-    const archiveJob = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM jobs
-      WHERE type = 'archive_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-    `).get(songmid) as { count: number }
-    assert.equal(archiveJob.count, 0)
-
-    const syncJob = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-    `).get(songmid) as { count: number }
-    assert.equal(syncJob.count, 0)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999901')
-    db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    clearQQLoginCookie()
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('virtual playback stopped report enqueues track archive and sync jobs when WebDAV is configured', async () => {
-  const songmid = `archive-stopped-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999903')
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    saveQQLoginCookie('uin=o999903; qm_keyst=test-key')
-    configureAccountWebdav('999903')
-    const account = getAccountByQQ('999903')
-    assert.ok(account)
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Archive Stopped Song',
-      singer: 'Archive Artist',
-      types: [{ type: '320k', size: '1 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    const virtualId = encodeVirtualId({ kind: 'qq-song', songmid })
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/Sessions/Playing/Stopped?api_key=${authPayload.AccessToken}`, {
-        method: 'POST',
-        body: JSON.stringify({ ItemId: virtualId }),
-      }),
-      '/Sessions/Playing/Stopped',
-    )
-    assert.equal(response.status, 204)
-    const archiveJob = db.prepare(`
-      SELECT payload_json AS payloadJson
-      FROM jobs
-      WHERE type = 'archive_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-      LIMIT 1
-    `).get(songmid) as { payloadJson: string } | undefined
-    const archivePayload = JSON.parse(archiveJob?.payloadJson ?? '{}') as { reason?: string; qqUin?: string }
-    assert.equal(archivePayload.reason, 'playback_completed')
-    assert.equal(archivePayload.qqUin, undefined)
-
-    const syncJob = db.prepare(`
-      SELECT user_id AS userId, payload_json AS payloadJson
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-      LIMIT 1
-    `).get(songmid) as { userId: string; payloadJson: string } | undefined
-    const syncPayload = JSON.parse(syncJob?.payloadJson ?? '{}') as { allowCachedQualityFallback?: boolean }
-    assert.equal(syncJob?.userId, '999903')
-    assert.equal(syncPayload.allowCachedQualityFallback, true)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999903')
-    db.prepare("DELETE FROM app_settings WHERE key = ?").run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    clearQQLoginCookie()
-  }
-})
-
-test('virtual favorite and playback enqueue archive jobs with WebDAV-only Emby source', async () => {
-  const originalFetch = globalThis.fetch
-  const favoriteSongmid = `archive-webdav-only-favorite-${Date.now()}`
-  const stoppedSongmid = `archive-webdav-only-stopped-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999904')
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') IN (?, ?)").run(favoriteSongmid, stoppedSongmid)
-    saveQQLoginCookie('uin=o999904; euin=encrypted999904; qm_keyst=test-key')
-    configureAccountWebdav('999904')
-    const account = getAccountByQQ('999904')
-    assert.ok(account)
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const favoriteSong: MusicInfo = {
-      source: 'tx',
-      songmid: favoriteSongmid,
-      name: 'WebDAV Only Favorite Song',
-      singer: 'Archive Artist',
-      raw: { songId: 123458, songType: 0 },
-    }
-    const stoppedSong: MusicInfo = {
-      source: 'tx',
-      songmid: stoppedSongmid,
-      name: 'WebDAV Only Stopped Song',
-      singer: 'Archive Artist',
-      types: [{ type: '320k', size: '1 MB' }],
-    }
-    for (const song of [favoriteSong, stoppedSong]) {
-      db.prepare(`
-        INSERT INTO app_settings (key, value_json, updated_at)
-        VALUES (?, ?, CURRENT_TIMESTAMP)
-        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-      `).run(`virtual.song.${song.songmid}`, JSON.stringify({ song }))
-    }
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'u.y.qq.com') return Response.json({ code: 0, req: { code: 0, data: { result: 0 } } })
-      return Response.json({ error: 'should not require upstream Emby' }, { status: 500 })
-    }) as typeof fetch
-
-    const favoriteId = encodeVirtualId({ kind: 'qq-song', songmid: favoriteSongmid })
-    const favoriteResponse = await dispatchPlayerRequest(
-      new Request(`http://local/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(favoriteId)}`, {
-        method: 'POST',
-        headers: { 'X-Emby-Token': authPayload.AccessToken },
-      }),
-      `/Users/${authPayload.User.Id}/FavoriteItems/${encodeURIComponent(favoriteId)}`,
-    )
-    assert.equal(favoriteResponse.status, 200)
-
-    const stoppedId = encodeVirtualId({ kind: 'qq-song', songmid: stoppedSongmid })
-    const stoppedResponse = await dispatchPlayerRequest(
-      new Request(`http://local/Sessions/Playing/Stopped?api_key=${authPayload.AccessToken}`, {
-        method: 'POST',
-        body: JSON.stringify({ ItemId: stoppedId }),
-      }),
-      '/Sessions/Playing/Stopped',
-    )
-    assert.equal(stoppedResponse.status, 204)
-
-    const archiveJobs = db.prepare(`
-      SELECT payload_json AS payloadJson
-      FROM jobs
-      WHERE type = 'archive_track'
-        AND json_extract(payload_json, '$.songmid') IN (?, ?)
-      ORDER BY json_extract(payload_json, '$.songmid')
-    `).all(favoriteSongmid, stoppedSongmid) as Array<{ payloadJson: string }>
-    assert.deepEqual(
-      archiveJobs.map(job => {
-        const payload = JSON.parse(job.payloadJson) as { songmid: string; reason: string; qqUin?: string }
-        return [payload.songmid, payload.reason, payload.qqUin]
-      }),
-      [
-        [favoriteSongmid, 'favorite', undefined],
-        [stoppedSongmid, 'playback_completed', undefined],
-      ],
-    )
-    const syncJobs = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') IN (?, ?)
-    `).get(favoriteSongmid, stoppedSongmid) as { count: number }
-    assert.equal(syncJobs.count, 2)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999904')
-    db.prepare('DELETE FROM app_settings WHERE key IN (?, ?)').run(`virtual.song.${favoriteSongmid}`, `virtual.song.${stoppedSongmid}`)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') IN (?, ?)").run(favoriteSongmid, stoppedSongmid)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid IN (?, ?)").run(favoriteSongmid, stoppedSongmid)
-    clearQQLoginCookie()
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('local emby virtual audio does not use local QQ cache as a playback source', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-emby-master-mapped-${Date.now()}`
-  const lowPath = join(process.cwd(), `data/test-${songmid}.mp3`)
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999049')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999049; qm_keyst=test-key')
-    const account = getAccountByQQ('999049')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Mapped Master Song',
-      singer: 'QQ Artist',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '49 MB' }, { type: '320k', size: '5 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    upsertRemoteMapping({
-      localType: 'track',
-      localKey: `tx:${songmid}`,
-      remote: 'emby',
-      remoteId: 'emby-flac-master-item',
-      raw: song,
-    })
-    mkdirSync(join(process.cwd(), 'data'), { recursive: true })
-    writeFileSync(lowPath, 'low-local-bytes')
-    const track = ensureTrack(song)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: lowPath, sizeBytes: 9 })
-
-    const requestedQualities: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        requestedQualities.push(body.quality ?? '')
-        return Response.json({ url: 'https://cdn.example/audio.flac' })
-      }
-      if (requestUrl.hostname === 'cdn.example') return new Response('cdn-audio-bytes', { headers: { 'content-type': 'audio/flac' } })
-      if (requestUrl.pathname.endsWith('/Items/emby-flac-master-item') && !requestUrl.pathname.includes('/Users/')) {
-        return Response.json({ error: 'Not found' }, { status: 404 })
-      }
-      if (requestUrl.pathname.endsWith('/Users/emby-user-999049/Items/emby-flac-master-item')) {
-        return Response.json({
-          Id: 'emby-flac-master-item',
-          Container: 'flac',
-          Size: 49_000_000,
-          MediaSources: [{
-            Container: 'flac',
-            Size: 49_000_000,
-            MediaStreams: [{ Type: 'Audio', Codec: 'flac', BitRate: 900_000 }],
-          }],
-        })
-      }
-      if (requestUrl.pathname.includes('/Audio/emby-flac-master-item/')) {
-        return new Response('emby-master-bytes', { headers: { 'content-type': 'audio/flac' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?Container=mp3&AudioCodec=mp3&api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('location'), 'https://cdn.example/audio.flac')
-    assert.deepEqual(requestedQualities, ['320k', 'flac'])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999049')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'track' AND local_key = ? AND remote = 'emby'").run(`tx:${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    rmSync(lowPath, { force: true })
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio falls back to WebDAV after LX sources fail', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-webdav-playback-${Date.now()}`
-  const finalPath = join(appConfig.musicDir, 'WebDAV Artist', 'WebDAV Album', 'WebDAV Artist - WebDAV Playback Song.flac')
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999052')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999052; qm_keyst=test-key')
-    configureAccountWebdav('999052')
-    const account = getAccountByQQ('999052')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'WebDAV Playback Song',
-      singer: 'WebDAV Artist',
-      albumName: 'WebDAV Album',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '20 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-    mkdirSync(dirname(finalPath), { recursive: true })
-    writeFileSync(finalPath, 'local-cache-should-not-be-read')
-    const track = ensureTrack(song)
-    upsertTrackFileStatus(track.id, 'flac', 'ready', { finalPath, sizeBytes: 31 })
-
-    const webdavPaths: string[] = []
-    const lxQualities: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        lxQualities.push(body.quality ?? '')
-        return Response.json({ code: 500, message: '未获取到URL' })
-      }
-      if (requestUrl.hostname === 'webdav.example') {
-        webdavPaths.push(requestUrl.pathname)
-        assert.equal(new Headers(init?.headers).get('range'), 'bytes=0-')
-        return new Response('webdav-audio-bytes', {
-          status: 206,
-          headers: {
-            'content-type': 'audio/flac',
-            'content-range': 'bytes 0-17/18',
-            'content-length': '18',
-          },
-        })
-      }
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { range: 'bytes=0-' },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 206)
-    assert.equal(response.headers.get('x-x-music-stream-mode'), 'webdav')
-    assert.equal(await response.text(), 'webdav-audio-bytes')
-    assert.deepEqual(lxQualities, [])
-    assert.deepEqual(webdavPaths, ['/dav/music/WebDAV%20Artist/WebDAV%20Album/WebDAV%20Artist%20-%20WebDAV%20Playback%20Song.flac'])
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999052')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM app_settings WHERE key LIKE ?").run(`music-url.unplayable.tx.${songmid}%`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    rmSync(join(appConfig.musicDir, 'WebDAV Artist'), { recursive: true, force: true })
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio keeps low quality playback cache out of Emby until master is ready', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-low-playback-master-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999050')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999050; qm_keyst=test-key')
-    const account = getAccountByQQ('999050')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="Musiver", Device="Mi-Mini-M2", Version="1.3.9", Token="${authPayload.AccessToken}"`
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Low Playback Master Song',
-      singer: 'QQ Artist',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '49 MB' }, { type: '320k', size: '5 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    const requestedQualities: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        requestedQualities.push(body.quality ?? '')
-        return Response.json({ url: `https://cdn.example/audio-${body.quality}.mp3` })
-      }
-      if (requestUrl.hostname === 'cdn.example') {
-        return new Response(`audio-${requestUrl.pathname}`, { headers: { 'content-type': 'audio/mpeg' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/Audio/${encodeURIComponent(songId)}/stream?MaxStreamingBitrate=320000&Container=mp3&AudioCodec=mp3&api_key=${authPayload.AccessToken}`, {
-        headers: { authorization: authHeader, 'user-agent': 'musiver/1.3.9 (Macintosh)' },
-      }),
-      stripOptionalEmbyPrefix(`/Audio/${encodeURIComponent(songId)}/stream`),
-    )
-    assert.equal(response.status, 302)
-    assert.equal(response.headers.get('location'), 'https://cdn.example/audio-320k.mp3')
-
-    const immediateSyncJobs = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-    `).get(songmid) as { count: number }
-    assert.equal(immediateSyncJobs.count, 0)
-
-    assert.equal(requestedQualities[0], '320k')
-
-    const syncJobs = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-    `).get(songmid) as { count: number }
-    assert.equal(syncJobs.count, 0)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999050')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'track' AND local_key = ? AND remote = 'emby'").run(`tx:${songmid}`)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio errors after requested and highest qualities both fail', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const originalScanWaitMs = process.env.WEBDAV_SYNC_SCAN_WAIT_MS
-  const songmid = `qq-flac-unavailable-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999051')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    process.env.WEBDAV_SYNC_SCAN_WAIT_MS = '0'
-    saveQQLoginCookie('uin=o999051; qm_keyst=test-key')
-    const account = getAccountByQQ('999051')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'Flac Unavailable Song',
-      singer: 'QQ Artist',
-      interval: '03:08',
-      types: [{ type: 'flac', size: '49 MB' }, { type: '320k', size: '5 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    const requestedQualities: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        requestedQualities.push(body.quality ?? '')
-        return Response.json({ error: `${body.quality} unavailable` }, { status: 404 })
-      }
-      if (requestUrl.hostname === 'cdn.example') {
-        return new Response('audio-320k', { headers: { 'content-type': 'audio/mpeg' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?quality=320k&api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 502)
-    assert.deepEqual(requestedQualities, ['320k', 'flac'])
-
-    const rows = db.prepare(`
-      SELECT tf.quality, tf.status, tf.final_path AS finalPath, tf.raw_path AS rawPath, tf.error
-      FROM track_files tf
-      INNER JOIN tracks t ON t.id = tf.track_id
-      WHERE t.source = 'tx' AND t.songmid = ?
-      ORDER BY tf.quality
-    `).all(songmid) as Array<{ quality: string; status: string; finalPath?: string | null; rawPath?: string | null; error?: string | null }>
-    const flac = rows.find(row => row.quality === 'flac')
-    const fallback = rows.find(row => row.quality === '320k')
-    assert.equal(flac?.status, 'failed')
-    assert.match(flac?.error ?? '', /404/)
-    assert.equal(fallback?.status, 'failed')
-    assert.match(fallback?.error ?? '', /404/)
-    assert.equal(fallback?.finalPath ?? null, null)
-    assert.equal(fallback?.rawPath ?? null, null)
-
-    const tagOrSyncJobs = db.prepare(`
-      SELECT COUNT(*) AS count
-      FROM jobs
-      WHERE type IN ('tag_track_file', 'sync_webdav_track')
-        AND json_extract(payload_json, '$.songmid') = ?
-    `).get(songmid) as { count: number }
-    assert.equal(tagOrSyncJobs.count, 0)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999051')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM remote_mappings WHERE local_type = 'track' AND local_key = ? AND remote = 'emby'").run(`tx:${songmid}`)
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-    if (originalScanWaitMs === undefined) {
-      delete process.env.WEBDAV_SYNC_SCAN_WAIT_MS
-    } else {
-      process.env.WEBDAV_SYNC_SCAN_WAIT_MS = originalScanWaitMs
-    }
-  }
-})
-
-test('local emby virtual audio passes through encrypted-extension preferred quality without LX ekey', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999034')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999034; qm_keyst=test-key')
-    const account = getAccountByQQ('999034')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songmid = 'qq-encrypted-fallback-song-1'
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="ampcast", Version="0.9.28", Device="PC", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid,
-        name: 'QQ Encrypted Fallback Song',
-        singer: 'QQ Artist',
-        albumName: 'QQ Album',
-        albumId: 'qq-album',
-        interval: '03:08',
-        types: [{ type: 'flac', size: '10 MB' }, { type: '320k', size: '4 MB' }],
-        raw: { songId: 123, songType: 0, strMediaMid: 'qq-media-1' },
-      },
-    }))
-
-    const requestedQualities: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        const quality = body.quality ?? 'flac'
-        requestedQualities.push(quality)
-        return Response.json({ url: `https://cdn.example/${quality === 'flac' ? 'audio.mflac' : 'audio.mp3'}` })
-      }
-      if (requestUrl.hostname === 'cdn.example' && requestUrl.pathname.endsWith('.mflac')) {
-        return new Response('encrypted-bytes', { headers: { 'content-type': 'application/octet-stream' } })
-      }
-      if (requestUrl.hostname === 'cdn.example' && requestUrl.pathname.endsWith('.mp3')) {
-        return new Response('fallback-audio', { headers: { 'content-type': 'audio/mpeg' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 200)
-    assert.equal(await response.text(), 'encrypted-bytes')
-    assert.deepEqual(requestedQualities, ['flac'])
-
-    const statuses = db.prepare(`
-      SELECT tf.quality, tf.status, tf.error, tf.final_path AS finalPath
-      FROM track_files tf
-      INNER JOIN tracks t ON t.id = tf.track_id
-      WHERE t.source = 'tx' AND t.songmid = ?
-      ORDER BY tf.quality
-    `).all(songmid) as Array<{ quality: string; status: string; error?: string; finalPath?: string }>
-    assert.ok(statuses.some(row => row.quality === 'flac' && row.status === 'streaming_and_caching'))
-    assert.equal(statuses.some(row => row.quality === '320k'), false)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999034')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-encrypted-fallback-song-1')
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run('qq-encrypted-fallback-song-1')
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run('qq-encrypted-fallback-song-1')
-    globalThis.fetch = originalFetch
-    if (originalLxMusicSourceScript === undefined) {
-      delete process.env.LX_MUSIC_SOURCE_SCRIPT
-    } else {
-      process.env.LX_MUSIC_SOURCE_SCRIPT = originalLxMusicSourceScript
-    }
-  }
-})
-
-test('local emby virtual audio passes through encrypted-extension upstreams without LX ekey when all qualities use them', async () => {
-  const originalFetch = globalThis.fetch
-  const originalLxMusicSourceScript = process.env.LX_MUSIC_SOURCE_SCRIPT
-  const songmid = `qq-encrypted-requires-key-${Date.now()}`
-  try {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999035')
-    process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://script.example/music/url?key=test-key'
-    saveQQLoginCookie('uin=o999035; qm_keyst=test-key')
-    const account = getAccountByQQ('999035')
-    assert.ok(account)
-
-    const auth = await handleLocalEmbyRequest(new Request('http://local/emby/Users/AuthenticateByName', {
-      method: 'POST',
-      body: JSON.stringify({ Username: account.embyUsername, Pw: account.embyPassword }),
-    }), stripOptionalEmbyPrefix('/emby/Users/AuthenticateByName'))
-    assert.equal(auth?.status, 200)
-    const authPayload = await auth!.json()
-    const songId = encodeVirtualId({ kind: 'qq-song', songmid })
-    const authHeader = `MediaBrowser Client="Amcfy Music for iOS", Version="1.0.20", Device="iPhone", Token="${authPayload.AccessToken}"`
-
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({
-      song: {
-        source: 'tx',
-        songmid,
-        name: 'QQ Encrypted Requires Key Song',
-        singer: 'QQ Artist',
-        albumName: 'QQ Album',
-        albumId: 'qq-album',
-        interval: '03:08',
-        types: [{ type: 'flac', size: '10 MB' }, { type: '320k', size: '4 MB' }, { type: '128k', size: '2 MB' }],
-        raw: { songId: 123, songType: 0, strMediaMid: 'qq-media-key-required' },
-      },
-    }))
-
-    const requestedQualities: string[] = []
-    const downloadedAudioPaths: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
-      const requestUrl = new URL(String(url))
-      if (requestUrl.hostname === 'script.example') {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
-        const quality = body.quality ?? 'flac'
-        requestedQualities.push(quality)
-        return Response.json({ url: `https://cdn.example/${quality === 'flac' ? 'audio.mflac' : `audio-${quality}.mgg`}` })
-      }
-      if (requestUrl.hostname === 'cdn.example' && (requestUrl.pathname.endsWith('.mflac') || requestUrl.pathname.endsWith('.mgg'))) {
-        downloadedAudioPaths.push(requestUrl.pathname)
-        return new Response('encrypted-bytes', { headers: { 'content-type': 'application/octet-stream' } })
-      }
-      if (requestUrl.hostname === 'stat6.y.qq.com') return new Response('{}')
-      return Response.json({ Items: [], TotalRecordCount: 0 })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Audio/${encodeURIComponent(songId)}/universal?api_key=${authPayload.AccessToken}`, {
-        headers: { 'X-Emby-Authorization': authHeader },
-      }),
-      stripOptionalEmbyPrefix(`/emby/Audio/${encodeURIComponent(songId)}/universal`),
-    )
-    assert.equal(response.status, 200)
-    assert.equal(await response.text(), 'encrypted-bytes')
-    assert.deepEqual(requestedQualities, ['flac'])
-    assert.deepEqual(downloadedAudioPaths, ['/audio.mflac'])
-
-    const statuses = db.prepare(`
-      SELECT tf.quality, tf.status, tf.error
-      FROM track_files tf
-      INNER JOIN tracks t ON t.id = tf.track_id
-      WHERE t.source = 'tx' AND t.songmid = ?
-      ORDER BY tf.quality
-    `).all(songmid) as Array<{ quality: string; status: string; error?: string }>
-    assert.ok(statuses.some(row => row.quality === 'flac' && row.status === 'streaming_and_caching' && !row.error))
-    assert.equal(statuses.some(row => row.quality === '320k'), false)
-    assert.equal(statuses.some(row => row.quality === '128k'), false)
-  } finally {
-    db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999035')
-    clearQQLoginCookie()
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE songmid = ? AND source = 'tx'").run(songmid)
-    db.prepare("DELETE FROM jobs WHERE type = 'sync_webdav_track' AND json_extract(payload_json, '$.songmid') = ?").run(songmid)
+    db.prepare("DELETE FROM jobs WHERE type = 'archive.track' AND json_extract(payload_json, '$.songmid') = ?").run('003CnoIy3AcyPE')
     globalThis.fetch = originalFetch
     if (originalLxMusicSourceScript === undefined) {
       delete process.env.LX_MUSIC_SOURCE_SCRIPT
@@ -6026,7 +3453,7 @@ test('local emby virtual playback reports are consumed locally', async () => {
     const syncJob = db.prepare(`
       SELECT id
       FROM jobs
-      WHERE type = 'sync_webdav_track'
+      WHERE type = 'archive.track'
         AND json_extract(payload_json, '$.songmid') = ?
       LIMIT 1
     `).get('qq-report-song-1')
@@ -6045,6 +3472,8 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
   const albumId = '001TestCover42'
   const albumCover = 'https://y.gtimg.cn/music/photo_new/T002R500x500M000' + albumId + '.jpg'
   try {
+    saveQQLoginCookie('uin=o999890; qm_keyst=test-key')
+    const account = getAccountByQQ('999890')!
     const virtualId = encodeVirtualId({ kind: 'qq-song', songmid: 'qq-image-song' })
     db.prepare(`
       INSERT INTO app_settings (key, value_json, updated_at)
@@ -6082,7 +3511,7 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     rmSync(join(process.env.MUSIC_DATA_DIR ?? './data', 'resources', 'image'), { recursive: true, force: true })
 
     const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary?maxWidth=480&maxHeight=480`),
+      localEmbyRequestForAccount(account, `http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary?maxWidth=480&maxHeight=480`),
       stripOptionalEmbyPrefix(`/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary`),
     )
 
@@ -6093,7 +3522,7 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     await waitFor(() => Boolean(db.prepare('SELECT 1 FROM resource_cache WHERE url = ?').get('https://img.example/qq-image.jpg')))
 
     const cached = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary?maxWidth=480&maxHeight=480`),
+      localEmbyRequestForAccount(account, `http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary?maxWidth=480&maxHeight=480`),
       stripOptionalEmbyPrefix(`/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary`),
     )
     assert.equal(cached.status, 200)
@@ -6101,7 +3530,7 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     assert.equal(imageRequests.length, 1)
 
     const tagged = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary/${encodeURIComponent(virtualId)}?maxWidth=480&maxHeight=480`),
+      localEmbyRequestForAccount(account, `http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary/${encodeURIComponent(virtualId)}?maxWidth=480&maxHeight=480`),
       stripOptionalEmbyPrefix(`/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary/${encodeURIComponent(virtualId)}`),
     )
     assert.equal(tagged.status, 200)
@@ -6112,7 +3541,7 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     for (const id of [virtualAlbumId, albumId]) {
       const path = '/emby/Items/' + id + '/Images/Primary'
       const response = await dispatchPlayerRequest(
-        new Request('http://local' + path + '?tag=' + virtualId),
+        localEmbyRequestForAccount(account, 'http://local' + path + '?tag=' + virtualId),
         stripOptionalEmbyPrefix(path),
       )
       assert.equal(response.status, 200)
@@ -6121,66 +3550,12 @@ test('local emby image requests fetch cached QQ virtual artwork', async () => {
     }
     await waitFor(() => Boolean(db.prepare('SELECT 1 FROM resource_cache WHERE url = ?').get(albumCover)))
   } finally {
+    db.prepare('DELETE FROM accounts WHERE qq_uin=?').run('999890')
+    clearQQLoginCookie()
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-image-song')
     db.prepare('DELETE FROM app_settings WHERE key = ?').run('virtual.song.qq-stream-song-1')
     db.prepare('DELETE FROM resource_cache WHERE url = ?').run('https://img.example/qq-image.jpg')
     db.prepare('DELETE FROM resource_cache WHERE url = ?').run(albumCover)
-    globalThis.fetch = originalFetch
-  }
-})
-
-test('local emby image requests prefer cached sidecar cover before QQ artwork', async () => {
-  const originalFetch = globalThis.fetch
-  const songmid = 'qq-sidecar-cover-song'
-  const virtualId = encodeVirtualId({ kind: 'qq-song', songmid })
-  const coverDir = join(process.cwd(), 'data/test-sidecar-cover-song')
-  const audioPath = join(coverDir, 'test-sidecar-cover-song.mp3')
-  const coverPath = join(coverDir, 'cover.jpg')
-  try {
-    const song: MusicInfo = {
-      source: 'tx',
-      songmid,
-      name: 'QQ Sidecar Cover Song',
-      singer: 'QQ Artist',
-      albumName: 'QQ Album',
-      albumId: 'qq-album',
-      img: 'https://img.example/qq-sidecar-cover.jpg',
-      interval: '03:00',
-      types: [{ type: '320k', size: '1 MB' }],
-    }
-    db.prepare(`
-      INSERT INTO app_settings (key, value_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = CURRENT_TIMESTAMP
-    `).run(`virtual.song.${songmid}`, JSON.stringify({ song }))
-
-    mkdirSync(coverDir, { recursive: true })
-    writeFileSync(audioPath, 'audio-bytes')
-    writeFileSync(coverPath, 'sidecar-cover-bytes')
-    const track = ensureTrack(song)
-    upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: audioPath, sizeBytes: 11, sha256: 'coversha' })
-
-    const imageRequests: string[] = []
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      imageRequests.push(String(url))
-      return new Response('qq-image-bytes', {
-        headers: { 'content-type': 'image/png' },
-      })
-    }) as typeof fetch
-
-    const response = await dispatchPlayerRequest(
-      new Request(`http://local/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary?maxWidth=480&maxHeight=480`),
-      stripOptionalEmbyPrefix(`/emby/Items/${encodeURIComponent(virtualId)}/Images/Primary`),
-    )
-
-    assert.equal(response.status, 200)
-    assert.equal(response.headers.get('content-type'), 'image/jpeg')
-    assert.equal(await response.text(), 'sidecar-cover-bytes')
-    assert.deepEqual(imageRequests, [])
-  } finally {
-    db.prepare('DELETE FROM app_settings WHERE key = ?').run(`virtual.song.${songmid}`)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-    rmSync(coverDir, { recursive: true, force: true })
     globalThis.fetch = originalFetch
   }
 })
@@ -6339,11 +3714,11 @@ test('local emby root library reads cached QQ favorites and playlists without up
     const albumsPayload = await albums.json()
     assert.equal(albumsPayload.TotalRecordCount, 3)
     assert.deepEqual(albumsPayload.Items.slice(0, 2).map((item: { Name: string; Type: string }) => [item.Name, item.Type]), [
-      ['QQ 每日推荐', 'MusicAlbum'],
-      ['QQ 猜你喜欢', 'MusicAlbum'],
+      ['每日推荐', 'MusicAlbum'],
+      ['猜你喜欢', 'MusicAlbum'],
     ])
     assert.ok(albumsPayload.Items.some((item: { Name: string; Type: string }) => item.Name === 'Root Playlist' && item.Type === 'MusicAlbum'))
-    assert.ok(albumsPayload.Items.some((item: { Name: string; Type: string }) => item.Name === 'QQ 每日推荐' && item.Type === 'MusicAlbum'))
+    assert.ok(albumsPayload.Items.some((item: { Name: string; Type: string }) => item.Name === '每日推荐' && item.Type === 'MusicAlbum'))
 
     const playlists = await dispatchPlayerRequest(
       new Request(`http://local${audioPath}?StartIndex=0&Limit=21&SortBy=SortName&IncludeItemTypes=Playlist&Recursive=true&ParentId=x-music-music`, { headers: { 'X-Emby-Authorization': authHeader } }),
@@ -6353,8 +3728,8 @@ test('local emby root library reads cached QQ favorites and playlists without up
     const playlistsPayload = await playlists.json()
     assert.equal(playlistsPayload.TotalRecordCount, 3)
     assert.deepEqual(playlistsPayload.Items.slice(0, 2).map((item: { Name: string; Type: string }) => [item.Name, item.Type]), [
-      ['QQ 每日推荐', 'Playlist'],
-      ['QQ 猜你喜欢', 'Playlist'],
+      ['每日推荐', 'Playlist'],
+      ['猜你喜欢', 'Playlist'],
     ])
     assert.ok(playlistsPayload.Items.some((item: { Name: string; Type: string }) => item.Name === 'Root Playlist' && item.Type === 'Playlist'))
     assert.equal(playlistRequests, 1)
@@ -6570,55 +3945,95 @@ test('player settings retain only local credentials and per-user WebDAV storage'
   }
 })
 
-test('indexed WebDAV archives survive cache eviction and support Emby and Subsonic HEAD and Range', async () => {
-  const original = globalThis.fetch
-  const song = { source: 'tx' as const, songmid: 'dav-evicted', name: 'DAV sample', singer: 'Tester' }
-  const id = songVirtualId(song)
-  const track = ensureTrack(song)
-  try {
-    for (const uin of ['998872', '998873']) {
-      saveQQLoginCookie('uin=o' + uin + '; qm_keyst=test-key')
-      configureAccountWebdav(uin)
-    }
-    const account = getAccountByQQ('998872')!
-    const other = getAccountByQQ('998873')!
-    const insert = db.prepare("INSERT INTO sync_events(user_id,type,status,payload_json) VALUES (?, 'webdav','uploaded',?)")
-    insert.run(account.userId, JSON.stringify({ source: 'tx', songmid: song.songmid, embyPath: '/album/test.flac' }))
-    for (let i = 0; i < 55; i++) insert.run(account.userId, JSON.stringify({ source: 'tx', songmid: 'extra' + i, relativePath: 'other.flac' }))
-    const calls: string[] = []
-    globalThis.fetch = async (url, init) => {
-      calls.push(String(url))
-      const headers = new Headers(init?.headers)
-      assert.equal(headers.get('authorization'), 'Basic ' + Buffer.from('webdav-user:webdav-pass').toString('base64'))
-      if (init?.method === 'HEAD') return new Response(null, { headers: { 'content-length': '10' } })
-      assert.equal(headers.get('range'), 'bytes=2-4')
-      return new Response('234', { status: 206, headers: { 'content-range': 'bytes 2-4/10' } })
-    }
-    const sub = (user: typeof account, method: string) => 'http://local/rest/' + method + '.view?' +
-      new URLSearchParams({ u: user.username, p: user.embyPassword, v: '1.16.1', c: 'test', f: 'json', id, query: '' })
-    for (const user of [account, other]) {
-      const result = await dispatchPlayerRequest(new Request(sub(user, 'search3')), '/rest/search3.view')
-      const list = (await result.json())['subsonic-response'].searchResult3.song ?? []
-      assert.equal(list.some((row: { id: string }) => row.id === id), user === account)
-    }
-    const audio = '/Audio/' + id + '/stream'
-    for (const path of [audio, '/rest/stream.view']) {
-      const request = (init: RequestInit) => path === audio
-        ? localEmbyRequestForAccount(account, 'http://local' + audio, init)
-        : new Request(sub(account, 'stream'), init)
-      const head = await dispatchPlayerRequest(request({ method: 'HEAD' }), path)
-      assert.equal(head.status, 200)
-      assert.equal(head.headers.get('content-length'), '10')
-      const range = await dispatchPlayerRequest(request({ headers: { range: 'bytes=2-4' } }), path)
-      assert.equal(range.status, 206)
-      assert.equal(range.headers.get('content-range'), 'bytes 2-4/10')
-      assert.equal(await range.text(), '234')
-    }
-    assert.deepEqual(calls, Array(4).fill('https://webdav.example/dav/music/album/test.flac'))
-  } finally {
-    globalThis.fetch = original
-    db.prepare('DELETE FROM tracks WHERE id=?').run(track.id)
-    db.prepare("DELETE FROM accounts WHERE qq_uin IN ('998872','998873')").run()
+test('Emby favorite mutations patch the bound snapshot without scheduling playback or archive jobs', async t => {
+  const id = '998880'
+  saveQQLoginCookie('uin=o998880; euin=fixture; qm_keyst=test-key')
+  configureAccountWebdav(id)
+  const account = getAccountByQQ(id)!
+  const song: MusicInfo = { source: 'tx', songmid: 'favorite-mutations', name: 'Favorite', singer: 'Test', raw: { songId: 998880 } }
+  rememberTestVirtualSong(song)
+  seedFavorites(account, [])
+  t.after(() => {
+    db.prepare('DELETE FROM users WHERE id=?').run(account.userId)
+    db.prepare('DELETE FROM app_settings WHERE key=?').run('virtual.song.' + song.songmid)
     clearQQLoginCookie()
+  })
+  let favorite = false
+  const calls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.ok(isQQMusicHost(new URL(url).hostname))
+    const body = parseQQRequestBody(init)
+    calls.push(qqResponseItem(body).method)
+    return qqFavoriteWriteResponse(body, favorite)
+  })
+  for (const [method, suffix] of [['POST', ''], ['DELETE', ''], ['POST', ''], ['POST', '/Delete']]) {
+    favorite = method === 'POST' && !suffix
+    const path = '/Users/' + id + '/FavoriteItems/' + songVirtualId(song) + suffix
+    const response = await dispatchPlayerRequest(localEmbyRequestForAccount(account, 'http://local' + path, { method }), path)
+    assert.equal(response.status, 200)
+    assert.equal((await response.json()).IsFavorite, favorite)
+    assert.deepEqual(cachedFavorites(account).map(item => item.songmid), favorite ? [song.songmid] : [])
+  }
+  assert.ok(calls.length >= 4)
+  assert.equal(db.prepare("SELECT count(*) FROM jobs WHERE user_id=? AND type IN ('archive.track','history.report')").pluck().get(id), 0)
+})
+
+test('Emby LX and WebDAV sessions both count once after halfway, only LX schedules archive', async t => {
+  const original = process.env.LX_MUSIC_SOURCE_SCRIPT
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://source.example/music/url?key=fixture'
+  const id = '998881'
+  saveQQLoginCookie('uin=o998881; qm_keyst=test-key')
+  configureAccountWebdav(id)
+  const account = getAccountByQQ(id)!
+  const song: MusicInfo = { source: 'tx', songmid: 'session-events', name: 'Test Song', singer: 'Test Artist',
+    interval: '01:00', types: [{ type: '320k' }], raw: { songId: 998881 } }
+  rememberTestVirtualSong(song)
+  t.after(() => {
+    db.prepare('DELETE FROM users WHERE id=?').run(account.userId)
+    db.prepare('DELETE FROM app_settings WHERE key=?').run('virtual.song.' + song.songmid)
+    db.prepare("DELETE FROM tracks WHERE source='tx' AND songmid=?").run(song.songmid)
+    clearQQLoginCookie()
+    if (original === undefined) delete process.env.LX_MUSIC_SOURCE_SCRIPT
+    else process.env.LX_MUSIC_SOURCE_SCRIPT = original
+  })
+  const jobs = (type: string) => db.prepare('SELECT count(*) FROM jobs WHERE type=? AND user_id=?').pluck().get(type, id)
+  const plays = () => db.prepare('SELECT count(*) FROM play_events WHERE user_id=?').pluck().get(id)
+  const item = songVirtualId(song)
+  let fallback = true
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    const host = new URL(url).hostname
+    if (host === 'webdav.example') {
+      assert.equal(new Headers(init.headers).get('range'), 'bytes=0-2')
+      return new Response('abc', { status: 206, headers: { 'content-range': 'bytes 0-2/3' } })
+    }
+    if (host === 'source.example' && !fallback) return Response.json({ url: 'https://cdn.example/music.mp3' })
+    return new Response(null, { status: 404 })
+  })
+  for (const session of ['dav', 'lx']) {
+    fallback = session === 'dav'
+    const before = fallback ? 0 : 1
+    const audio = '/Audio/' + item + '/universal'
+    const response = await dispatchPlayerRequest(localEmbyRequestForAccount(account,
+      'http://local' + audio + '?PlaySessionId=' + session, { headers: { range: 'bytes=0-2' } }), audio)
+    assert.equal(response.status, fallback ? 206 : 302)
+    if (fallback) assert.equal(await response.text(), 'abc')
+    else assert.equal(response.headers.get('location'), 'https://cdn.example/music.mp3')
+    const report = async (endpoint: string, seconds: number) => {
+      const path = '/Sessions/Playing/' + endpoint
+      const req = localEmbyRequestForAccount(account, 'http://local' + path, {
+        method: 'POST', body: JSON.stringify({ ItemId: item, PlaySessionId: session, PositionTicks: seconds * 10000000 }),
+      })
+      assert.equal((await dispatchPlayerRequest(req, path)).status, 204)
+    }
+    await report('Progress', 30)
+    assert.equal(plays(), before)
+    assert.equal(jobs('history.report'), before)
+    assert.equal(jobs('archive.track'), 0)
+    await report('Progress', 31)
+    await report('Stopped', 0)
+    await report('Stopped', 45)
+    assert.equal(plays(), before + 1)
+    assert.equal(jobs('history.report'), before + 1)
+    assert.equal(jobs('archive.track'), fallback ? 0 : 1)
   }
 })

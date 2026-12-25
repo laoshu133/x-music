@@ -1,14 +1,9 @@
-import { ensureTrack, insertPlayEvent, upsertTrackFileStatus } from '@/lib/cache/store'
-import { createUpstreamTeeResponse } from '@/lib/cache/stream'
-import { encryptedQQAudioRequiresKeyMessage, isEncryptedQQAudioFileName, isEncryptedQQAudioRequiresKeyError } from '@/lib/cache/decrypt'
-import { ensureEmbyMasterCachedBestEffort } from '@/lib/emby/master'
-import { isMusicUrlUnavailableMessage, MusicUrlConfigError, MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl } from '@/lib/music-url/resolve'
-import { isHighestAvailableQuality } from '@/lib/quality'
-import { syncQQPlayHistoryBestEffort } from '@/lib/qq'
-import { logCompletedRequest, logFailedRequest, markRequestSource } from '@/lib/request-log'
+import { QQAuthExpiredError, qqAuthExpiredResponse } from '@/lib/qq/auth-state'
+import { streamTrack } from '@/lib/core/playback'
+import { parseRequestedQuality } from '@/lib/music-url/resolve'
+import { logCompletedRequest, logFailedRequest } from '@/lib/request-log'
 import { getCurrentAccount } from '@/lib/session'
-import type { AccountRecord } from '@/lib/db/accounts'
-import type { MusicInfo, MusicQuality, OnlineSource } from '@/lib/types'
+import type { MusicInfo, OnlineSource } from '@/lib/types'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -45,6 +40,7 @@ const handleLoggedPlayRequest = async (request: Request, input: PlayRequest): Pr
       quality: typeof input.quality === 'string' ? input.quality : undefined,
     })
   } catch (error) {
+    if (error instanceof QQAuthExpiredError) return qqAuthExpiredResponse(error)
     logFailedRequest(request, startedAt, error, { route: '/api/play' })
     throw error
   }
@@ -56,161 +52,9 @@ const handlePlayRequest = async (request: Request, input: PlayRequest): Promise<
 
   const requestedQuality = parseRequestedQuality(input.quality)
   const preferredQuality = requestedQuality ?? 'flac'
-  const shouldRecordPlayback = isPlaybackStartRequest(request)
   const account = await getCurrentAccount()
   if (!account) return jsonError('Login required', 401)
-
-  const track = ensureTrack(musicInfo)
-  try {
-    const resolved = await resolvePlayableUpstreamResponse(musicInfo, preferredQuality, track, request, account)
-    if (shouldRecordPlayback) {
-      insertPlayEvent(track.id, resolved.quality, account.userId)
-      syncQQPlayHistoryBestEffort({
-        cookie: account.qqCookie,
-        musicInfo,
-      })
-    }
-    if (!isHighestAvailableQuality(musicInfo, resolved.quality)) {
-      ensureEmbyMasterCachedBestEffort({ musicInfo, track })
-    }
-
-    resolved.completion.catch((error: unknown) => {
-      upsertTrackFileStatus(track.id, resolved.quality, 'failed', {
-        error: error instanceof Error ? error.message : String(error),
-      })
-    })
-
-    return markRequestSource(resolved.response, 'upstream')
-  } catch (error) {
-    const message = playbackErrorMessage(error)
-    upsertTrackFileStatus(track.id, preferredQuality, 'failed', {
-      error: message,
-    })
-    return jsonError(message, isUnplayableResolveError(error) ? 451 : 502)
-  }
-}
-
-const resolvePlayableUpstreamResponse = async (
-  musicInfo: MusicInfo,
-  preferredQuality: MusicQuality,
-  track: ReturnType<typeof ensureTrack>,
-  request: Request,
-  account?: AccountRecord,
-): Promise<{
-  url: string
-  quality: MusicQuality
-  response: Response
-  completion: Promise<void>
-}> => {
-  const attempts: Array<{ quality: MusicQuality; error: string; source?: string; musicId?: string }> = []
-  let encryptedQQRequiresKey = false
-
-  for (const quality of qualityFallbacks(preferredQuality)) {
-    upsertTrackFileStatus(track.id, quality, 'resolving_url')
-    try {
-      const resolved = await resolveMusicUrl(musicInfo, quality)
-      if (resolved.quality !== quality) upsertTrackFileStatus(track.id, quality, 'uncached')
-      if (encryptedQQRequiresKey && isEncryptedQQAudioFileName(resolved.url)) {
-        const message = 'Skipped encrypted QQ audio because a previous encrypted quality already required a local QQ Music key'
-        attempts.push({ quality, error: message })
-        upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
-        continue
-      }
-      if (!isEncryptedQQAudioFileName(resolved.url)) {
-        upsertTrackFileStatus(track.id, resolved.quality, 'redirected')
-        return {
-          url: resolved.url,
-          quality: resolved.quality,
-          response: redirectToAudioUrl(resolved.url),
-          completion: Promise.resolve(),
-        }
-      }
-      const { response, completion } = await createUpstreamTeeResponse(
-        resolved.url,
-        track,
-        resolved.quality,
-        request,
-        resolved.ekey,
-        {
-          librarySync: isHighestAvailableQuality(musicInfo, resolved.quality),
-          userId: account?.userId,
-        },
-      )
-      return {
-        url: resolved.url,
-        quality: resolved.quality,
-        response,
-        completion,
-      }
-    } catch (error) {
-      const message = musicUrlErrorMessage(error)
-      if (error instanceof MusicUrlResolveError) {
-        attempts.push(...error.attempts)
-      } else {
-        attempts.push({ quality, error: message })
-      }
-      upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
-      if (error instanceof MusicUrlConfigError || error instanceof MusicUrlEndpointGoneError) throw error
-      if (isEncryptedQQAudioRequiresKeyError(error)) encryptedQQRequiresKey = true
-    }
-  }
-
-  throw new MusicUrlResolveError('Unable to resolve a playable music URL', attempts)
-}
-
-function redirectToAudioUrl(url: string): Response {
-  return new Response(null, {
-    status: 302,
-    headers: {
-      location: url,
-      'cache-control': 'no-store',
-      'x-x-music-stream-mode': 'redirect',
-    },
-  })
-}
-
-const isPlaybackStartRequest = (request: Request): boolean => {
-  const range = request.headers.get('range')
-  if (!range) return true
-
-  const match = /^bytes=(\d*)-/.exec(range.trim())
-  return match?.[1] === '0'
-}
-
-const playbackErrorMessage = (error: unknown): string => {
-  if (error instanceof MusicUrlConfigError) {
-    return `${error.message}. Check the configured LX source URL and its static API settings.`
-  }
-
-  if (error instanceof MusicUrlResolveError) {
-    const detail = error.attempts.map((attempt) => `${attempt.quality}${attempt.source ? `/${attempt.source}` : ''}: ${attempt.error}`).join('; ')
-    if (error.attempts.some(attempt => attempt.error.includes('QQ encrypted audio requires a matching QQ Music local key'))) {
-      return `${encryptedQQAudioRequiresKeyMessage} ${detail}`
-    }
-    return `Unable to resolve a playable music URL. ${detail}`
-  }
-
-  return error instanceof Error ? error.message : 'Unable to play track'
-}
-
-function musicUrlErrorMessage(error: unknown): string {
-  if (error instanceof MusicUrlResolveError && error.attempts.length) {
-    return error.attempts
-      .map(attempt => `${attempt.source ? `${attempt.source}: ` : ''}${attempt.error}`)
-      .join('; ')
-  }
-  return error instanceof Error ? error.message : String(error)
-}
-
-function isUnplayableResolveError(error: unknown): boolean {
-  if (!(error instanceof MusicUrlResolveError)) return false
-  return error.attempts.length > 0 && error.attempts.every(attempt => isMusicUrlUnavailableAttempt(attempt.error))
-}
-
-function isMusicUrlUnavailableAttempt(message: string): boolean {
-  if (isMusicUrlUnavailableMessage(message)) return true
-  return message.includes('Unable to resolve a playable music URL')
-    && message.includes('未获取到URL')
+  return streamTrack(request, musicInfo, account, preferredQuality)
 }
 
 const parseMusicInfo = (input: PlayRequest): MusicInfo | undefined => {

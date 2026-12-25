@@ -9,7 +9,6 @@
     "build": "next build && node scripts/check-standalone.mjs",
     "start": "next start -p 8098",
     "worker": "tsx --tsconfig tsconfig.json src/worker/index.ts",
-    "ops:replay-failed-webdav-syncs": "tsx scripts/ops/replay-failed-webdav-syncs.ts",
     "diagnostics:lx-source": "node --env-file-if-exists=.env scripts/diagnostics/probe-lx-source.mjs",
     "diagnostics:lx-desktop": "node --env-file-if-exists=.env scripts/diagnostics/probe-lx-desktop.mjs",
     "lint": "next lint",

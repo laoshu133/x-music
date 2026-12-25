@@ -201,7 +201,7 @@ function UserDetailDialog({
                 onPage={page => void loadFavorites(page, true)}
               />
             ) : null}
-            {favorites.data?.error ? <p className="status error">QQ 收藏读取失败，已显示本地记录：{favorites.data.error}</p> : null}
+            {favorites.data?.error ? <p className="status error">{favorites.data.error}</p> : null}
             {!favorites.data && !favorites.loading && !favorites.error ? <p className="empty-panel">切换到此页后加载收藏歌曲</p> : null}
             </div>
           ) : null}

@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { ensureTrack, insertPlayEvent, listPlayHistory } from '@/lib/cache/store'
+import { randomUUID } from 'node:crypto'
+import { createUser } from '@/lib/db/users'
+import { bindQQAuthorization } from '@/lib/db/accounts'
+import { addEvent } from '@/lib/db/play-events'
+import { ensureTrack, listPlayHistory } from '@/lib/cache/store'
 import { db } from '@/lib/db'
-import { getQQPlayHistory, syncQQPlayHistory, syncQQPlayHistoryBestEffort } from '@/lib/qq/history'
-import { pullQQPlayHistory, pushLocalPlayHistoryToQQ } from '@/lib/qq/history-sync'
+import { getQQPlayHistory, syncQQPlayHistory } from '@/lib/qq/history'
+import { activatePlayHistory, reportQQPlay } from '@/lib/core/history'
 
 const originalFetch = globalThis.fetch
 
@@ -131,42 +135,7 @@ test('getQQPlayHistory reads the nested QQ recent playback list', async () => {
   assert.equal(result.list[0].listenCnt, 3)
 })
 
-test('syncQQPlayHistoryBestEffort is quiet by default when network sync fails', async () => {
-  const originalWarn = console.warn
-  const originalDebug = console.debug
-  const originalDebugEnv = process.env.X_MUSIC_DEBUG_BACKGROUND_SYNC
-  const warnings: unknown[] = []
-  const debugs: unknown[] = []
-  try {
-    delete process.env.X_MUSIC_DEBUG_BACKGROUND_SYNC
-    console.warn = (...args: unknown[]) => { warnings.push(args) }
-    console.debug = (...args: unknown[]) => { debugs.push(args) }
-    globalThis.fetch = (async () => {
-      throw new TypeError('fetch failed')
-    }) as typeof fetch
-
-    syncQQPlayHistoryBestEffort({
-      cookie: 'uin=o123456; qm_keyst=test-key;',
-      musicInfo: {
-        source: 'tx',
-        songmid: 'quiet-history-song',
-        name: 'Quiet History Song',
-        singer: 'QQ Artist',
-        raw: { songId: 12345 },
-      },
-    })
-    await new Promise(resolve => setTimeout(resolve, 0))
-    assert.deepEqual(warnings, [])
-    assert.deepEqual(debugs, [])
-  } finally {
-    console.warn = originalWarn
-    console.debug = originalDebug
-    if (originalDebugEnv === undefined) delete process.env.X_MUSIC_DEBUG_BACKGROUND_SYNC
-    else process.env.X_MUSIC_DEBUG_BACKGROUND_SYNC = originalDebugEnv
-  }
-})
-
-test('pushLocalPlayHistoryToQQ uses event time without resolving a playback URL', async () => {
+test('reportQQPlay uses event time without resolving a playback URL', async () => {
   const requests: Array<{ url: URL; body?: any }> = []
   const track = ensureTrack({
     source: 'tx',
@@ -175,7 +144,9 @@ test('pushLocalPlayHistoryToQQ uses event time without resolving a playback URL'
     singer: 'QQ Artist',
     raw: { songId: 123456 },
   })
-  insertPlayEvent(track.id, '320k', 'push-history-user', '2026-05-24T11:00:00.000Z')
+  const { user } = await createUser({ username: 'push-history-user', password: randomUUID() })
+  const account = bindQQAuthorization(user.id, 'uin=o123456; qm_keyst=test-key')
+  const eventId = addEvent(user.id, account.qqUin, track.id, '320k', '2026-05-24T11:00:00.000Z', 'local')
 
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const request = new Request(url, init)
@@ -186,20 +157,15 @@ test('pushLocalPlayHistoryToQQ uses event time without resolving a playback URL'
     return Response.json({ code: 0, req: { code: 0, data: { ret: 0 } } })
   }) as typeof fetch
 
-  const result = await pushLocalPlayHistoryToQQ({
-    userId: 'push-history-user',
-    cookie: 'uin=o123456; qm_keyst=test-key',
-    limit: 1,
-  })
-
-  assert.equal(result.synced, 1)
+  await reportQQPlay({ eventId }, user.id)
+  await reportQQPlay({ eventId }, user.id)
   assert.equal(requests.length, 1)
   assert.equal(requests[0].url.origin, 'https://u.y.qq.com')
   assert.equal(requests[0].body.req.param.data[0].id, '123456')
   assert.equal(requests[0].body.req.param.data[0].lastTime, Math.floor(Date.parse('2026-05-24T11:00:00.000Z') / 1000))
 })
 
-test('pullQQPlayHistory imports one event per remote song and is idempotent', async () => {
+test('activatePlayHistory imports one event per remote song and is idempotent', async () => {
   const playedAt = 1785230999
   globalThis.fetch = (async () => Response.json({
     code: 0,
@@ -223,13 +189,13 @@ test('pullQQPlayHistory imports one event per remote song and is idempotent', as
     },
   })) as typeof fetch
 
-  const input = { userId: 'pull-history-user', cookie: 'uin=o123456; qm_keyst=test-key', limit: 20 }
-  const first = await pullQQPlayHistory(input)
-  const second = await pullQQPlayHistory(input)
-  const events = listPlayHistory('pull-history-user', 20)
-
-  assert.equal(first.pulled, 1)
-  assert.equal(second.pulled, 1)
+  const { user } = await createUser({ username: 'pull-history-user', password: randomUUID() })
+  const account = bindQQAuthorization(user.id, 'uin=o123457; qm_keyst=test-key')
+  await activatePlayHistory(account)
+  await activatePlayHistory(account)
+  const events = listPlayHistory(user.id, 20)
+  await reportQQPlay({ eventId: events[0].playEventId }, user.id)
+  assert.equal(db.prepare('SELECT reported_at FROM play_events WHERE id=?').pluck().get(events[0].playEventId), null)
   assert.equal(events.filter(event => event.songmid === 'pull-remote-qq-history').length, 1)
   assert.equal(events[0].playedAt, new Date(playedAt * 1000).toISOString())
 })

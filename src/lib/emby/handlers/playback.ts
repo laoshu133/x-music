@@ -1,12 +1,10 @@
-import { ensureTrack, insertPlayEvent } from '@/lib/cache/store'
-import { recordPlay } from '@/lib/core/history'
+import { reportPlayback } from '@/lib/core/play-events'
 import { prefetchLyricsBestEffort } from '@/lib/core/lyrics'
 import { playableQualityForSong, streamTrack } from '@/lib/core/playback'
 import { isMusicQuality } from '@/lib/quality'
 import { logServiceEvent, safeRequestPath } from '@/lib/request-log'
 import type { MusicInfo, MusicQuality } from '@/lib/types'
 import { decodeVirtualId } from '../virtual-ids'
-import { loadVirtualSong } from '../virtual-store'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { extractNestedItemId } from '../local-route-patterns'
 import crypto from 'node:crypto'
@@ -16,23 +14,40 @@ import {
   availableSongQualities,
   intervalToTicks,
 } from './shared'
-import { authorizedLocalAccount, playerAccountForRequest, qqCookieForRequest } from './auth'
+import { authorizedLocalAccount, playerAccountForRequest } from './auth'
 import { loadOrFetchVirtualSong, resolveSongVirtualId } from './track-mapping'
 import { songMediaSources } from './items'
 
 export async function handlePlaybackReportRequest(request: Request, embyPath: string): Promise<Response | undefined> {
-  const body = await request.clone().json().catch(() => undefined) as { ItemId?: unknown } | undefined
-  const itemId = typeof body?.ItemId === 'string' ? body.ItemId : ''
+  const body = await request.clone().json().catch(() => undefined) as Record<string, unknown> | undefined
+  const params = new URL(request.url).searchParams
+  const field = (key: string) => body?.[key] ?? params.get(key)
+  const itemId = field('ItemId')
   const account = authorizedLocalAccount(request)
+  if (!account || typeof itemId !== 'string') return undefined
   const decoded = await resolveSongVirtualId(itemId, account)
-  if (!decoded || decoded.kind !== 'qq-song') return undefined
-
-  const stored = loadVirtualSong(decoded.songmid)
-  if (stored && /\/Stopped$/i.test(embyPath)) {
-    const quality = playableQualityForSong(stored.song) ?? '320k'
-    if (account) recordPlay(account, stored.song, quality, undefined, decoded.playlistId ?? stored.playlistId)
-    else insertPlayEvent(ensureTrack(stored.song).id, quality)
+  if (decoded?.kind !== 'qq-song') return undefined
+  const stored = await loadOrFetchVirtualSong(decoded.songmid, decoded.playlistId)
+  if (!stored) {
+    logServiceEvent('playback_failed', { userId: account.userId, songmid: decoded.songmid, reason: 'metadata_missing' }, 'error')
+    return new Response(null, { status: 404 })
   }
+  const ticks = field('PositionTicks')
+  const sessionId = field('PlaySessionId')
+  const stopped = /\/Stopped$/i.test(embyPath)
+  const flag = (name: string) => /^(true|1)$/i.test(String(field(name)))
+  const failed = flag('Failed') || flag('PlaybackFailed') || !!field('ErrorMessage')
+  const completed = stopped && flag('IsCompleted') && !failed
+  reportPlayback(account, {
+    failed,
+    song: stored.song, quality: playableQualityForSong(stored.song) ?? '320k',
+    playlistId: decoded.playlistId ?? stored.playlistId,
+    client: request.headers.get('x-emby-device-id') || request.headers.get('user-agent') || '',
+    sessionId: typeof sessionId === 'string' ? sessionId : undefined,
+    state: completed ? 'completed' : stopped ? 'stopped' : /\/Progress$/i.test(embyPath) ? 'playing' : 'starting',
+    positionMs: (typeof ticks === 'number' || typeof ticks === 'string') && /^\d+$/.test(String(ticks))
+      && Number.isSafeInteger(Number(ticks)) ? Math.floor(Number(ticks) / 10000) : undefined,
+  })
 
   return new Response(null, { status: 204 })
 }
@@ -79,9 +94,14 @@ export async function handleAudioRequest(request: Request, embyPath: string): Pr
     return Response.json({ error: 'Virtual QQ song metadata is not cached. Search or open the virtual playlist again.' }, { status: 404 })
   }
 
+  const url = new URL(request.url)
+  const bitrate = requestAudioBitrateLimit(url)
+  const mp3 = preferredAudioQualityForPath(url.pathname) === '320k' ||
+    (url.searchParams.get('AudioCodec') ?? url.searchParams.get('Container'))?.toLowerCase() === 'mp3'
   return streamTrack(request, stored.song, account, preferredAudioQualityForRequest(request, stored.song), {
-    playlistId: decoded.playlistId ?? stored.playlistId,
-    qqCookie: qqCookieForRequest(request),
+    client: request.headers.get('x-emby-device-id') || request.headers.get('user-agent') || '',
+    sessionId: url.searchParams.get('PlaySessionId') || url.searchParams.get('playSessionId') || undefined,
+    mp3Rate: mp3 || (bitrate && bitrate <= 320000) ? Math.min(320, Math.max(1, Math.floor((bitrate ?? 320000) / 1000))) : undefined,
   })
 }
 

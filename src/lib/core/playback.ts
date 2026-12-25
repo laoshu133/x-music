@@ -1,361 +1,175 @@
-import { authorizedLocalAccount } from './auth'
-import { requireActiveQQAccount } from '@/lib/qq/auth-state'
+import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Readable } from 'node:stream'
-import { extname } from 'node:path'
-import { ensureTrack, getPlayableTrackFile, insertPlayEvent, upsertTrackFileStatus } from '@/lib/cache/store'
-import { createUpstreamTeeResponse, streamLocalFile } from '@/lib/cache/stream'
+import { isEncryptedQQAudioFileName } from '@/lib/cache/decrypt'
+import type { AccountRecord } from '@/lib/db/accounts'
 import {
-  encryptedQQAudioRequiresKeyMessage,
-  isEncryptedQQAudioFileName,
-  isEncryptedQQAudioRequiresKeyError,
-} from '@/lib/cache/decrypt'
-import { archivedMedia, type LocalFile } from '@/lib/core/media-library'
-import {
-  isMusicUrlUnavailableError,
-  isMusicUrlUnavailableMessage,
   MusicUrlConfigError,
   MusicUrlEndpointGoneError,
-  MusicUrlResolveError,
   qualityFallbacks,
   resolveMusicUrl,
 } from '@/lib/music-url/resolve'
-import { getCachedUnplayableQuality, markUnplayableQuality } from '@/lib/music-url/unplayable'
-import { isHighestAvailableQuality } from '@/lib/quality'
-import { syncQQPlayHistoryBestEffort } from '@/lib/qq'
-import type { MusicInfo, MusicQuality, TrackRecord } from '@/lib/types'
-import { enqueueWebdavTrackSync } from '@/lib/webdav/sync'
-import { logServiceEvent, markRequestSource } from '@/lib/request-log'
-import type { AccountRecord } from '@/lib/db/accounts'
-import { relativeWebdavMusicPath, streamWebdavMedia } from '@/lib/webdav/webdav'
-import { ensureMasterCachedBestEffort } from './master'
-import { summarizeMediaUrl, errorMessage, availableSongQualities, highestAvailableSongQuality } from './shared'
-import { shouldArchiveResolvedQuality, hasSyncableMedia } from './track-mapping'
-import { prefetchLyricsBestEffort } from './lyrics'
+import { highestAvailableQuality } from '@/lib/quality'
+import type { MusicInfo, MusicQuality } from '@/lib/types'
+import { contentType, Webdav } from '@/lib/webdav/webdav'
+import { decodedRange, openMaster } from './master'
+import { startPlayback } from './play-events'
+import { intervalToTicks } from './shared'
+import { mediaAccount, mediaPaths, storageTarget } from './storage'
 
-async function mp3(request: Request, file: LocalFile, rate: number) {
-  const headers = { 'content-type': 'audio/mpeg', 'accept-ranges': 'none' }
-  if (request.method === 'HEAD') return new Response(null, { headers })
-  const process = spawn('ffmpeg', [
-    '-nostdin', '-loglevel', 'error', '-protocol_whitelist', 'file,pipe', '-i', file.path,
-    '-map', '0:a:0', '-vn', '-c:a', 'libmp3lame', '-b:a', rate + 'k', '-f', 'mp3', 'pipe:1',
-  ], { stdio: ['ignore', 'pipe', 'ignore'] })
-  const stop = () => { process.kill() }
+type PlaybackContext = { client?: string; sessionId?: string }
+const fallback = new Map<string, number>()
+function key(account: AccountRecord, songmid: string, context: PlaybackContext) {
+  const scope = context.sessionId ? ['session', context.sessionId] : ['client', context.client ?? '']
+  return createHash('sha256')
+    .update(JSON.stringify([storageTarget(account), songmid, ...scope]))
+    .digest('hex')
+}
+export function isWebdavFallback(account: AccountRecord, songmid: string, context: PlaybackContext = {}) {
+  const now = Date.now()
+  const session = key(account, songmid, context)
+  if ((fallback.get(session) ?? 0) > now) return true
+  // Clients may attach a session only to the progress report.
+  return !!context.sessionId && (fallback.get(key(account, songmid, { client: context.client })) ?? 0) > now
+}
+
+async function mp3(request: Request, input: Response, rate: number) {
+  const headers = { 'content-type': 'audio/mpeg', 'accept-ranges': 'none', 'cache-control': 'no-store' }
+  if (request.method === 'HEAD') {
+    await input.body?.cancel()
+    return new Response(null, { headers })
+  }
+  if (!input.body) throw new Error('Missing audio')
+  const ffmpeg = spawn(
+    'ffmpeg',
+    [
+      '-nostdin',
+      '-loglevel',
+      'error',
+      '-protocol_whitelist',
+      'pipe',
+      '-i',
+      'pipe:0',
+      '-map',
+      '0:a:0',
+      '-vn',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      Math.max(32, Math.min(320, rate)) + 'k',
+      '-f',
+      'mp3',
+      'pipe:1',
+    ],
+    { stdio: ['pipe', 'pipe', 'ignore'] },
+  )
+  const stop = () => {
+    ffmpeg.kill()
+  }
   request.signal.addEventListener('abort', stop, { once: true })
-  process.stdout.on('close', stop)
-  process.once('close', () => request.signal.removeEventListener('abort', stop))
-  await once(process, 'spawn')
-  return new Response(Readable.toWeb(process.stdout) as BodyInit, { headers })
+  ffmpeg.stdout.on('close', stop)
+  ffmpeg.once('close', () => request.signal.removeEventListener('abort', stop))
+  try {
+    await once(ffmpeg, 'spawn')
+  } catch (error) {
+    await input.body.cancel()
+    throw error
+  }
+  const source = Readable.fromWeb(input.body as import('node:stream/web').ReadableStream)
+  source.on('error', stop)
+  ffmpeg.stdin.on('error', () => source.destroy())
+  ffmpeg.once('close', () => source.destroy())
+  source.pipe(ffmpeg.stdin)
+  return new Response(Readable.toWeb(ffmpeg.stdout) as BodyInit, { headers })
 }
 
 export async function streamTrack(
-  input: Request,
-  musicInfo: MusicInfo,
-  account: AccountRecord | undefined,
-  preferredQuality: MusicQuality,
-  options: { recordStart?: boolean; files?: LocalFile[]; mp3Rate?: number; playlistId?: string; qqCookie?: string } = {},
-): Promise<Response> {
-  // Keep player credentials out of storage requests, cache workers and diagnostics.
-  const range = input.headers.get('range')
-  const request = new Request('http://x-music.local/internal/audio', {
-    method: input.method === 'HEAD' ? 'HEAD' : 'GET',
-    headers: range ? { range } : {},
-    signal: input.signal,
-  })
-  const { files = [], mp3Rate: rate, playlistId } = options
-  if (files.length) {
-    if (!rate) return streamLocalFile(files[0].path, request)
-    const match = files.find(f => extname(f.path).toLowerCase() === '.mp3' && Number.parseInt(f.quality, 10) <= rate)
-    if (match) return streamLocalFile(match.path, request)
-    return mp3(request, files[0], Math.max(32, Math.min(320, rate)))
-  }
-  // Some adapters submit a separate play event. Range probes and downloads
-  // must not also increment their play count or report history to QQ.
-  const recordStart = options.recordStart !== false && request.method === 'GET' && isPlaybackStartRequest(request)
-  const archived = archivedMedia(account, musicInfo.songmid).get(musicInfo.songmid)
-  const local = qualityFallbacks(preferredQuality)
-    .map(quality => getPlayableTrackFile(musicInfo.source, musicInfo.songmid, quality))
-    .find(file => file?.finalPath && relativeWebdavMusicPath(file.finalPath))
-  const relativePath = archived?.path ?? (local?.finalPath && relativeWebdavMusicPath(local.finalPath))
-  if (account?.webdavDsn && relativePath) {
-    const quality = archived?.quality ?? local?.quality ?? preferredQuality
-    const response = await streamWebdavMedia({ request, account, candidate: { relativePath, quality } })
-      .catch((error: unknown) => {
-        logVirtualAudioEvent('virtual_audio_webdav_failed', request, { songmid: musicInfo.songmid, error: errorMessage(error) }, 'error')
-      })
-    if (response) {
-      if (recordStart) insertPlayEvent(ensureTrack(musicInfo).id, quality, account.userId)
-      return markRequestSource(response, 'upstream')
-    }
-  }
-  if (local?.finalPath) {
-    if (recordStart) insertPlayEvent(ensureTrack(musicInfo).id, local.quality, account?.userId)
-    return markRequestSource(await streamLocalFile(local.finalPath, request), 'local')
-  }
-  // Check provider access only after local and archived sources are exhausted.
-  if (account && authorizedLocalAccount(input)?.userId !== account.userId) {
-    account = await requireActiveQQAccount(account)
-  }
-  if (request.method === 'HEAD') {
-    return markRequestSource(new Response(null, {
-      headers: { 'content-type': 'audio/mpeg', 'accept-ranges': 'none', 'cache-control': 'max-age=30' },
-    }), 'upstream')
-  }
-  prefetchLyricsBestEffort(musicInfo, playlistId, account, request, 'audio')
-
-  const track = ensureTrack(musicInfo)
-  try {
-    const resolved = await resolvePlayableUpstreamResponse(musicInfo, preferredQuality, track, request, account)
-    if (recordStart) {
-      insertPlayEvent(track.id, resolved.quality, account?.userId)
-      syncQQPlayHistoryBestEffort({
-        cookie: account?.qqCookie ?? options.qqCookie,
-        musicInfo,
-      })
-    }
-    if (hasSyncableMedia(musicInfo)) {
-      if (account) enqueueWebdavTrackSync(account.userId, {
-        source: musicInfo.source,
-        songmid: musicInfo.songmid,
-        playlistId,
-        musicInfo,
-      })
-    } else if (!isHighestAvailableQuality(musicInfo, resolved.quality)) {
-      ensureMasterCachedBestEffort({ musicInfo, track })
-    }
-    resolved.completion.catch((error: unknown) => {
-      upsertTrackFileStatus(track.id, resolved.quality, 'failed', {
-        error: error instanceof Error ? error.message : String(error),
-      })
-    })
-    return markRequestSource(resolved.response, 'upstream')
-  } catch (error) {
-    const message = playbackErrorMessage(error)
-    upsertTrackFileStatus(track.id, preferredQuality, 'failed', { error: message })
-    logVirtualAudioEvent('virtual_audio_playback_failed', request, {
-      songmid: musicInfo.songmid,
-      playlistId,
-      preferredQuality,
-      availableQualities: availableSongQualities(musicInfo),
-      error: message,
-      attempts: error instanceof MusicUrlResolveError ? error.attempts : undefined,
-    }, 'error')
-    return Response.json({ error: message }, { status: isUnplayableResolveError(error) ? 451 : 502 })
-  }
-}
-
-async function resolvePlayableUpstreamResponse(
-  musicInfo: MusicInfo,
-  preferredQuality: MusicQuality,
-  track: TrackRecord,
   request: Request,
-  account?: AccountRecord,
-): Promise<{
-  url: string
-  quality: MusicQuality
-  response: Response
-  completion: Promise<void>
-}> {
-  const attempts: Array<{ quality: MusicQuality; error: string; source?: string; musicId?: string }> = []
-  const cachedSkippedQualities: MusicQuality[] = []
-  let networkAttempts = 0
-  let encryptedQQRequiresKey = false
-
-  const tryQuality = async (quality: MusicQuality): Promise<{
-    url: string
-    quality: MusicQuality
-    response: Response
-    completion: Promise<void>
-  } | undefined> => {
-    networkAttempts += 1
-    upsertTrackFileStatus(track.id, quality, 'resolving_url')
-    try {
-      const resolved = await resolveMusicUrl(musicInfo, quality)
-      if (resolved.quality !== quality) upsertTrackFileStatus(track.id, quality, 'uncached')
-      if (encryptedQQRequiresKey && isEncryptedQQAudioFileName(resolved.url)) {
-        const message = 'Skipped encrypted QQ audio because a previous encrypted quality already required a local QQ Music key'
-        attempts.push({ quality, error: message })
-        upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
-        logVirtualAudioEvent('virtual_audio_quality_failed', request, {
-          songmid: musicInfo.songmid,
-          preferredQuality,
-          quality,
-          upstream: summarizeMediaUrl(resolved.url),
-          error: message,
-        }, 'error')
-        return undefined
-      }
-      if (!isEncryptedQQAudioFileName(resolved.url)) {
-        upsertTrackFileStatus(track.id, resolved.quality, 'redirected')
-        return {
-          url: resolved.url,
-          quality: resolved.quality,
-          response: redirectToAudioUrl(resolved.url),
-          completion: Promise.resolve(),
-        }
-      }
-      const { response, completion } = await createUpstreamTeeResponse(
-        resolved.url,
-        track,
-        resolved.quality,
-        request,
-        resolved.ekey,
-        {
-          librarySync: shouldArchiveResolvedQuality(musicInfo, preferredQuality, resolved.quality, attempts),
-          userId: account?.userId,
-        },
-      )
-      return {
-        url: resolved.url,
-        quality: resolved.quality,
-        response,
-        completion,
-      }
-    } catch (error) {
-      const message = musicUrlErrorMessage(error)
-      if (error instanceof MusicUrlResolveError) {
-        attempts.push(...error.attempts)
-      } else {
-        attempts.push({ quality, error: message })
-      }
-      upsertTrackFileStatus(track.id, quality, 'failed', { error: message })
-      if (error instanceof MusicUrlConfigError || error instanceof MusicUrlEndpointGoneError) throw error
-      if (isMusicUrlUnavailableError(error) || isMusicUrlUnavailableMessage(message)) {
-        markUnplayableQuality(musicInfo, quality, unplayableReason(error) ?? message)
-      }
-      logVirtualAudioEvent('virtual_audio_quality_failed', request, {
-        songmid: musicInfo.songmid,
-        preferredQuality,
-        quality,
-        error: message,
-        encryptedQQRequiresKey: isEncryptedQQAudioRequiresKeyError(error) || undefined,
-      }, 'error')
-      if (isEncryptedQQAudioRequiresKeyError(error)) encryptedQQRequiresKey = true
-      return undefined
-    }
-  }
-
-  const qualities = audioQualityFallbacks(preferredQuality, musicInfo)
-  for (const quality of qualities) {
-    const cachedUnplayable = getCachedUnplayableQuality(musicInfo, quality)
-    if (cachedUnplayable) {
-      cachedSkippedQualities.push(quality)
-      attempts.push({ quality, error: cachedUnplayable.reason })
-      logVirtualAudioEvent('virtual_audio_quality_skipped_unplayable_cache', request, {
-        songmid: musicInfo.songmid,
-        preferredQuality,
-        quality,
-        reason: cachedUnplayable.reason,
-        expiresAt: cachedUnplayable.expiresAt,
-      }, 'error')
-      continue
-    }
-
-    const result = await tryQuality(quality)
-    if (result) return result
-  }
-
-  if (networkAttempts === 0 && cachedSkippedQualities.length > 0) {
-    for (const quality of cachedSkippedQualities) {
-      logVirtualAudioEvent('virtual_audio_quality_retrying_stale_unplayable_cache', request, {
-        songmid: musicInfo.songmid,
-        preferredQuality,
-        quality,
-      })
-      const result = await tryQuality(quality)
-      if (result) return result
-    }
-  }
-
-  throw new MusicUrlResolveError('Unable to resolve a playable music URL', attempts)
-}
-
-function redirectToAudioUrl(url: string): Response {
-  return new Response(null, {
-    status: 302,
-    headers: {
-      location: url,
-      'cache-control': 'no-store',
-      'x-x-music-stream-mode': 'redirect',
-    },
-  })
-}
-
-function isPlaybackStartRequest(request: Request): boolean {
+  song: MusicInfo,
+  identity: AccountRecord | undefined,
+  preferred: MusicQuality,
+  options: PlaybackContext & { download?: boolean; recordStart?: boolean; mp3Rate?: number } = {},
+) {
+  const account = mediaAccount(identity)
+  const rate = options.mp3Rate
+  const id = key(account, song.songmid, options)
+  const head = request.method === 'HEAD'
   const range = request.headers.get('range')
-  if (!range) return true
-  const match = /^bytes=(\d*)-/.exec(range.trim())
-  return match?.[1] === '0'
-}
-
-export function playableQualityForSong(musicInfo: MusicInfo): MusicQuality | undefined {
-  return qualityFallbacks('flac')
-    .find((quality) => getPlayableTrackFile(musicInfo.source, musicInfo.songmid, quality) !== undefined)
-}
-
-function audioQualityFallbacks(
-  preferredQuality: MusicQuality,
-  musicInfo: MusicInfo,
-): MusicQuality[] {
-  return [preferredQuality, highestAvailableSongQuality(musicInfo)]
-    .filter((quality, index, values) => values.indexOf(quality) === index)
-}
-
-function logVirtualAudioEvent(
-  event: string,
-  request: Request,
-  details: Record<string, unknown> = {},
-  level: 'info' | 'error' = 'info',
-): void {
-  logServiceEvent(event, {
-    method: request.method,
-    range: request.headers.get('range') ?? undefined,
-    ...details,
-  }, level)
-}
-
-function playbackErrorMessage(error: unknown): string {
-  if (error instanceof MusicUrlConfigError) {
-    return `${error.message}. Check the configured LX source URL and its static API settings.`
-  }
-
-  if (error instanceof MusicUrlResolveError) {
-    const detail = error.attempts.map((attempt) => `${attempt.quality}${attempt.source ? `/${attempt.source}` : ''}: ${attempt.error}`).join('; ')
-    if (error.attempts.some(attempt => attempt.error.includes('QQ encrypted audio requires a matching QQ Music local key'))) {
-      return `${encryptedQQAudioRequiresKeyMessage} ${detail}`
+  const finish = (response: Response, quality: MusicQuality, remote = false) => {
+    if (!head && !options.download && (response.ok || response.status === 302)) {
+      if (remote) {
+        const now = Date.now()
+        for (const [k, expires] of fallback) if (expires <= now) fallback.delete(k)
+        const durationMs = (intervalToTicks(song.interval) ?? 300 * 1e7) / 10000
+        fallback.set(id, now + Math.min(6 * 3600_000, durationMs + 300_000))
+      } else {
+        fallback.delete(id)
+        if (options.recordStart !== false && (!range || /^bytes=0-/.test(range)))
+          startPlayback(account, song, quality, options)
+      }
     }
-    return `Unable to resolve a playable music URL. ${detail}`
+    return response
   }
-
-  return error instanceof Error ? error.message : 'Unable to play track'
-}
-
-function musicUrlErrorMessage(error: unknown): string {
-  if (error instanceof MusicUrlResolveError && error.attempts.length) {
-    return error.attempts
-      .map(attempt => `${attempt.source ? `${attempt.source}: ` : ''}${attempt.error}`)
-      .join('; ')
+  const candidates = qualityFallbacks(preferred)
+  for (const alternate of ['320k', 'flac'] as const) if (!candidates.includes(alternate)) candidates.push(alternate)
+  for (const quality of candidates) {
+    request.signal.throwIfAborted()
+    try {
+      const resolved = await resolveMusicUrl(song, quality)
+      const url = new URL(resolved.url)
+      if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue
+      const mime = contentType(url.pathname)
+      const actual =
+        mime === 'application/octet-stream' ? (resolved.quality === 'flac' ? 'audio/flac' : 'audio/mpeg') : mime
+      const convert = (type: string) =>
+        rate && (type !== 'audio/mpeg' || (resolved.quality === '128k' ? 128 : 320) > rate)
+      if (!isEncryptedQQAudioFileName(resolved.url) && !convert(actual)) {
+        return finish(
+          new Response(null, {
+            status: 302,
+            headers: {
+              location: resolved.url,
+              'content-type': actual,
+              'cache-control': 'no-store',
+              'x-x-music-stream-mode': 'redirect',
+            },
+          }),
+          resolved.quality,
+        )
+      }
+      const { response } = await openMaster(resolved, request.signal)
+      return finish(
+        rate && convert(response.headers.get('content-type')!)
+          ? await mp3(request, response, rate)
+          : await decodedRange(response, request),
+        resolved.quality,
+      )
+    } catch (error) {
+      if (error instanceof MusicUrlConfigError || error instanceof MusicUrlEndpointGoneError) break
+    }
   }
-  return error instanceof Error ? error.message : String(error)
-}
-
-function isUnplayableResolveError(error: unknown): boolean {
-  if (!(error instanceof MusicUrlResolveError)) return false
-  return error.attempts.length > 0 && error.attempts.every(attempt => isMusicUrlUnavailableAttempt(attempt.error))
-}
-
-function unplayableReason(error: unknown): string | undefined {
-  if (isMusicUrlUnavailableError(error)) return error.reason
-  if (error instanceof MusicUrlResolveError) {
-    const attempt = error.attempts.find(item => isMusicUrlUnavailableAttempt(item.error))
-    return attempt?.error
+  if (account.webdavDsn) {
+    try {
+      const dav = new Webdav(account.webdavDsn)
+      const paths = mediaPaths(song)
+      for (const quality of (rate || preferred !== 'flac' ? ['320k', 'flac'] : ['flac', '320k']) as MusicQuality[]) {
+        request.signal.throwIfAborted()
+        const flac = quality === 'flac'
+        const transcode = rate && (flac || rate < 320)
+        const input = transcode
+          ? new Request('http://internal/audio', { method: head ? 'HEAD' : 'GET', signal: request.signal })
+          : request
+        const response = await dav.read(flac ? paths.flac : paths.mp3, input)
+        if (!response) continue
+        return finish(transcode && response.ok ? await mp3(request, response, rate!) : response, quality, true)
+      }
+    } catch {
+      // Storage errors can contain credentials or signed URLs.
+    }
   }
-  return undefined
+  request.signal.throwIfAborted()
+  return new Response(head ? null : 'Audio unavailable', { status: 502 })
 }
 
-function isMusicUrlUnavailableAttempt(message: string): boolean {
-  if (isMusicUrlUnavailableMessage(message)) return true
-  return message.includes('Unable to resolve a playable music URL')
-    && message.includes('未获取到URL')
-}
+export const playableQualityForSong = highestAvailableQuality

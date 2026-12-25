@@ -4,7 +4,7 @@ import { appConfig } from '@/lib/config'
 import { listResourceCacheSummary } from '@/lib/cache/resources'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime } from '@/lib/db/time'
-import { getFavoriteSummary } from '@/lib/db/favorites'
+import { jobTypes } from '@/lib/jobs/registry'
 import { publicJobError } from '@/lib/jobs/errors'
 import { getJobSummary } from '@/lib/jobs/status'
 import { getCurrentAccount } from '@/lib/session'
@@ -20,16 +20,12 @@ interface CountRow {
 export async function GET() {
   const account = await getCurrentAccount({ verifyQQ: false })
   const isAdmin = account?.role === 'admin'
-  const hasActiveQQ = account?.qqAuthState === 'active'
   const database = checkDatabase()
   const cache = {
     dataDir: checkDirectory(appConfig.dataDir),
     stagingDir: checkDirectory(appConfig.stagingDir),
-    inboxDir: checkDirectory(appConfig.inboxDir),
-    musicDir: checkDirectory(appConfig.musicDir),
   }
   const jobs = isAdmin ? getJobStatus() : emptyJobStatus()
-  const favorites = account && hasActiveQQ ? getFavoriteSummary(account.userId) : { favoriteCount: 0, pendingCount: 0, failedCount: 0 }
   const resourceCache = listResourceCacheSummary()
   const config = {
     missing: [
@@ -50,9 +46,7 @@ export async function GET() {
     database,
     cache,
     jobs,
-    favorites,
     resourceCache,
-    audioCache: getAudioCacheStatus(),
     sync: getSyncStatus(isAdmin, account),
     config,
     permissions: { isAdmin },
@@ -87,14 +81,12 @@ const accountStatus = (account: AccountRecord | undefined) => {
 const checkDatabase = () => {
   try {
     const tracks = count('tracks')
-    const trackFiles = count('track_files')
     const playEvents = count('play_events')
     db.prepare('SELECT 1').get()
     return {
       ok: true,
       url: appConfig.databaseUrl,
       tracks,
-      trackFiles,
       playEvents,
     }
   } catch (error) {
@@ -172,73 +164,11 @@ const count = (tableName: string): number => {
   return row.count
 }
 
-const observedJobTypes = ['archive_track', 'sync_webdav_track', 'tag_track_file', 'cleanup_track_cache'] as const
-
-const getAudioCacheStatus = () => {
-  const rows = db.prepare(`
-    SELECT quality, status, COUNT(*) AS count, COALESCE(SUM(size_bytes), 0) AS bytes
-    FROM track_files
-    GROUP BY quality, status
-  `).all() as Array<{ quality: string; status: string; count: number; bytes: number }>
-
-  const byQuality: Record<string, { total: number; bytes: number; byStatus: Record<string, number> }> = {}
-  const byStatus: Record<string, number> = {}
-  let total = 0
-  let totalBytes = 0
-  let lyrics = 0
-  let covers = 0
-
-  for (const row of rows) {
-    byQuality[row.quality] ??= { total: 0, bytes: 0, byStatus: {} }
-    byQuality[row.quality]!.total += row.count
-    byQuality[row.quality]!.bytes += row.bytes
-    byQuality[row.quality]!.byStatus[row.status] = row.count
-    byStatus[row.status] = (byStatus[row.status] ?? 0) + row.count
-    total += row.count
-    totalBytes += row.bytes
-  }
-
-  const resourceRows = db.prepare(`
-    SELECT
-      SUM(CASE WHEN lyrics_path IS NOT NULL THEN 1 ELSE 0 END) AS lyrics,
-      SUM(CASE WHEN cover_path IS NOT NULL THEN 1 ELSE 0 END) AS covers
-    FROM track_files
-  `).get() as { lyrics?: number | null; covers?: number | null } | undefined
-  lyrics = resourceRows?.lyrics ?? 0
-  covers = resourceRows?.covers ?? 0
-
-  return {
-    total,
-    totalBytes,
-    byQuality,
-    byStatus,
-    lyrics,
-    covers,
-    ready: byStatus.ready ?? 0,
-    tagging: byStatus.tagging ?? 0,
-    cachedRaw: byStatus.cached_raw ?? 0,
-    failed: byStatus.failed ?? 0,
-    missing: byStatus.missing ?? 0,
-  }
-}
-
 const getSyncStatus = (isAdmin: boolean, account: AccountRecord | undefined) => {
-  const jobTypes = getObservedJobTypes()
   return {
     jobs: Object.fromEntries(jobTypes.map(type => [type, getJobTypeStatus(type, isAdmin, account)])),
     recentFailures: isAdmin ? recentJobFailures(account) : [],
-    webdav: getRecentWebdavEvents(account),
   }
-}
-
-const getObservedJobTypes = (): string[] => {
-  const rows = db.prepare(`
-    SELECT DISTINCT type
-    FROM jobs
-    WHERE type IN (${observedJobTypes.map((_, index) => `@type${index}`).join(',')})
-  `).all(Object.fromEntries(observedJobTypes.map((type, index) => [`type${index}`, type]))) as Array<{ type: string }>
-  const seen = new Set(rows.map(row => row.type))
-  return observedJobTypes.filter(type => seen.has(type) || type === 'archive_track' || type === 'sync_webdav_track' || type === 'tag_track_file')
 }
 
 const getJobTypeStatus = (type: string, isAdmin: boolean, account: AccountRecord | undefined) => {
@@ -292,28 +222,4 @@ const recentJobFailures = (account: AccountRecord | undefined) => {
     error: publicJobError(row.error ?? ''),
     updatedAt: normalizeDbDateTime(row.updatedAt),
   }))
-}
-
-const getRecentWebdavEvents = (account: AccountRecord | undefined) => {
-  const params: Record<string, unknown> = {}
-  const clauses = ["type = 'webdav'", "updated_at >= datetime('now', '-7 days')"]
-  if (account?.userId) {
-    clauses.push('user_id = @userId')
-    params.userId = account.userId
-  }
-  const rows = db.prepare(`
-    SELECT status, COUNT(*) AS count
-    FROM sync_events
-    WHERE ${clauses.join(' AND ')}
-    GROUP BY status
-  `).all(params) as Array<{ status: string; count: number }>
-  const result = {
-    uploaded: 0,
-    skippedExisting: 0,
-  }
-  for (const row of rows) {
-    if (row.status === 'uploaded') result.uploaded += row.count
-    if (row.status === 'skipped_existing') result.skippedExisting += row.count
-  }
-  return result
 }

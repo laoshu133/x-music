@@ -6,7 +6,7 @@ import { encryptSecret, hashToken, randomToken } from '@/lib/security'
 export function createLocalAccessToken(account: Pick<AccountRecord, 'userId'>): string {
   if (process.env.NODE_ENV === 'test' && !db.prepare('SELECT 1 FROM users WHERE id = ?').get(account.userId)) {
     db.prepare("INSERT INTO users (id, username, password_hash, role, status) VALUES (?, ?, 'test-only', 'user', 'active')").run(account.userId, `token-${account.userId}`)
-    db.prepare('INSERT INTO user_emby_profiles (user_id, player_password_encrypted) VALUES (?, ?)').run(account.userId, encryptSecret('test-player-password'))
+    db.prepare('INSERT INTO player_profiles (user_id, player_password_encrypted) VALUES (?, ?)').run(account.userId, encryptSecret('test-player-password'))
   }
   const token = randomToken()
   db.prepare(`

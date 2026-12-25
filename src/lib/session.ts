@@ -2,7 +2,7 @@ import crypto from 'node:crypto'
 import { cookies } from 'next/headers'
 import { db } from '@/lib/db'
 import { getAccountByUserId, markAccountActive, type AccountRecord } from '@/lib/db/accounts'
-import { requireActiveQQAccount } from '@/lib/qq/auth-state'
+import { activateMusicAccount } from '@/lib/core/activation'
 import { hashToken, randomToken } from '@/lib/security'
 
 const sessionCookieName = 'x_music_session'
@@ -38,7 +38,7 @@ export async function getCurrentAccount(options: { verifyQQ?: boolean } = {}): P
     const row = db.prepare("SELECT value FROM app_meta WHERE key = 'test.current_qq_user_id'").get() as { value?: string } | undefined
     const account = row?.value ? getAccountByUserId(row.value) : undefined
     if (!account || options.verifyQQ === false) return account
-    return await requireActiveQQAccount(account)
+    return activateMusicAccount(account)
   }
   const token = store.get(sessionCookieName)?.value
   if (!token) return undefined
@@ -59,7 +59,7 @@ export async function getCurrentAccount(options: { verifyQQ?: boolean } = {}): P
     // Server Components have read-only cookies. A later API request can refresh the cookie.
   }
   if (options.verifyQQ === false) return account
-  return await requireActiveQQAccount(account)
+  return activateMusicAccount(account)
 }
 
 export async function setCurrentAccount(userId: string): Promise<void> {

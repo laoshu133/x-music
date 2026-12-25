@@ -1,34 +1,27 @@
 import { useState } from 'react'
 import { Eye, EyeOff } from 'lucide-react'
-import type { ApiState, ConfigDraft, AccountEmbyConfig, ConnectionInfo } from './api'
+import type { ApiState, AccountEmbyConfig, ConnectionInfo } from './api'
 import { CopyButton, IconButton, Status } from './shared'
 
 export function ConfigPanel({
-  isAdmin,
-  draft,
   embyConfig,
   connection,
   passwordDraft,
   webdavDraft,
-  onChange,
   onPasswordChange,
   onWebdavChange,
   onSave,
   loading,
 }: {
-  isAdmin: boolean
-  draft: ConfigDraft
   embyConfig: ApiState<AccountEmbyConfig>
   connection: ConnectionInfo
   passwordDraft: string
   webdavDraft: string
-  onChange: (value: ConfigDraft) => void
   onPasswordChange: (value: string) => void
   onWebdavChange: (value: string) => void
   onSave: () => void
   loading: boolean
 }) {
-  const patch = (value: Partial<ConfigDraft>) => onChange({ ...draft, ...value })
   const [showPassword, setShowPassword] = useState(false)
   return (
     <div className="config-grid">
@@ -44,7 +37,7 @@ export function ConfigPanel({
             <dd><span>{connection.username || '-'}</span><CopyButton value={connection.username} label="复制用户名" iconOnly /></dd>
           </div>
           <div>
-            <dt>共用播放器密码</dt>
+            <dt>播放器密码</dt>
             <dd>
               <input
                 type={showPassword ? 'text' : 'password'}
@@ -61,7 +54,7 @@ export function ConfigPanel({
             </dd>
           </div>
         </dl>
-        <p className="protocol-note">两种协议共用根地址和播放器密码。OpenSubsonic 可直接访问本地曲库，Emby 和未归档的 QQ 歌曲需要有效的 QQ 授权。改密后请重新连接播放器。</p>
+        <p className="protocol-note">Emby 和 Subsonic 共用这组凭据。修改密码后，请在各客户端更新密码。</p>
         <Status state={embyConfig} />
       </section>
       <section>
@@ -79,27 +72,8 @@ export function ConfigPanel({
             </dd>
           </div>
         </dl>
-        <p className="protocol-note">填写可写的 WebDAV 目录。归档后的歌曲、歌词和封面会存入此目录。留空可关闭远端存储。</p>
+        <p className="protocol-note">可选。听过半首后自动转存歌曲、歌词和封面。留空可关闭转存，已有文件会保留。</p>
       </section>
-      {isAdmin && <section>
-        <h3>QQ 音乐</h3>
-        <label className="check-row">
-          <input type="checkbox" checked={draft.qqEnabled} onChange={event => patch({ qqEnabled: event.target.checked })} />
-          <span>启用 QQ 音乐</span>
-        </label>
-        <label className="check-row">
-          <input type="checkbox" checked={draft.qqSyncFavorites} onChange={event => patch({ qqSyncFavorites: event.target.checked })} />
-          <span>同步我的收藏</span>
-        </label>
-        <label className="check-row">
-          <input type="checkbox" checked={draft.qqSyncPlaylists} onChange={event => patch({ qqSyncPlaylists: event.target.checked })} />
-          <span>同步歌单</span>
-        </label>
-        <label className="check-row">
-          <input type="checkbox" checked={draft.qqSyncPlayHistory} onChange={event => patch({ qqSyncPlayHistory: event.target.checked })} />
-          <span>同步播放历史</span>
-        </label>
-      </section>}
       <div className="form-actions">
         <button onClick={onSave} disabled={loading}>保存配置</button>
       </div>

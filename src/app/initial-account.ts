@@ -1,5 +1,4 @@
 import { summarizeAccount } from '@/lib/db/accounts'
-import { QQAuthExpiredError } from '@/lib/qq/auth-state'
 import { getCurrentAccount } from '@/lib/session'
 import { logServiceEvent } from '@/lib/request-log'
 
@@ -9,10 +8,6 @@ export async function getInitialAccount() {
     account = await getCurrentAccount({ verifyQQ: false })
   } catch (error) {
     if (isNextDynamicServerSignal(error)) throw error
-    if (error instanceof QQAuthExpiredError) return {
-      loggedIn: false,
-      actionable: '重新完成 QQ 授权登录后再继续使用 XMusic。',
-    }
     logServiceEvent('initial_account_load_failed', {
       error: error instanceof Error ? error.message : String(error),
       name: error instanceof Error ? error.name : undefined,

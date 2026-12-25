@@ -2,8 +2,8 @@ import type { Metadata } from 'next'
 import './styles.css'
 
 export const metadata: Metadata = {
-  title: 'XMusic | 把 QQ 音乐装进自己口袋',
-  description: '通过 Emby 和 OpenSubsonic 浏览本地曲库、搜索 QQ 音乐并同步收藏。',
+  title: 'XMusic | 把音乐装进自己口袋',
+  description: '连接 QQ 音乐与播放器，同步你的收藏、歌单和播放记录。',
   icons: {
     icon: '/favicon.ico',
     shortcut: '/favicon.ico',

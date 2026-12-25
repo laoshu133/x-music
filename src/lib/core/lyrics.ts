@@ -1,16 +1,9 @@
-import { getPlayableTrackFile } from '@/lib/cache/store'
-import { isResourceCached } from '@/lib/cache/resources'
-import { qqDesktopLyricsRequest, readQQSongId } from '@/lib/qq/lyrics'
-import { db } from '@/lib/db'
-import { qualityFallbacks } from '@/lib/music-url/resolve'
+import { Webdav } from '@/lib/webdav/webdav'
+import { mediaAccount, mediaPaths } from './storage'
+import { readQQSongId } from '@/lib/qq/lyrics'
 import { getQQLyrics } from '@/lib/qq'
 import type { MusicInfo } from '@/lib/types'
-import { enqueuePendingWebdavTrackSyncs } from '@/lib/webdav/sync'
-import { logServiceEvent } from '@/lib/request-log'
 import type { AccountRecord } from '@/lib/db/accounts'
-import { mkdir, readFile, writeFile } from 'node:fs/promises'
-import path from 'node:path'
-import { errorMessage, replaceAudioExtension } from './shared'
 import { loadOrFetchVirtualSong } from './track-mapping'
 
 type LyricsDiagnosticContext = {
@@ -22,37 +15,17 @@ export async function fetchLyrics(
   songmid: string,
   playlistId?: string,
   account?: AccountRecord,
-  diagnostics?: LyricsDiagnosticContext,
+  _diagnostics?: LyricsDiagnosticContext,
 ): Promise<string | undefined> {
-  const startedAt = Date.now()
-  const finish = (lyrics: string | undefined, source: 'local' | 'qq' | 'none', cacheHit: boolean): string | undefined => {
-    if (diagnostics) {
-      logServiceEvent('virtual_lyrics_resolved', {
-        songmid,
-        endpoint: diagnostics.endpoint,
-        source,
-        cacheHit,
-        found: Boolean(lyrics),
-        durationMs: Date.now() - startedAt,
-        userAgent: diagnostics.request.headers.get('user-agent') ?? undefined,
-      })
-    }
-    return lyrics
-  }
-
+  const active = mediaAccount(account)
   const stored = await loadOrFetchVirtualSong(songmid, playlistId)
-  const cachedLyrics = await readCachedTrackLyrics({ source: 'tx', songmid })
-  if (cachedLyrics) {
-    return finish(cachedLyrics, 'local', true)
-  }
-
   const songId = readQQSongId(stored?.song)
-  const qqCacheHit = songId
-    ? isResourceCached({ ...qqDesktopLyricsRequest(songId), source: 'tx', resourceType: 'lyrics' })
-    : false
-  const qqLyrics = await getQQLyrics(songmid, { songId, timeoutMs: 10_000 })
-  if (qqLyrics) await persistQQLyricsToLocalCache(stored?.song, qqLyrics).catch(() => undefined)
-  return finish(qqLyrics, qqLyrics ? 'qq' : 'none', qqCacheHit)
+  const lyrics = await getQQLyrics(songmid, { songId, timeoutMs: 10_000 }).catch(() => undefined)
+  if (lyrics?.trim()) return normalizeLyrics(lyrics)
+  if (active.webdavDsn && stored) {
+    const response = await new Webdav(active.webdavDsn).read(mediaPaths(stored.song).lyrics).catch(() => undefined)
+    if (response?.ok) return normalizeLyrics(await response.text()) || undefined
+  }
 }
 
 export function prefetchLyricsBestEffort(
@@ -65,64 +38,7 @@ export function prefetchLyricsBestEffort(
   void fetchLyrics(song.songmid, playlistId, account, {
     request,
     endpoint: `${endpoint}_prefetch`,
-  }).catch((error: unknown) => {
-    logServiceEvent('virtual_lyrics_prefetch_failed', {
-      songmid: song.songmid,
-      endpoint,
-      error: errorMessage(error),
-      userAgent: request.headers.get('user-agent') ?? undefined,
-    }, 'error')
-  })
-}
-
-async function readCachedTrackLyrics(song: Pick<MusicInfo, 'source' | 'songmid'>): Promise<string | undefined> {
-  const qualities = qualityFallbacks('flac')
-  for (const quality of qualities) {
-    const file = getPlayableTrackFile(song.source, song.songmid, quality)
-    const explicitLyrics = await readTextFileIfPresent(file?.lyricsPath)
-    if (explicitLyrics) return normalizeLyrics(explicitLyrics)
-
-    const audioPath = file?.finalPath ?? file?.rawPath
-    const sidecar = audioPath ? await readTextFileIfPresent(replaceAudioExtension(audioPath, '.lrc')) : undefined
-    if (sidecar) return normalizeLyrics(sidecar)
-  }
-  return undefined
-}
-
-async function persistQQLyricsToLocalCache(song: MusicInfo | undefined, lyrics: string): Promise<void> {
-  if (!song || song.source !== 'tx') return
-  const file = firstWritableTrackFile(song)
-  const audioPath = file?.finalPath ?? file?.rawPath
-  if (!file || !audioPath) return
-
-  const lyricsPath = file.lyricsPath ?? replaceAudioExtension(audioPath, '.lrc')
-  await mkdir(path.dirname(lyricsPath), { recursive: true })
-  await writeFile(lyricsPath, `${normalizeLyrics(lyrics)}\n`, 'utf8')
-  db.prepare(`
-    UPDATE track_files
-    SET lyrics_path = @lyricsPath,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = @id
-  `).run({
-    id: file.id,
-    lyricsPath,
-  })
-
-  enqueuePendingWebdavTrackSyncs(song)
-}
-
-function firstWritableTrackFile(song: Pick<MusicInfo, 'source' | 'songmid'>): ReturnType<typeof getPlayableTrackFile> {
-  for (const quality of qualityFallbacks('flac')) {
-    const file = getPlayableTrackFile(song.source, song.songmid, quality)
-    if (file?.finalPath || file?.rawPath) return file
-  }
-  return undefined
-}
-
-async function readTextFileIfPresent(filePath?: string): Promise<string | undefined> {
-  if (!filePath) return undefined
-  const text = await readFile(filePath, 'utf8').catch(() => undefined)
-  return text?.trim() ? text : undefined
+  }).catch(() => undefined)
 }
 
 function normalizeLyrics(value: string): string {

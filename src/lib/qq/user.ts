@@ -37,7 +37,11 @@ export interface QQUserProfile {
   nickname?: string
 }
 
+export type UserPlaylist = QQPlaylistInfo & { dirId?: number; owned?: boolean; collected?: boolean }
+
 type UserPlaylistRaw = {
+  uin?: string | number
+  invalid?: boolean
   tid?: string | number
   dirId?: string | number
   dirName?: string
@@ -340,12 +344,15 @@ function extractProfile(payload: Record<string, any>, uin: string): QQUserProfil
   return { uin, nickname: nickname?.trim() || undefined }
 }
 
-function mapUserPlaylist(item: UserPlaylistRaw): QQPlaylistInfo {
-  const id = item.tid ?? item.dissid ?? item.dirId ?? ''
+function mapUserPlaylist(item: UserPlaylistRaw, owner?: string): UserPlaylist {
+  const id = item.tid ?? item.dissid ?? ''
   const listenCount = item.play_cnt ?? item.listen_num ?? item.listennum ?? item.visitnum
   return {
     source: 'tx',
     id: String(id),
+    dirId: item.dirId === undefined ? undefined : Number(item.dirId),
+    owned: Boolean(owner && String(item.uin) === owner && !item.invalid),
+    collected: !owner,
     name: item.dirName ?? item.dissname ?? item.title ?? item.name ?? '',
     author: item.nick ?? item.creator?.name ?? item.creator?.nick ?? item.nickname,
     img: item.picUrl ?? item.bigpicUrl ?? item.albumPicUrl ?? item.logo ?? item.imgurl ?? item.picurl,
@@ -564,7 +571,7 @@ export async function getQQUserPlaylists(input: {
   cookie?: string
   offset?: number
   limit?: number
-}): Promise<PagedResult<QQPlaylistInfo> & { offset: number }> {
+}): Promise<PagedResult<UserPlaylist> & { offset: number }> {
   const login = requireQQLoginState({ cookie: input.cookie })
   const uin = input.uin ?? login?.uin
   if (!uin) throw new QQMusicError('QQ user UIN is required', 400)
@@ -580,7 +587,7 @@ export async function getQQUserPlaylists(input: {
       dataKeys: payload.req?.data && typeof payload.req.data === 'object' ? Object.keys(payload.req.data) : [],
     })
   }
-  const list = rawList.slice(offset, offset + limit).map(mapUserPlaylist).filter(item => item.id)
+  const list = rawList.slice(offset, offset + limit).map(item => mapUserPlaylist(item, login.uin)).filter(item => item.id)
 
   return {
     source: 'tx',
@@ -680,4 +687,22 @@ async function fetchQQUserHomepage(uin: string, cookie?: string): Promise<Record
   }
 
   return payload
+}
+
+export async function getQQCollectedPlaylists(cookie: string, offset: number) {
+  const login = requireQQLoginState({ cookie })
+  if (!login.encryptedUin) throw new QQMusicError('Missing QQ identity', 401)
+  const response = await qqSignedPost<{
+    code: number; req?: { code: number; data?: { v_list?: UserPlaylistRaw[]; hasmore?: number; total?: number } }
+  }>({
+    comm: { cv: 4747474, ct: 24, format: 'json', uin: login.uin, g_tk: 5381 },
+    req: { module: 'music.musicasset.PlaylistFavRead', method: 'CgiGetPlaylistFavInfo',
+      param: { uin: login.encryptedUin, offset, size: 100 } },
+  }, { headers: { cookie: login.cookie }, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })
+  const data = response.req?.data
+  if (response.code !== 0 || response.req?.code !== 0 || !Array.isArray(data?.v_list)) {
+    throw new QQMusicError('QQ collected playlists unavailable', 502)
+  }
+  const list = data.v_list.map(item => mapUserPlaylist(item))
+  return { list, more: Boolean(list.length && (data.hasmore ?? offset + list.length < (data.total ?? 0))) }
 }

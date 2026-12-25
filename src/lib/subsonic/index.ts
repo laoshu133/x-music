@@ -1,18 +1,18 @@
 import { PlaylistError } from '@/lib/core/playlist-scope'
+import { playbackReport } from './scrobble'
 import { personal } from './personal'
 import { randomShuffle } from '@/lib/core/shared'
-import { favoriteSongs, favoriteTimes } from '@/lib/core/favorites'
+import { favoriteSongs } from '@/lib/core/favorites'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { withPlayerCors } from '@/lib/core/cors'
 import { getTrackArtwork } from '@/lib/core/artwork'
 import { fetchLyrics, parseLrcLyrics } from '@/lib/core/lyrics'
 import { loadOrFetchVirtualSong, resolveSongVirtualId } from '@/lib/core/track-mapping'
-import { library as mediaLibrary } from '@/lib/core/media-library'
 import { findTrackByTitle } from '@/lib/core/search'
 import { QQAuthExpiredError } from '@/lib/qq/auth-state'
 import type { MusicInfo } from '@/lib/types'
 import { child, search } from './catalog'
-import { albumList, artistNames, browse, groups, library, relatedArtists, setRating, starredGroups, tags } from '@/lib/core/catalog'
+import { albumList, artistNames, browse, groups, library, relatedArtists, setRating, tags } from '@/lib/core/catalog'
 import { stream } from './media'
 import { logServiceEvent } from '@/lib/request-log'
 import { playlistArtwork, playlists } from './playlists'
@@ -30,18 +30,19 @@ async function resolve(id: string, account: AccountRecord): Promise<MusicInfo> {
 async function dispatch(method: string, request: Request, p: URLSearchParams, account: AccountRecord) {
   const id = p.get('id') ?? ''
   const user = account.userId
+  const playbackClient = () => JSON.stringify([p.get('c') ?? '', request.headers.get('user-agent') ?? ''])
   const song = (key: string) => resolve(key, account)
   switch (method) {
     case 'ping': return {}
     case 'getLicense': return { license: { valid: true } }
     case 'getOpenSubsonicExtensions':
-      return { openSubsonicExtensions: ['formPost', 'songLyrics'].map(name => ({ name, versions: [1] })) }
+      return { openSubsonicExtensions: ['formPost', 'songLyrics', 'playbackReport'].map(name => ({ name, versions: [1] })) }
     case 'getMusicFolders': return { musicFolders: { musicFolder: [{ id: 1, name: 'XMusic' }] } }
     case 'getUser': return { user: { username: account.username, streamRole: true, downloadRole: true, settingsRole: false, folder: [1] } }
     case 'stream':
     case 'download': {
       const track = await song(id)
-      return stream(request, p, account, track, mediaLibrary(account, track.songmid).files.get(track.songmid) ?? [], method === 'download')
+      return stream(request, p, account, track, method === 'download')
     }
     case 'getCoverArt':
       if (/^(pl_|qq_|[a-f0-9]{8}-[a-f0-9-]{27}$)/i.test(id)) return playlistArtwork(request, account, id)
@@ -61,11 +62,17 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
         lang: 'zho', displayArtist: track.singer, displayTitle: track.name, synced: timed.length > 0, line,
       }] : [] } }
     }
+    case 'reportPlayback': return playbackReport(p, account, song, playbackClient())
     case 'star':
     case 'unstar':
-    case 'scrobble': return personal(method, p, account, song)
+    case 'scrobble': return personal(method, p, account, song, playbackClient())
   }
 
+  const browseFavorites = ['getSong', 'getScanStatus', 'startScan', 'getIndexes', 'getArtists', 'getGenres', 'getSongsByGenre',
+    'getMusicDirectory', 'getTopSongs', 'getArtistInfo2', 'getSimilarSongs2', 'getAlbumInfo', 'getAlbumInfo2',
+    'getArtist', 'getAlbum', 'getAlbumList2', 'getRandomSongs', 'getStarred2'].includes(method)
+    || (method === 'search3' && ['', '""'].includes(p.get('query')?.trim() ?? ''))
+  const favorites = browseFavorites ? await favoriteSongs(account) : []
   const lib = library(account)
   const local = [...lib.songs.values()]
   const count = integer(p, 'count', 50, 500)
@@ -162,7 +169,7 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
     }
     case 'getAlbumList2': {
       const type = p.get('type')
-      if (type === 'starred') return { albumList2: { album: starredGroups(user, lib).album.slice(offset, offset + size) } }
+      if (type === 'starred') throw new ProtocolError(50, 'Starred albums are not supported')
       const played = type === 'recent' || type === 'frequent'
       const songs = played ? [...new Map([...lib.history, ...lib.songs]).values()] : local
       let { albums } = groups(songs, lib)
@@ -190,9 +197,7 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
     case 'updatePlaylist':
     case 'deletePlaylist': return playlists(method, p, account, lib, song)
     case 'getStarred2': {
-      const favorites = await favoriteSongs(account)
-      lib.stars = favoriteTimes(account)
-      return { starred2: { ...starredGroups(user, lib), song: entries(favorites) } }
+      return { starred2: { song: entries(favorites) } }
     }
     default: throw new ProtocolError(70, 'Unknown Subsonic method')
   }

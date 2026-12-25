@@ -3,9 +3,8 @@ import { favoriteTimes, favoriteWindow } from '@/lib/core/favorites'
 import { isPlaylistRef, listPlaylists, playlistSummary, searchPlaylists } from '@/lib/core/playlist-library'
 import { PlaylistError } from '@/lib/core/playlist-scope'
 import { searchTracks } from '@/lib/core/search'
-import { library } from '@/lib/core/media-library'
+import { librarySongs } from '@/lib/core/media-library'
 import { decodeVirtualId } from '../virtual-ids'
-import { rememberVirtualSong } from '../virtual-store'
 import { extractItemId, extractNestedItemId, isGenresCollectionPath } from '../local-route-patterns'
 import {
   MAX_EMBY_SEARCH_VIRTUAL_ITEMS,
@@ -54,8 +53,6 @@ import {
   virtualGenreIds,
   parseIncludeTypes,
   shouldIncludeType,
-  requestedSingleContainerType,
-  shouldPrependPinnedRecommendationItems,
   requestFilters,
   hasVirtualArtistFilter,
   virtualArtistNames,
@@ -91,7 +88,7 @@ export async function handleItemsRequest(request: Request, embyPath: string): Pr
     const searchPage = cappedPageParams(page, MAX_EMBY_SEARCH_VIRTUAL_ITEMS)
     const virtualSearchCount = Math.min(desiredFetchCount(searchPage), MAX_EMBY_SEARCH_VIRTUAL_ITEMS)
     const songsPromise = shouldIncludeType(requestedTypes, 'audio')
-      ? timedResult(searchTracks(library(authorizedLocalAccount(request)), query, virtualSearchCount).catch(() => []))
+      ? timedResult(searchTracks({ account: authorizedLocalAccount(request) }, query, virtualSearchCount).catch(() => []))
       : Promise.resolve(undefined)
     const account = authorizedLocalAccount(request)
     const playlistsPromise = account && shouldIncludeType(requestedTypes, 'playlist')
@@ -103,11 +100,9 @@ export async function handleItemsRequest(request: Request, embyPath: string): Pr
     const virtualItems: any[] = []
 
     if (shouldIncludeType(requestedTypes, 'audio')) {
+      const stars = account && favoriteTimes(account)
       virtualItems.push(...(songs ?? []).slice(0, MAX_EMBY_SEARCH_VIRTUAL_ITEMS)
-        .map(song => {
-          rememberVirtualSong(song)
-          return songToEmbyItem(song, undefined, false, authorizedLocalAccount(request))
-        }))
+        .map(song => songToEmbyItem(song, undefined, stars?.has(song.songmid), account)))
     }
 
     if (playlists) virtualItems.push(...playlists.map(playlistToEmbyItem))
@@ -127,12 +122,9 @@ export async function handleItemsRequest(request: Request, embyPath: string): Pr
   }
 
   if (filters.has('isfavorite') && shouldIncludeType(requestedTypes, 'audio')) {
-    const favorites = await favoriteWindow(authorizedLocalAccount(request), desiredCount)
-    const virtualItems = favorites.items
-      .map((song, index) => {
-        rememberVirtualSong(song)
-        return favoriteSongToEmbyItem(song, index, authorizedLocalAccount(request))
-      })
+    const account = authorizedLocalAccount(request)
+    const favorites = await favoriteWindow(account)
+    const virtualItems = favorites.items.map((song, index) => favoriteSongToEmbyItem(song, index, account))
     const merged = sortFavoriteItems(virtualItems)
     return pagedItemsResponse(merged, page, favorites.total)
   }
@@ -155,7 +147,9 @@ async function handleVirtualGenreItemsRequest(
   }
 
   const page = requestPageParams(url)
-  const { items: favoriteSongs } = await favoriteWindow(authorizedLocalAccount(request))
+  const favoriteSongs = await librarySongs(authorizedLocalAccount(request))
+  const account = authorizedLocalAccount(request)
+  const stars = account && favoriteTimes(account)
   const filtered = favoriteSongs.filter(song => {
     const genres = songGenres(song)
     const normalized = genres.length > 0 ? genres : ['QQ Music']
@@ -163,11 +157,8 @@ async function handleVirtualGenreItemsRequest(
   })
 
   const items = shouldIncludeType(requestedTypes, 'musicalbum') && !shouldIncludeType(requestedTypes, 'audio')
-    ? favoriteSongsToAlbumItems(filtered)
-    : filtered.map(song => {
-      rememberVirtualSong(song)
-      return songToEmbyItem(song, undefined, true, authorizedLocalAccount(request))
-    })
+    ? favoriteSongsToAlbumItems(filtered, authorizedLocalAccount(request))
+    : filtered.map(song => songToEmbyItem(song, undefined, stars?.has(song.songmid), account))
 
   return pagedItemsResponse(items, page)
 }
@@ -182,18 +173,12 @@ async function handleLocalMusicLibraryItemsRequest(
   const items: any[] = []
 
   if (shouldIncludeType(requestedTypes, 'audio')) {
-    const songs = await favoriteWindow(authorizedLocalAccount(request), Infinity, true)
-    const localItems: Record<string, unknown>[] = songs.items
-      .map((song, index) => {
-        rememberVirtualSong(song)
-        return favoriteSongToEmbyItem(song, index, authorizedLocalAccount(request))
-      })
     const account = authorizedLocalAccount(request)
-    const seen = new Set(localItems.map(item => item.Id))
-    for (const song of library(account).songs.values()) {
-      const item = songToEmbyItem(song, undefined, false, account)
-      if (!seen.has(item.Id)) localItems.push(item)
-    }
+    const songs = await librarySongs(account)
+    const stars = account && favoriteTimes(account)
+    const localItems = songs.map((song, index) => stars?.has(song.songmid)
+      ? favoriteSongToEmbyItem(song, index, account)
+      : songToEmbyItem(song, undefined, false, account))
     const filtered = filters.has('isplayed')
       ? localItems.filter(item => playCountOf(item) > 0 || lastPlayedTimeOf(item) > 0)
       : localItems
@@ -205,16 +190,12 @@ async function handleLocalMusicLibraryItemsRequest(
   const account = authorizedLocalAccount(request)
   if (account && (albums || lists)) {
     const playlists = await listPlaylists(account)
-    if (albums) items.push(...playlists.filter(p => p.ref.kind !== 'private-playlist').map(playlistToMusicAlbumItem))
+    if (albums) items.push(...playlists.map(playlistToMusicAlbumItem))
     if (lists) items.push(...playlists.map(playlistToEmbyItem))
   }
 
   const sorted = sortLocalLibraryItems(items, url)
-  const containerType = requestedSingleContainerType(requestedTypes)
-  const ordered = containerType && shouldPrependPinnedRecommendationItems(url, requestedTypes, url.searchParams.get('ParentId') ?? url.searchParams.get('parentId') ?? '', containerType)
-    ? prependPinnedRecommendationItems(sorted)
-    : sorted
-  return pagedItemsResponse(ordered, page, ordered.length)
+  return pagedItemsResponse(prependPinnedRecommendationItems(sorted), page, sorted.length)
 }
 
 async function handleVirtualArtistItemsRequest(
@@ -231,7 +212,7 @@ async function handleVirtualArtistItemsRequest(
 
   const account = authorizedLocalAccount(request)
   const { songs, favorite, total } = await artistTracks(account, artistNames, finiteFetchCount(desiredCount))
-  return pagedItemsResponse(songs.map(song => songToEmbyItem(song, undefined, favorite, account)), page, total)
+  return pagedItemsResponse(songs.map(song => songToEmbyItem(song, undefined, favorite.has(song.songmid), account)), page, total)
 }
 
 export async function handleCollectionRequest(request: Request, embyPath: string): Promise<Response> {
@@ -246,7 +227,7 @@ export async function handleCollectionRequest(request: Request, embyPath: string
   }
 
   const page = requestPageParams(url)
-  const { items: favoriteSongs } = await favoriteWindow(authorizedLocalAccount(request))
+  const favoriteSongs = await librarySongs(authorizedLocalAccount(request))
   const qqGenres = favoriteSongsToGenreItems(favoriteSongs)
   return pagedItemsResponse(qqGenres, page)
 }
@@ -267,7 +248,7 @@ export async function handleItemRequest(request: Request, embyPath: string): Pro
     }
   }
   if (virtualItem && virtualItem.kind !== 'qq-song') {
-    const item = virtualContainerToEmbyItem(virtualItem)
+    const item = virtualContainerToEmbyItem(virtualItem, account)
     return item ? Response.json(item) : undefined
   }
 
@@ -295,12 +276,9 @@ export async function handleSimilarItemsRequest(request: Request, embyPath: stri
   const url = new URL(request.url)
   const page = requestPageParams(url)
   const limit = finiteFetchCount(desiredFetchCount(page), 20)
-  const related = await searchTracks(library(authorizedLocalAccount(request)), [seed.singer, seed.albumName].filter(Boolean).join(' ') || seed.name, limit).catch(() => [])
+  const related = await searchTracks({ account: authorizedLocalAccount(request) }, [seed.singer, seed.albumName].filter(Boolean).join(' ') || seed.name, limit).catch(() => [])
   const items = related.slice(0, limit)
     .filter(song => song.songmid !== seed.songmid)
-    .map(song => {
-      rememberVirtualSong(song)
-      return songToEmbyItem(song, undefined, false, authorizedLocalAccount(request))
-    })
+    .map(song => songToEmbyItem(song, undefined, false, authorizedLocalAccount(request)))
   return pagedItemsResponse(items, page, items.length)
 }

@@ -10,10 +10,6 @@ const envSchema = z.object({
   LX_MUSIC_SOURCE_SCRIPT: z.string().url().optional(),
   DATABASE_URL: z.string().default('file:./data/app.sqlite'),
   MUSIC_DATA_DIR: z.string().default('./data'),
-  TRACK_CACHE_STAGING_TTL_HOURS: z.string().default('6'),
-  TRACK_CACHE_INBOX_TTL_DAYS: z.string().default('7'),
-  TRACK_CACHE_FAILED_TTL_DAYS: z.string().default('7'),
-  TRACK_CACHE_MAX_BYTES: z.string().default(String(20 * 1024 * 1024 * 1024)),
   AMPCAST_URL: z.string().url().default(defaultAmpcastUrl),
 })
 
@@ -27,9 +23,7 @@ const currentEnv = () => envSchema.parse(process.env)
 export const appConfig = {
   databaseUrl: env.DATABASE_URL,
   dataDir,
-  stagingDir: path.join(dataDir, 'staging'),
-  inboxDir: path.join(dataDir, 'inbox'),
-  musicDir: path.join(dataDir, 'music'),
+  stagingDir: path.join(dataDir, 'archive-tmp'),
   toolsDir: path.join(dataDir, 'tools'),
   get lxMusicSourceScript() {
     return currentEnv().LX_MUSIC_SOURCE_SCRIPT
@@ -37,24 +31,7 @@ export const appConfig = {
   get ampcastUrl() {
     return currentEnv().AMPCAST_URL
   },
-  get trackCacheStagingTtlHours() {
-    return parseNonNegativeNumber(currentEnv().TRACK_CACHE_STAGING_TTL_HOURS, 6)
-  },
-  get trackCacheInboxTtlDays() {
-    return parseNonNegativeNumber(currentEnv().TRACK_CACHE_INBOX_TTL_DAYS, 7)
-  },
-  get trackCacheFailedTtlDays() {
-    return parseNonNegativeNumber(currentEnv().TRACK_CACHE_FAILED_TTL_DAYS, 7)
-  },
-  get trackCacheMaxBytes() {
-    return parseNonNegativeNumber(currentEnv().TRACK_CACHE_MAX_BYTES, 20 * 1024 * 1024 * 1024)
-  },
 } as const
-
-function parseNonNegativeNumber(value: string | undefined, fallback: number): number {
-  const parsed = Number(value)
-  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback
-}
 
 function loadDotEnv(): void {
   const filePath = path.resolve(/* turbopackIgnore: true */ process.cwd(), '.env')

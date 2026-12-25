@@ -1,3 +1,4 @@
+import type { JobType } from './registry'
 import { publicJobError } from './errors'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeNullableDbDateTime } from '@/lib/db/time'
@@ -5,7 +6,7 @@ import { encryptSecret } from '@/lib/security'
 
 export type JobStatus = 'queued' | 'running' | 'completed' | 'failed' | 'warning' | 'ignored' | 'archived' | 'recovered' | 'skipped'
 
-export type JobType = 'archive_track' | 'tag_track_file' | 'sync_webdav_track' | 'cleanup_resource_cache' | 'cleanup_track_cache' | 'refresh_um_crypto'
+export type { JobType } from './registry'
 
 export interface JobRow<TPayload = unknown> {
   id: number
@@ -38,6 +39,7 @@ interface JobRecord {
 export interface CreateJobInput<TPayload> {
   type: JobType
   payload: TPayload
+  dedupeKey?: string
   userId?: string
   status?: Extract<JobStatus, 'queued' | 'running'>
 }
@@ -83,61 +85,37 @@ const parseJobRecord = <TPayload>(record: JobRecord): JobRow<TPayload> => ({
   updatedAt: normalizeDbDateTime(record.updated_at),
 })
 
-export function ensureJobsTable(): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS jobs (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      type TEXT NOT NULL,
-      scope TEXT NOT NULL DEFAULT 'global',
-      user_id TEXT,
-      status TEXT NOT NULL,
-      payload_json TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      error TEXT,
-      next_run_at TEXT,
-      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-    );
-
-    CREATE INDEX IF NOT EXISTS idx_jobs_claim
-      ON jobs(type, status, next_run_at, attempts, created_at);
-  `)
-  try {
-    db.exec('ALTER TABLE jobs ADD COLUMN next_run_at TEXT')
-  } catch (error) {
-    if (!String(error).includes('duplicate column name')) throw error
-  }
-}
-
 export function createJob<TPayload>(input: CreateJobInput<TPayload>): JobRow<TPayload> {
-  ensureJobsTable()
   const legacyTestUserId = process.env.NODE_ENV === 'test' && input.payload && typeof input.payload === 'object' && 'userId' in input.payload
     ? String((input.payload as { userId?: unknown }).userId ?? '') || undefined
     : undefined
   const userId = input.userId ?? legacyTestUserId
   if (process.env.NODE_ENV === 'test' && userId && !db.prepare('SELECT 1 FROM users WHERE id = ?').get(userId)) {
     db.prepare("INSERT INTO users (id, username, password_hash, role, status) VALUES (?, ?, 'test-only', 'user', 'active')").run(userId, `job-${userId}`)
-    db.prepare('INSERT INTO user_emby_profiles (user_id, player_password_encrypted) VALUES (?, ?)').run(userId, encryptSecret('test-player-password'))
+    db.prepare('INSERT INTO player_profiles (user_id, player_password_encrypted) VALUES (?, ?)').run(userId, encryptSecret('test-player-password'))
   }
 
   const result = db.prepare(`
-    INSERT INTO jobs (type, scope, user_id, status, payload_json)
-    VALUES (@type, @scope, @userId, @status, @payloadJson)
+    INSERT INTO jobs (type, scope, user_id, status, payload_json, dedupe_key)
+    VALUES (@type, @scope, @userId, @status, @payloadJson, @dedupeKey) ON CONFLICT DO NOTHING
   `).run({
     type: input.type,
     scope: userId ? 'user' : 'global',
     userId: userId ?? null,
     status: input.status ?? 'queued',
+    dedupeKey: input.dedupeKey ?? null,
     payloadJson: JSON.stringify(input.payload),
   })
 
-  const job = getJob<TPayload>(Number(result.lastInsertRowid))
+  const row = result.changes ? null : db.prepare(`SELECT * FROM jobs
+    WHERE type=? AND user_id IS ? AND dedupe_key=? AND status IN ('queued','running')`)
+    .get(input.type, userId ?? null, input.dedupeKey ?? null) as JobRecord | undefined
+  const job = row ? parseJobRecord<TPayload>(row) : result.changes ? getJob<TPayload>(Number(result.lastInsertRowid)) : null
   if (!job) throw new Error('Failed to load created job')
   return job
 }
 
 export function getJob<TPayload = unknown>(id: number): JobRow<TPayload> | null {
-  ensureJobsTable()
 
   const record = db.prepare('SELECT * FROM jobs WHERE id = ?')
     .get(id) as JobRecord | undefined
@@ -147,7 +125,6 @@ export function getJob<TPayload = unknown>(id: number): JobRow<TPayload> | null 
 export function claimNextJob<TPayload = unknown>(
   options: ClaimJobOptions,
 ): JobRow<TPayload> | null {
-  ensureJobsTable()
 
   const maxAttempts = options.maxAttempts ?? 3
   const record = db.prepare(`
@@ -179,7 +156,6 @@ export function claimNextJob<TPayload = unknown>(
 export function claimJobById<TPayload = unknown>(
   options: ClaimJobByIdOptions,
 ): JobRow<TPayload> | null {
-  ensureJobsTable()
   const maxAttempts = options.maxAttempts ?? Number.MAX_SAFE_INTEGER
 
   const record = db.prepare(`
@@ -204,7 +180,6 @@ export function claimJobById<TPayload = unknown>(
 }
 
 export function completeJob(id: number): void {
-  ensureJobsTable()
 
   db.transaction(() => {
     db.prepare(`UPDATE jobs SET status='completed', error=NULL, next_run_at=NULL,
@@ -212,11 +187,7 @@ export function completeJob(id: number): void {
     db.prepare(`UPDATE jobs AS prior SET status='recovered'
       WHERE prior.status IN ('failed','warning','skipped') AND prior.id < ?
         AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=? AND prior.type=j.type AND prior.user_id IS j.user_id
-          AND (j.type IN ('refresh_um_crypto','cleanup_track_cache','cleanup_resource_cache')
-            OR (j.type='tag_track_file' AND json_extract(prior.payload_json,'$.trackFileId')=json_extract(j.payload_json,'$.trackFileId'))
-            OR (j.type IN ('archive_track','sync_webdav_track')
-              AND json_extract(prior.payload_json,'$.source')=json_extract(j.payload_json,'$.source')
-              AND json_extract(prior.payload_json,'$.songmid')=json_extract(j.payload_json,'$.songmid'))))`).run(id,id)
+          AND prior.dedupe_key IS j.dedupe_key)`).run(id,id)
   })()
 }
 
@@ -226,7 +197,6 @@ export function skipJob(id: number, reason: string) {
 }
 
 export function failJob(id: number, error: unknown): void {
-  ensureJobsTable()
 
   db.prepare(`
     UPDATE jobs
@@ -242,7 +212,6 @@ export function failJob(id: number, error: unknown): void {
 }
 
 export function requeueJob(id: number, error: unknown, maxAttempts?: number): void {
-  ensureJobsTable()
 
   const job = getJob(id)
   if (maxAttempts !== undefined && (job?.attempts ?? 0) >= maxAttempts) {
@@ -296,7 +265,6 @@ function truncateError(value: string): string {
 }
 
 export function clearStaleRunningJobs(options: ClearStaleJobsOptions): StaleRunningJobsResult {
-  ensureJobsTable()
   const maxAttempts = options.maxAttempts ?? 3
 
   const requeued = db.prepare(`
@@ -335,7 +303,6 @@ export function clearStaleRunningJobs(options: ClearStaleJobsOptions): StaleRunn
 }
 
 export function failExhaustedQueuedJobs(maxAttempts = 3): ExhaustedQueuedJobsResult {
-  ensureJobsTable()
 
   const failed = db.prepare(`
     UPDATE jobs
@@ -353,7 +320,6 @@ export function failExhaustedQueuedJobs(maxAttempts = 3): ExhaustedQueuedJobsRes
 }
 
 export function clearJobsByStatus(status: Extract<JobStatus, 'completed' | 'failed'>): number {
-  ensureJobsTable()
 
   const result = db.prepare(`
     DELETE FROM jobs

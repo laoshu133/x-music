@@ -31,6 +31,7 @@ CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id, expi
 
 CREATE TABLE IF NOT EXISTS qq_authorizations (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  music_active_at INTEGER,
   qq_uin TEXT NOT NULL UNIQUE,
   qq_nickname TEXT,
   encrypted_cookie TEXT NOT NULL,
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS qq_auth_attempts (
 
 CREATE INDEX IF NOT EXISTS idx_qq_auth_attempts_user ON qq_auth_attempts(user_id, expires_at);
 
-CREATE TABLE IF NOT EXISTS user_emby_profiles (
+CREATE TABLE IF NOT EXISTS player_profiles (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
   player_password_encrypted TEXT NOT NULL,
   source_webdav_dsn TEXT,
@@ -92,32 +93,13 @@ CREATE TABLE IF NOT EXISTS tracks (
   UNIQUE(source, songmid)
 );
 
-CREATE TABLE IF NOT EXISTS track_files (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-  quality TEXT NOT NULL,
-  status TEXT NOT NULL,
-  raw_path TEXT,
-  final_path TEXT,
-  lyrics_path TEXT,
-  cover_path TEXT,
-  size_bytes INTEGER,
-  sha256 TEXT,
-  tagged_at TEXT,
-  error TEXT,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(track_id, quality)
-);
-
-CREATE INDEX IF NOT EXISTS idx_track_files_status ON track_files(status);
-
 CREATE TABLE IF NOT EXISTS jobs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   type TEXT NOT NULL,
   scope TEXT NOT NULL DEFAULT 'global' CHECK (scope IN ('global', 'user')),
   user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
   status TEXT NOT NULL,
+  dedupe_key TEXT,
   payload_json TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   error TEXT,
@@ -135,69 +117,19 @@ CREATE TABLE IF NOT EXISTS play_events (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
   quality TEXT NOT NULL,
+  binding TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT 'local',
+  reported_at TEXT,
+  archive_requested INTEGER NOT NULL DEFAULT 0,
   played_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_play_events_user ON play_events(user_id, played_at DESC, id DESC);
 
-CREATE TABLE IF NOT EXISTS user_favorites (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-  desired_state TEXT NOT NULL,
-  sync_state TEXT NOT NULL,
-  error TEXT,
-  attempts INTEGER NOT NULL DEFAULT 0,
-  next_retry_at TEXT,
-  last_attempt_at TEXT,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id, track_id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_user_favorites_state ON user_favorites(user_id, desired_state, updated_at);
-
 CREATE TABLE IF NOT EXISTS app_settings (
   key TEXT PRIMARY KEY,
   value_json TEXT NOT NULL,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE TABLE IF NOT EXISTS remote_mappings (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  local_type TEXT NOT NULL,
-  local_key TEXT NOT NULL,
-  remote TEXT NOT NULL,
-  remote_id TEXT NOT NULL,
-  raw_json TEXT,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE(user_id, local_type, local_key, remote)
-);
-
-CREATE INDEX IF NOT EXISTS idx_remote_mappings_user_remote ON remote_mappings(user_id, remote, remote_id);
-
-CREATE TABLE IF NOT EXISTS sync_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  type TEXT NOT NULL,
-  status TEXT NOT NULL,
-  payload_json TEXT NOT NULL,
-  error TEXT,
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
-CREATE INDEX IF NOT EXISTS idx_sync_events_user_type ON sync_events(user_id, status, type, updated_at);
-
-CREATE TABLE IF NOT EXISTS user_track_sync_requests (
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-  reason TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending',
-  created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-  PRIMARY KEY (user_id, track_id)
 );
 
 CREATE TABLE IF NOT EXISTS resource_cache (
@@ -217,21 +149,28 @@ CREATE TABLE IF NOT EXISTS resource_cache (
 CREATE INDEX IF NOT EXISTS idx_resource_cache_source_type
   ON resource_cache(source, resource_type, updated_at);
 
-CREATE TABLE IF NOT EXISTS subsonic_playlists (
-  id TEXT PRIMARY KEY,
-  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  name TEXT NOT NULL,
-  songs_json TEXT NOT NULL,
-  created TEXT NOT NULL,
-  changed TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_subsonic_playlists_user ON subsonic_playlists(user_id);
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_pending ON jobs(type, IFNULL(user_id,''), dedupe_key)
+  WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(type,status,next_run_at,attempts,created_at);
+CREATE INDEX IF NOT EXISTS idx_play_binding ON play_events(user_id,binding,track_id,played_at);
 
-CREATE TABLE IF NOT EXISTS subsonic_stars (
+CREATE TABLE IF NOT EXISTS playback_sessions (
   user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  item_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind IN ('album','artist')),
-  item_json TEXT NOT NULL,
-  starred TEXT NOT NULL,
-  PRIMARY KEY(user_id, item_id)
+  binding TEXT NOT NULL,
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  session_key TEXT NOT NULL,
+  max_position_ms INTEGER NOT NULL DEFAULT 0,
+  event_id INTEGER REFERENCES play_events(id) ON DELETE SET NULL,
+  updated_ms INTEGER NOT NULL,
+  ended INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id,binding,track_id,session_key)
+);
+
+CREATE TABLE IF NOT EXISTS music_snapshots (
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  resource TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(user_id,scope,resource)
 );

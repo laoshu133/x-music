@@ -1,30 +1,23 @@
-import { KeyRound, MonitorPlay, Heart, Settings, Workflow, UserRound } from 'lucide-react'
-import type { ApiState, HealthStatus, FavoriteStatusSummary } from './api'
+import { KeyRound, MonitorPlay, Settings, Workflow, UserRound } from 'lucide-react'
+import type { HealthStatus } from './api'
 import { jobTypeLabel, formatDateTime, formatBytes } from './format'
-import { MetricCard, Status } from './shared'
+import { MetricCard } from './shared'
 
 export function HealthPanel({
   health,
-  favoriteStatus,
   isAdmin,
-  onSyncFavorites,
   onOpenConfig,
   onOpenJobs,
 }: {
   health: HealthStatus
-  favoriteStatus: ApiState<FavoriteStatusSummary>
   isAdmin: boolean
-  onSyncFavorites: () => void
   onOpenConfig: () => void
   onOpenJobs: () => void
 }) {
   const cacheEntries = Object.entries(health.resourceCache.byType)
-  const archiveJob = health.sync.jobs.archive_track ?? emptyJobMetrics()
-  const webdavSyncJob = health.sync.jobs.sync_webdav_track ?? emptyJobMetrics()
-  const tagJob = health.sync.jobs.tag_track_file ?? emptyJobMetrics()
   const recentFailed = health.jobs.recentFailed
   const hasJobPressure = recentFailed > 0
-  const hasQueuedJobs = archiveJob.queued + webdavSyncJob.queued + tagJob.queued > 0
+  const hasQueuedJobs = health.jobs.queued > 0
   const accountLabel = health.account.qqNickname ?? (health.account.qqUin ? `QQ ${health.account.qqUin}` : '未登录')
   const pipelineTone = hasJobPressure ? 'bad' : hasQueuedJobs ? 'warn' : 'ok'
   return (
@@ -45,8 +38,8 @@ export function HealthPanel({
       <section className="metric-grid">
         <MetricCard icon={UserRound} label="QQ 授权" value={qqAuthLabel(health.account.qqAuthState)} detail={accountLabel} tone={health.account.qqAuthState === 'active' ? 'ok' : 'bad'} />
         <MetricCard icon={KeyRound} label="音源" value={health.config.missing.length ? '未配置' : '可用'} detail={health.config.missing.length ? '请检查设置' : undefined} tone={health.config.missing.length ? 'bad' : 'ok'} />
-        <MetricCard icon={MonitorPlay} label="WebDAV 存储" value={health.account.webdavConfigured ? '已配置' : '未配置'} detail="Emby / Subsonic" tone={health.account.webdavConfigured ? 'ok' : 'warn'} />
-        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${archiveJob.queued + webdavSyncJob.queued + tagJob.queued} 等待 · 24 小时内 ${recentFailed} 失败`} tone={pipelineTone} />
+        <MetricCard icon={MonitorPlay} label="WebDAV 存储" value={health.account.webdavConfigured ? '已配置' : '未配置'} detail={health.account.webdavConfigured ? '歌曲、歌词和封面' : '未开启自动转存'} tone="ok" />
+        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${health.jobs.queued} 等待 · 24 小时内 ${recentFailed} 失败`} tone={pipelineTone} />
       </section>
 
       <section className="ops-grid">
@@ -75,18 +68,12 @@ export function HealthPanel({
 
         <article>
           <div className="section-head compact-head">
-            <h3>同步任务</h3>
+            <h3>后台任务</h3>
             {isAdmin ? <button className="secondary-button compact-button" onClick={onOpenJobs}><Workflow size={15} />任务</button> : null}
           </div>
           <div className="status-table">
-            <JobMetricRow label="歌曲归档" metrics={archiveJob} />
-            <JobMetricRow label="WebDAV 归档" metrics={webdavSyncJob} />
-            <JobMetricRow label="标签整理" metrics={tagJob} />
-            <div>
-              <span>近 7 天上传</span>
-              <strong>{health.sync.webdav.uploaded + health.sync.webdav.skippedExisting}</strong>
-              <small>{health.sync.webdav.uploaded} 上传 · {health.sync.webdav.skippedExisting} 已存在</small>
-            </div>
+            {Object.entries(health.sync.jobs).map(([type, metrics]) =>
+              <JobMetricRow key={type} label={jobTypeLabel(type)} metrics={metrics} />)}
           </div>
           {health.sync.recentFailures.length ? (
             <div className="failure-list">
@@ -98,71 +85,6 @@ export function HealthPanel({
               ))}
             </div>
           ) : null}
-        </article>
-
-        <article>
-          <div className="section-head compact-head">
-            <h3>收藏同步</h3>
-            <button className="secondary-button compact-button" onClick={onSyncFavorites} disabled={favoriteStatus.loading}>
-              <Heart size={15} />同步收藏
-            </button>
-          </div>
-          <Status state={favoriteStatus} />
-          <div className="status-table">
-            <div>
-              <span>QQ 收藏</span>
-              <strong>{favoriteStatus.data?.qqTotal ?? '-'}</strong>
-            </div>
-            <div>
-              <span>本地收藏</span>
-              <strong>{favoriteStatus.data?.localTotal ?? '-'}</strong>
-            </div>
-            <div>
-              <span>等待同步</span>
-              <strong>{health.favorites.pendingCount}</strong>
-            </div>
-            <div>
-              <span>同步失败</span>
-              <strong>{health.favorites.failedCount}</strong>
-              <small>{health.favorites.failedCount ? `近 24 小时 ${health.favorites.recentFailed ?? 0} 条 · 本地状态保留` : '无需处理'}</small>
-            </div>
-          </div>
-        </article>
-
-        <article>
-          <h3>音频缓存</h3>
-          <div className="status-table">
-            <div>
-              <span>全部音频</span>
-              <strong>{health.audioCache.total}</strong>
-              <small>{formatBytes(health.audioCache.totalBytes)}</small>
-            </div>
-            {['flac', '320k', '128k'].map(quality => {
-              const item = health.audioCache.byQuality[quality]
-              return (
-                <div key={quality}>
-                  <span>{qualityLabel(quality)}</span>
-                  <strong>{item?.total ?? 0}</strong>
-                  <small>{formatBytes(item?.bytes ?? 0)} · 可用 {item?.byStatus.ready ?? 0} · 失败 {item?.byStatus.failed ?? 0}</small>
-                </div>
-              )
-            })}
-            <div>
-              <span>歌词 / 封面</span>
-              <strong>{health.audioCache.lyrics + health.audioCache.covers}</strong>
-              <small>{health.audioCache.lyrics} 份歌词 · {health.audioCache.covers} 张封面</small>
-            </div>
-            <div>
-              <span>直连 / 已清理</span>
-              <strong>{health.audioCache.byStatus.redirected ?? 0} / {health.audioCache.byStatus.evicted ?? 0}</strong>
-              <small>未计入缓存异常</small>
-            </div>
-            <div>
-              <span>异常缓存</span>
-              <strong>{health.audioCache.failed + health.audioCache.missing}</strong>
-              <small>{health.audioCache.failed} 失败 · {health.audioCache.missing} 丢失</small>
-            </div>
-          </div>
         </article>
 
         <article>
@@ -188,9 +110,9 @@ export function HealthPanel({
             <h3>系统存储</h3>
             <div className="status-table">
               <div>
-                <span>曲库</span>
+                <span>歌曲元数据</span>
                 <strong>{String(health.database.tracks ?? 0)}</strong>
-                <small>{health.database.trackFiles ?? 0} 个文件 · {health.database.playEvents ?? 0} 次播放</small>
+                <small>{health.database.playEvents ?? 0} 次播放</small>
               </div>
               {Object.entries(health.cache).map(([key, item]) => (
                 <div key={key}>
@@ -223,10 +145,6 @@ function JobMetricRow({
   )
 }
 
-function emptyJobMetrics() {
-  return { total: 0, queued: 0, running: 0, completed: 0, failed: 0 }
-}
-
 function qqAuthLabel(status: HealthStatus['account']['qqAuthState']): string {
   if (status === 'active') return '有效'
   if (status === 'expired') return '已过期'
@@ -239,18 +157,9 @@ function pipelineLabel(tone: 'ok' | 'warn' | 'bad'): string {
   return '正常'
 }
 
-function qualityLabel(quality: string): string {
-  if (quality === 'flac') return '无损 FLAC'
-  if (quality === '320k') return '高品质 320k'
-  if (quality === '128k') return '标准 128k'
-  return quality
-}
-
 function cacheDirectoryLabel(key: string): string {
   if (key === 'dataDir') return '数据目录'
   if (key === 'stagingDir') return '暂存目录'
-  if (key === 'inboxDir') return '入库目录'
-  if (key === 'musicDir') return '音乐目录'
   return key
 }
 

@@ -21,7 +21,7 @@ import {
 } from '../local-route-patterns'
 import { pathEquals } from './shared'
 import { handleFavoriteItemMutationRequest, favoriteItemMutationState } from './favorites'
-import { handlePlaylistItemsRequest } from './playlists'
+import { handlePlaylistItemsRequest, handlePlaylistMutationRequest } from './playlists'
 import {
   localSystemInfo,
   localSystemConfiguration,
@@ -212,6 +212,7 @@ const LOCAL_ROUTES: LocalRoute[] = [
   },
   {
     name: 'image',
+    authorize: true,
     match: ({ request, embyPath }) => request.method === 'GET' && isImageRequest(embyPath),
     handle: ({ request, embyPath }) => handleImageRequest(request, embyPath),
   },
@@ -241,6 +242,7 @@ const LOCAL_ROUTES: LocalRoute[] = [
   },
   {
     name: 'lyrics',
+    authorize: true,
     match: ({ request, embyPath }) => request.method === 'GET' && isLyricsRequest(embyPath),
     handle: ({ request, embyPath }) => handleLyricsRequest(request, embyPath),
   },
@@ -259,8 +261,9 @@ const LOCAL_ROUTES: LocalRoute[] = [
   {
     name: 'playlist-items-mutation',
     authorize: true,
-    match: ({ request, embyPath }) => isPlaylistItemsMutation(request.method, embyPath),
-    handle: () => Response.json({ error: 'Read-only playlist' }, { status: 405 }),
+    match: ({ request, embyPath }) => isPlaylistItemsMutation(request.method, embyPath) ||
+      (request.method === 'POST' && /^\/(?:Playlists|Items\/[^/]+)\/?$/i.test(embyPath)),
+    handle: ({ request, embyPath }) => handlePlaylistMutationRequest(request, embyPath),
   },
   {
     name: 'audio',

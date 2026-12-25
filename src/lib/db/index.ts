@@ -1,10 +1,9 @@
-import { migrateTaskHistory } from './task-migration'
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
 import { appConfig } from '@/lib/config'
 
-const schemaVersion = 2
+const schemaVersion = 3
 const databasePath = appConfig.databaseUrl.startsWith('file:')
   ? appConfig.databaseUrl.slice('file:'.length)
   : appConfig.databaseUrl
@@ -29,29 +28,46 @@ export const db = withDatabaseInitLock(() => {
   `)
 
   const currentVersion = Number((database.prepare("SELECT value FROM app_meta WHERE key = 'schema_version'").get() as { value?: string } | undefined)?.value ?? 0)
-  if (currentVersion < schemaVersion && hasLegacyAccountSchema(database)) {
+  if (currentVersion > schemaVersion) throw new Error('Database schema is newer than this server')
+  if (currentVersion < 2 && hasLegacyAccountSchema(database)) {
     backupBeforeBetaReset(database)
     resetLegacyUserData(database)
   }
 
-  database.exec(fs.readFileSync(schemaPath, 'utf8'))
-  applyPreservedTableMigrations(database)
-  // Carry forward queued uploads and archived WebDAV paths. Leave legacy server credentials untouched.
-  database.exec(`
-    UPDATE jobs SET type='sync_webdav_track' WHERE type='sync_emby_track';
-    UPDATE sync_events SET type='webdav' WHERE type='emby_webdav';
-  `)
-  const tools = path.join(appConfig.toolsDir, 'um-crypto')
-  const installed = fs.existsSync(tools) && fs.readdirSync(tools).some(version =>
-    fs.existsSync(path.join(tools, version, 'package/dist/loader-inline.js')))
-  migrateTaskHistory(database, installed)
-  if (process.env.NODE_ENV === 'test') createLegacyTestView(database)
-  database.prepare(`
-    INSERT INTO app_meta (key, value, updated_at)
-    VALUES ('schema_version', ?, CURRENT_TIMESTAMP)
-    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
-  `).run(String(schemaVersion))
+  const upgrade = currentVersion < schemaVersion && Boolean(database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_emby_profiles'"
+  ).get())
+  if (upgrade) backupBeforeBetaReset(database)
+  database.transaction(() => {
+    if (upgrade) database.exec(`
+      ALTER TABLE user_emby_profiles RENAME TO player_profiles;
+      ALTER TABLE qq_authorizations ADD COLUMN music_active_at INTEGER;
+      ALTER TABLE jobs ADD COLUMN dedupe_key TEXT;
+      ALTER TABLE play_events ADD COLUMN binding TEXT NOT NULL DEFAULT '';
+      ALTER TABLE play_events ADD COLUMN origin TEXT NOT NULL DEFAULT 'local';
+      ALTER TABLE play_events ADD COLUMN reported_at TEXT;
+      ALTER TABLE play_events ADD COLUMN archive_requested INTEGER NOT NULL DEFAULT 0;
+      UPDATE play_events SET binding=COALESCE((SELECT qq_uin FROM qq_authorizations q WHERE q.user_id=play_events.user_id),'');
+      UPDATE jobs SET status='archived', payload_json='{}', error=NULL;
+      DROP TABLE IF EXISTS user_track_sync_requests;
+      DROP TABLE IF EXISTS sync_events;
+      DROP TABLE IF EXISTS remote_mappings;
+      DROP TABLE IF EXISTS track_files;
+      DROP TABLE IF EXISTS user_favorites;
+      DROP TABLE IF EXISTS subsonic_playlists;
+      DROP TABLE IF EXISTS subsonic_stars;
+      DELETE FROM app_settings WHERE key LIKE 'subsonic.comment.%'
+        OR key IN ('qq.syncFavorites','qq.enabled','qq.syncPlaylists','qq.syncPlayHistory');
+    `)
+    database.exec(fs.readFileSync(schemaPath, 'utf8'))
+    if (process.env.NODE_ENV === 'test') createLegacyTestView(database)
+    if (currentVersion < schemaVersion) database.prepare(`
+      INSERT INTO app_meta (key, value, updated_at)
+      VALUES ('schema_version', ?, CURRENT_TIMESTAMP)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = CURRENT_TIMESTAMP
+    `).run(String(schemaVersion))
 
+  })()
   return database
 })
 
@@ -64,6 +80,7 @@ function backupBeforeBetaReset(database: Database.Database): void {
   const timestamp = new Date().toISOString().replace(/[:.]/g, '-')
   const backupPath = `${resolvedDatabasePath}.pre-user-reset-${timestamp}.bak`
   database.exec(`VACUUM INTO '${backupPath.replaceAll("'", "''")}'`)
+  fs.chmodSync(backupPath, 0o600)
 }
 
 function resetLegacyUserData(database: Database.Database): void {
@@ -72,6 +89,7 @@ function resetLegacyUserData(database: Database.Database): void {
     database.prepare("DELETE FROM app_settings WHERE key LIKE 'emby.%'").run()
   }
   database.exec(`
+    DROP TABLE IF EXISTS track_files;
     DROP TABLE IF EXISTS account_favorites;
     DROP TABLE IF EXISTS favorite_sync;
     DROP TABLE IF EXISTS play_events;
@@ -82,31 +100,13 @@ function resetLegacyUserData(database: Database.Database): void {
     DROP TABLE IF EXISTS accounts;
     DROP TABLE IF EXISTS user_track_sync_requests;
     DROP TABLE IF EXISTS player_tokens;
-    DROP TABLE IF EXISTS user_emby_profiles;
+    DROP TABLE IF EXISTS player_profiles;
     DROP TABLE IF EXISTS qq_auth_attempts;
     DROP TABLE IF EXISTS qq_authorizations;
     DROP TABLE IF EXISTS user_sessions;
     DROP TABLE IF EXISTS users;
   `)
   database.pragma('foreign_keys = ON')
-}
-
-function applyPreservedTableMigrations(database: Database.Database): void {
-  for (const statement of [
-    'ALTER TABLE track_files ADD COLUMN lyrics_path TEXT',
-    'ALTER TABLE track_files ADD COLUMN cover_path TEXT',
-    'ALTER TABLE track_files ADD COLUMN tagged_at TEXT',
-    'ALTER TABLE resource_cache ADD COLUMN last_accessed_at TEXT',
-    'ALTER TABLE user_favorites ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0',
-    'ALTER TABLE user_favorites ADD COLUMN next_retry_at TEXT',
-    'ALTER TABLE user_favorites ADD COLUMN last_attempt_at TEXT',
-  ]) {
-    try {
-      database.exec(statement)
-    } catch (error) {
-      if (!String(error).includes('duplicate column name')) throw error
-    }
-  }
 }
 
 function createLegacyTestView(database: Database.Database): void {
@@ -131,7 +131,7 @@ function createLegacyTestView(database: Database.Database): void {
       u.created_at,
       u.updated_at
     FROM users u
-    JOIN user_emby_profiles e ON e.user_id = u.id
+    JOIN player_profiles e ON e.user_id = u.id
     JOIN qq_authorizations q ON q.user_id = u.id;
 
     CREATE TRIGGER IF NOT EXISTS test_accounts_delete INSTEAD OF DELETE ON accounts
@@ -157,21 +157,11 @@ function createLegacyTestView(database: Database.Database): void {
         auth_error = NEW.qq_auth_error,
         updated_at = NEW.updated_at
       WHERE qq_uin = OLD.qq_uin;
-      UPDATE user_emby_profiles SET
+      UPDATE player_profiles SET
         source_webdav_dsn = NEW.emby_source_webdav_dsn
       WHERE user_id = (SELECT user_id FROM qq_authorizations WHERE qq_uin = OLD.qq_uin);
     END;
 
-    DROP VIEW IF EXISTS account_favorites;
-    CREATE VIEW account_favorites AS
-      SELECT q.qq_uin, uf.track_id, uf.desired_state, uf.sync_state, uf.error, uf.created_at, uf.updated_at
-      FROM user_favorites uf JOIN qq_authorizations q ON q.user_id = uf.user_id;
-    CREATE TRIGGER IF NOT EXISTS test_account_favorites_delete INSTEAD OF DELETE ON account_favorites
-    BEGIN
-      DELETE FROM user_favorites
-      WHERE user_id = (SELECT user_id FROM qq_authorizations WHERE qq_uin = OLD.qq_uin)
-        AND track_id = OLD.track_id;
-    END;
   `)
 }
 

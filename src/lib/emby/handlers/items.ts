@@ -25,9 +25,9 @@ import {
   compactRecord,
 } from './shared'
 
-export function virtualContainerToEmbyItem(decoded: VirtualId): any | undefined {
+export function virtualContainerToEmbyItem(decoded: VirtualId, account?: AccountRecord): any | undefined {
   if (decoded.kind === 'qq-album') {
-    const songs = loadVirtualAlbumSongs(decoded.id)
+    const songs = loadVirtualAlbumSongs(decoded.id, account)
     const first = songs[0]
     if (!first) return undefined
     const artists = dedupeStrings(songs.flatMap(song => splitArtists(song.singer)))
@@ -85,7 +85,7 @@ export function favoriteItemTimeCandidates(item: any): unknown[] {
   ]
 }
 
-export function favoriteSongsToAlbumItems(songs: MusicInfo[]) {
+export function favoriteSongsToAlbumItems(songs: MusicInfo[], account?: AccountRecord) {
   const albums = new Map<string, MusicInfo[]>()
   for (const song of songs) {
     const albumId = song.albumId?.trim()
@@ -100,7 +100,7 @@ export function favoriteSongsToAlbumItems(songs: MusicInfo[]) {
 
   return [...albums.entries()].map(([albumId, albumSongs]) => {
     const first = albumSongs[0]!
-    rememberVirtualAlbumSongs(albumId, dedupeSongs(albumSongs))
+    rememberVirtualAlbumSongs(albumId, dedupeSongs(albumSongs), account)
     const artists = dedupeStrings(albumSongs.flatMap(song => splitArtists(song.singer)))
     return {
       Name: first.albumName || 'Unknown Album',
@@ -156,8 +156,8 @@ export function playlistToEmbyItem(playlist: PlaylistSummary) {
   const dynamic = playlist.ref.kind === 'qq-daily' || playlist.ref.kind === 'qq-guess'
   const playCount = dynamic ? Number(VIRTUAL_RECOMMENDATION_PLAYLIST_PLAY_COUNT) : playlistPlayCountNumber(playlist)
   return {
-    Id: id, ServerId: LOCAL_SERVER_ID, Name: dynamic ? 'QQ ' + playlist.name : playlist.name,
-    Type: 'Playlist', MediaType: 'Audio', IsFolder: true, CanDelete: false, CanEdit: false,
+    Id: id, ServerId: LOCAL_SERVER_ID, Name: playlist.name,
+    Type: 'Playlist', MediaType: 'Audio', IsFolder: true, CanDelete: playlist.editable, CanEdit: playlist.editable,
     DateCreated: playlist.created, PremiereDate: playlist.created, DateLastMediaAdded: playlist.changed,
     RecursiveItemCount: playlist.songCount, ChildCount: playlist.songCount, RunTimeTicks: playlist.duration * 10_000_000,
     Overview: playlist.comment, ImageTags: playlist.hasCover ? { Primary: id } : {},

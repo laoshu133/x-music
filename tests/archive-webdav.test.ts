@@ -1,0 +1,201 @@
+import assert from 'node:assert/strict'
+import test, { type TestContext } from 'node:test'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, readdir, utimes } from 'node:fs/promises'
+import path from 'node:path'
+import NodeID3 from 'node-id3'
+import { archiveTrack, enqueueTrackArchive, type ArchiveTrackJobPayload } from '@/lib/archive/track'
+import { appConfig } from '@/lib/config'
+import { cleanupArchiveTemp, mediaPaths, storageTarget, withArchiveTemp } from '@/lib/core/storage'
+import { db } from '@/lib/db'
+import { bindQQAuthorization } from '@/lib/db/accounts'
+import { createUser } from '@/lib/db/users'
+
+process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=test'
+const { user } = await createUser({ username: 'archive_fixture', password: randomUUID() })
+const dsn = 'https://storage.example/music/'
+db.prepare('UPDATE player_profiles SET source_webdav_dsn=? WHERE user_id=?').run(dsn, user.id)
+const account = bindQQAuthorization(user.id, 'uin=o701238; qm_keyst=test-key')
+const song = {
+  source: 'tx' as const,
+  songmid: 'fixture',
+  name: 'Track',
+  singer: 'Artist',
+  albumName: 'Album',
+  interval: '00:01',
+}
+const paths = mediaPaths(song)
+const input: ArchiveTrackJobPayload = {
+  target: storageTarget(account),
+  userId: user.id,
+  source: 'tx',
+  songmid: song.songmid,
+  musicInfo: song,
+  reason: 'manual',
+}
+const root = path.join(appConfig.dataDir, 'archive-tmp')
+
+// Synthetic frame headers and zero payload, with no recording or melody.
+function mp3(high = false, title = song.name) {
+  const frame = Buffer.alloc(high ? 1044 : 417)
+  frame.set([255, 251, high ? 224 : 144, 0])
+  return NodeID3.write(
+    { title, artist: song.singer, album: song.albumName },
+    Buffer.concat(Array(39).fill(frame)),
+  ) as Buffer
+}
+function flac() {
+  const info = Buffer.alloc(34)
+  info.writeBigUInt64BE((44100n << 44n) | (1n << 41n) | (15n << 36n) | 44100n, 10)
+  return Buffer.concat([
+    Buffer.from('fLaC'),
+    Buffer.from([128, 0, 0, 34]),
+    info,
+    Buffer.from([255, 248]),
+    Buffer.alloc(90000),
+  ])
+}
+
+function mockDav(t: TestContext, options: { best?: string; corrupt?: 'stage' | 'final'; conflict?: boolean } = {}) {
+  const files = new Map<string, Buffer>()
+  const calls: string[] = []
+  const qualities: string[] = []
+  const name = (url: string) => decodeURIComponent(new URL(url).pathname.slice('/music/'.length))
+  t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit = {}) => {
+    const host = new URL(url).host
+    if (host === 'api.example') {
+      const quality = JSON.parse(String(init.body)).quality
+      qualities.push(quality)
+      return Response.json({ data: { url: 'https://cdn.example/' + quality } })
+    }
+    if (host === 'cdn.example') {
+      const q = new URL(url).pathname.slice(1)
+      if (q !== options.best) return new Response(null, { status: 404 })
+      return new Response(new Uint8Array(q === 'flac' ? flac() : mp3(q === '320k')))
+    }
+    if (host !== 'storage.example') return new Response(null, { status: 404 })
+    const p = name(String(url))
+    const headers = new Headers(init.headers)
+    const method = init.method
+    calls.push(method + ' ' + p)
+    if (method === 'MKCOL') return new Response(null, { status: 405 })
+    if (method === 'PUT') {
+      assert.match(p, /\.part$/)
+      assert.equal(headers.get('if-none-match'), '*')
+      files.set(p, Buffer.from(await new Response(init.body).arrayBuffer()))
+      return new Response(null, { status: 201 })
+    }
+    const data = files.get(p)
+    if (!data) return new Response(null, { status: 404 })
+    if (method === 'COPY') {
+      assert.equal(headers.get('if-match'), '"old"')
+      files.set(name(headers.get('destination')!), data)
+      return new Response(null, { status: 201 })
+    }
+    if (method === 'MOVE') {
+      const target = name(headers.get('destination')!)
+      if (files.has(target)) {
+        assert.equal(headers.get('overwrite'), 'T')
+        assert.match(headers.get('if') ?? '', /\["old"\]/)
+      } else assert.equal(headers.get('overwrite'), 'F')
+      if (options.conflict) return new Response(null, { status: 412 })
+      files.set(target, data)
+      files.delete(p)
+      return new Response(null, { status: 201 })
+    }
+    if (method === 'DELETE') {
+      if (p === paths.mp3) assert.equal(headers.get('if-match'), '"old"')
+      files.delete(p)
+      return new Response(null, { status: 204 })
+    }
+    const corrupt =
+      options.corrupt === (p.endsWith('.part') ? 'stage' : 'final') &&
+      (p !== paths.mp3 || calls.some((x) => x.startsWith('MOVE')))
+    return new Response(method === 'HEAD' ? null : new Uint8Array(corrupt ? Buffer.alloc(data.length) : data), {
+      headers: { etag: '"old"', 'content-length': String(data.length) },
+    })
+  })
+  return { files, calls, qualities }
+}
+
+test('dedupe by target and semantic path, drop private metadata and reject changed destination', async (t) => {
+  const { calls } = mockDav(t)
+  enqueueTrackArchive({
+    ...input,
+    musicInfo: { ...song, raw: { cookie: 'secret' }, img: 'https://cdn.example/?token=secret' },
+  })
+  enqueueTrackArchive({ ...input, preferredQuality: '128k' })
+  const rows = db.prepare("SELECT payload_json FROM jobs WHERE type='archive.track'").all() as {
+    payload_json: string
+  }[]
+  assert.equal(rows.length, 1)
+  assert.doesNotMatch(rows[0].payload_json, /secret|storage.example/)
+  await assert.rejects(archiveTrack({ ...JSON.parse(rows[0].payload_json), target: 'changed' }))
+  assert.equal(calls.length, 0)
+})
+
+test('download, tag and verify FLAC before conditional deletion of old MP3', async (t) => {
+  const { files, calls, qualities } = mockDav(t, { best: 'flac' })
+  files.set(paths.mp3, mp3())
+  await archiveTrack(input)
+  assert.deepEqual(qualities, ['flac'])
+  assert.deepEqual([...files.keys()], ['Artist/Album/Artist - Track.flac'])
+  assert.ok(files.get(paths.flac)?.includes('TITLE=Track'))
+  assert.ok(calls.indexOf('GET ' + paths.flac) < calls.indexOf('DELETE ' + paths.mp3))
+  assert.deepEqual(await readdir(root), [])
+})
+
+test('upgrade MP3 only with higher bitrate and larger size', async (t) => {
+  const { files, qualities, calls } = mockDav(t, { best: '320k' })
+  const old = mp3()
+  files.set(paths.mp3, old)
+  await archiveTrack(input)
+  assert.deepEqual(qualities, ['flac', '320k'])
+  assert.ok(files.get(paths.mp3)!.length > old.length)
+  assert.equal(files.size, 1)
+  assert.equal(calls.filter((x) => x.startsWith('MOVE')).length, 1)
+  await archiveTrack(input)
+  assert.equal(calls.filter((x) => x.startsWith('MOVE')).length, 1)
+})
+
+test('same-path upgrade preserves recoverable original on failed readback', async (t) => {
+  const { files } = mockDav(t, { best: '320k', corrupt: 'final' })
+  const old = mp3()
+  files.set(paths.mp3, old)
+  await assert.rejects(archiveTrack(input))
+  assert.ok([...files].some(([name, bytes]) => name.endsWith('.previous') && bytes === old))
+})
+
+test('128k fallback is published once when no better master exists', async (t) => {
+  const { files, qualities } = mockDav(t, { best: '128k' })
+  await archiveTrack(input)
+  assert.deepEqual(qualities, ['flac', '320k', '128k'])
+  assert.deepEqual([...files.keys()], [paths.mp3])
+})
+
+for (const mode of ['stage', 'final', 'conflict', 'different song'] as const) {
+  test('protect previous audio on ' + mode, async (t) => {
+    const { files, calls } = mockDav(t, {
+      best: 'flac',
+      corrupt: mode === 'stage' || mode === 'final' ? mode : undefined,
+      conflict: mode === 'conflict',
+    })
+    const old = mp3(false, mode === 'different song' ? 'Other' : song.name)
+    files.set(paths.mp3, old)
+    await assert.rejects(archiveTrack(input))
+    assert.equal(files.get(paths.mp3), old)
+    assert.ok(!calls.includes('DELETE ' + paths.mp3))
+    if (mode === 'different song' || mode === 'stage') assert.ok(!calls.some((x) => x.startsWith('MOVE')))
+    assert.deepEqual(await readdir(root), [])
+  })
+}
+
+test('cleanup skips active staging and unrelated directories', async () => {
+  await withArchiveTemp(async (active) => {
+    const stale = await mkdtemp(path.join(root, 'job-'))
+    const unrelated = await mkdtemp(path.join(root, 'other-'))
+    for (const dir of [active, stale, unrelated]) await utimes(dir, 1, 1)
+    assert.equal(await cleanupArchiveTemp(), 1)
+    assert.deepEqual((await readdir(root)).sort(), [active, unrelated].map((d) => path.basename(d)).sort())
+  })
+})

@@ -56,17 +56,6 @@ export interface UserAvatarResult {
   size: number
 }
 
-export interface AdminConfig {
-  lx: { sourceScriptUrl?: string }
-  gateway: {
-    accountMode?: string
-  }
-  player: {
-    ampcastUrl: string
-  }
-  qq: { enabled: boolean; syncFavorites: boolean; syncPlaylists: boolean; syncPlayHistory: boolean }
-}
-
 export interface HealthStatus {
   ok: boolean
   checkedAt: string
@@ -80,40 +69,16 @@ export interface HealthStatus {
     embyGatewayUsername?: string
     webdavConfigured: boolean
   }
-  database: { ok: boolean; tracks?: number; trackFiles?: number; playEvents?: number; error?: string }
+  database: { ok: boolean; tracks?: number; playEvents?: number; error?: string }
   cache: Record<string, { path: string; exists: boolean; writable: boolean; isDirectory: boolean; entries: number; error?: string }>
   jobs: { recentFailed: number; warnings: number; byStatus: Record<string, number>; byType?: Record<string, Record<string, number>>; total: number; queued: number; running: number; completed: number; failed: number }
-  favorites: { favoriteCount: number; pendingCount: number; failedCount: number; recentFailed?: number }
   resourceCache: { total: number; totalBytes: number; byType: Record<string, { count: number; bytes: number }> }
-  audioCache: {
-    total: number
-    totalBytes: number
-    byQuality: Record<string, { total: number; bytes: number; byStatus: Record<string, number> }>
-    byStatus: Record<string, number>
-    lyrics: number
-    covers: number
-    ready: number
-    tagging: number
-    cachedRaw: number
-    failed: number
-    missing: number
-  }
   sync: {
     jobs: Record<string, { recentFailed?: number; total: number; queued: number; running: number; completed: number; failed: number }>
     recentFailures: Array<{ id: number; type: string; error: string; updatedAt: string }>
-    webdav: { uploaded: number; skippedExisting: number }
   }
   config: { missing: string[]; lxMusicSourceScript: boolean }
   permissions?: { isAdmin: boolean }
-}
-
-export interface FavoriteStatusSummary {
-  qqTotal: number
-  localTotal: number
-}
-
-export interface FavoriteStatusSyncResult extends FavoriteStatusSummary {
-  changed: number
 }
 
 export interface JobsResult {
@@ -197,13 +162,6 @@ export interface JobItem {
   payload: unknown
   createdAt: string
   updatedAt: string
-}
-
-export interface ConfigDraft {
-  qqEnabled: boolean
-  qqSyncFavorites: boolean
-  qqSyncPlaylists: boolean
-  qqSyncPlayHistory: boolean
 }
 
 export interface AccountEmbyConfig {

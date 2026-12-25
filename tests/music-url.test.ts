@@ -6,9 +6,8 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
-import { ensureTrack, getPlayableTrackFile, upsertTrackFileStatus } from '@/lib/cache/store'
-import { archiveTrack } from '@/lib/archive/track'
-import { enqueueCleanupResourceCacheJob, processOneCleanupResourceCacheJob } from '@/lib/cache/cleanup-job'
+import { createJob } from '@/lib/jobs'
+import { processJob } from '@/worker/index'
 import { db } from '@/lib/db'
 import { MusicUrlEndpointGoneError, MusicUrlResolveError, parseRequestedQuality, qualityFallbacks, resolveMusicUrl, resolveMusicUrlWithFallback } from '@/lib/music-url/resolve'
 import { resolveMusicUrlViaScript, shutdownLxScriptRunner } from '@/lib/music-url/script-runner'
@@ -361,14 +360,6 @@ test('play API redirects non-encrypted LX CDN URLs instead of proxying first pla
     assert.equal(response.status, 302)
     assert.equal(response.headers.get('location'), `https://cdn.example/${songmid}.mp3`)
     assert.equal(response.headers.get('x-x-music-stream-mode'), 'redirect')
-    const row = db.prepare(`
-      SELECT tf.status, tf.error
-      FROM track_files tf
-      INNER JOIN tracks t ON t.id = tf.track_id
-      WHERE t.source = 'tx' AND t.songmid = ? AND tf.quality = '320k'
-    `).get(songmid) as { status: string; error: string | null } | undefined
-    assert.equal(row?.status, 'redirected')
-    assert.equal(row?.error, null)
   } finally {
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
   }
@@ -381,13 +372,6 @@ test('play API does not use local cache as a playback source', async () => {
   db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
   mkdirSync(join(process.cwd(), 'data'), { recursive: true })
   writeFileSync(localPath, 'local-cache-bytes')
-  const track = ensureTrack({
-    source: 'tx',
-    songmid,
-    name: 'Local Cache Ignored Song',
-    singer: 'Local Cache Singer',
-  })
-  upsertTrackFileStatus(track.id, '320k', 'ready', { finalPath: localPath, sizeBytes: 17 })
   const requestedQualities: string[] = []
   globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
     const body = JSON.parse(String(init?.body ?? '{}')) as { quality?: string }
@@ -405,15 +389,14 @@ test('play API does not use local cache as a playback source', async () => {
     })}`))
     assert.equal(response.status, 302)
     assert.equal(response.headers.get('location'), `https://cdn.example/${songmid}.mp3`)
-    assert.equal(response.headers.get('x-x-music-source'), 'upstream')
-    assert.deepEqual(requestedQualities.filter(Boolean), ['320k', 'flac'])
+    assert.deepEqual(requestedQualities.filter(Boolean), ['320k'])
   } finally {
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
     rmSync(localPath, { force: true })
   }
 })
 
-test('play API returns 451 when LX source cannot provide a playable URL', async () => {
+test('play API returns 502 when LX source cannot provide a playable URL', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=secret-key'
   const songmid = `UNAVAILABLE_${Date.now()}`
   db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
@@ -427,9 +410,8 @@ test('play API returns 451 when LX source cannot provide a playable URL', async 
       singer: 'Unavailable Singer',
       quality: '128k',
     })}`))
-    assert.equal(response.status, 451)
-    const payload = await response.json()
-    assert.match(payload.error, /未获取到URL/)
+    assert.equal(response.status, 502)
+    assert.equal(await response.text(), 'Audio unavailable')
   } finally {
     db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
   }
@@ -586,7 +568,7 @@ test('LX purchase notice is rejected for playback and cools down the source', as
   assert.equal(requests, 1)
 })
 
-test('playback and archive can use a matching alternative after QQ returns a purchase notice', async () => {
+test('playback can use a matching alternative after QQ returns a purchase notice', async () => {
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://alternate-after-notice.example/music/url?key=example'
   const notice = 'https://cdn-img.gitcode.com/db/ee/d36b953eeef28a05c5086233ca7dbf7af1bfdf9bbbf1d9cc69789f79d619c9bd.mp3'
   const audio = 'https://cdn.example/123456.mp3'
@@ -616,11 +598,7 @@ test('playback and archive can use a matching alternative after QQ returns a pur
   })}`, { headers: { range: 'bytes=65536-' } }))
   assert.equal(response.status, 302)
   assert.equal(response.headers.get('location'), audio)
-  await archiveTrack({ source: 'tx', songmid: input.songmid, musicInfo: input, preferredQuality: '320k', reason: 'manual' })
-  const file = getPlayableTrackFile('tx', input.songmid, '320k')
-  assert.ok(file?.rawPath)
-  assert.equal(readFileSync(file.rawPath, 'utf8'), 'mock track data')
-  assert.deepEqual(attempts, ['tx:ALTERNATE_NOTICE', 'kw:123456', 'kw:123456'])
+  assert.deepEqual(attempts, ['tx:ALTERNATE_NOTICE', 'kw:123456'])
 })
 
 test('the relay logs denied routes without secrets and track failures preserve the session', async () => {
@@ -852,8 +830,8 @@ test('the resource cache worker deletes expired and unusable candidate records o
   const insert = db.prepare('INSERT INTO app_settings (key, value_json) VALUES (?, ?)')
   for (const row of rows) insert.run(...row)
   try {
-    enqueueCleanupResourceCacheJob()
-    assert.equal(await processOneCleanupResourceCacheJob(), true)
+    createJob({ type: 'storage.cleanup', payload: {} })
+    assert.equal(await processJob('storage.cleanup'), true)
     assert.deepEqual(db.prepare('SELECT key FROM app_settings WHERE key GLOB ? OR key = ? ORDER BY key')
       .all(`${prefix}*`, unrelated), [{ key: `${prefix}fresh` }, { key: unrelated }])
   } finally {

@@ -37,15 +37,15 @@ const moduleGroups = [
   },
   {
     title: '存储层',
-    items: ['账号与会话', '收藏与播放记录', '缓存文件', '最终音乐库'],
+    items: ['账号与会话', '播放历史', '资源快照', '转存暂存区'],
   },
 ]
 
 const flows = [
-  ['登录', '两种协议共用播放器密码。播放器通过随机盐值令牌登录 Subsonic。Emby 还需有效的 QQ 授权。'],
-  ['浏览', 'Emby 和 Subsonic 共享本地曲库与当前账号的 WebDAV 归档。关键词搜索还会查询 QQ 音乐。'],
-  ['播放', '本地文件和支持 Range 的 WebDAV 文件可分段读取。播放尚未归档的 QQ 歌曲前，服务端会校验 QQ 授权。'],
-  ['归档', '配置 WebDAV 后，后台任务整理歌曲、歌词和封面，上传到当前账号的音乐目录并记录相对路径。'],
+  ['登录', '绑定 QQ 音乐后，Emby 和 Subsonic 共用一组连接信息。XMusic 在本地检查授权状态。'],
+  ['浏览', '收藏和播放历史组成曲库。搜索时查询 QQ 音乐，歌单和收藏的变更直接写入 QQ 音乐。'],
+  ['播放', '优先通过 LX Music 获取播放地址，普通音频由播放器直连 CDN。取址失败时按歌手、专辑和歌名查找 WebDAV 文件。'],
+  ['转存', '播放器上报进度超过一半或确认播放完成后，后台将歌曲、歌词和封面转存到 WebDAV。'],
 ]
 
 const guarantees = [
@@ -65,7 +65,7 @@ export default function ArchitecturePage() {
             <p className="eyebrow">XMusic Architecture</p>
             <h1>OpenSubsonic 与 Emby 共用一个曲库</h1>
             <p>
-              播放器默认使用 Subsonic 服务，通过 /rest 访问 Subsonic 1.16.1 接口并查询 OpenSubsonic 扩展。Emby 可从根路径或 /emby 接入。
+              用你喜欢的播放器听 QQ 音乐。换个设备，收藏、歌单和播放记录也跟着你。
             </p>
           </div>
           <Link className="secondary-button" href="/">
@@ -109,7 +109,7 @@ export default function ArchitecturePage() {
               <div className="architecture-node wide">
                 <Workflow size={24} />
                 <strong>后台任务层</strong>
-                <span>缓存完成、标签整理、资源清理、WebDAV 归档</span>
+                <span>授权维护、曲库刷新、播放上报、转存与清理</span>
               </div>
             </div>
           </div>
@@ -138,7 +138,7 @@ export default function ArchitecturePage() {
             <div className="architecture-node">
               <Database size={24} />
               <strong>SQLite + data/</strong>
-              <span>账号、任务、缓存、资源、最终音乐库</span>
+              <span>账号、任务、播放记录、资源快照与临时文件</span>
             </div>
           </div>
         </section>
@@ -203,7 +203,7 @@ export default function ArchitecturePage() {
           <div className="architecture-callout">
             <Disc3 size={22} />
             <p>
-              连接第三方客户端时填写首页的服务器根地址和播放器凭据。仅支持 Navidrome 原生 API 的功能需要单独验证。
+              连接第三方客户端时，选择 Emby 或 Subsonic，填入首页的服务器地址、用户名和播放器密码。
             </p>
             <KeyRound size={22} />
           </div>

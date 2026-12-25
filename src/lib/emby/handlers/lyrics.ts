@@ -19,7 +19,7 @@ export async function handleLyricsRequest(request: Request, embyPath: string): P
       status: lyrics ? 200 : 404,
       headers: {
         'content-type': 'text/plain; charset=utf-8',
-        'cache-control': lyrics ? 'public, max-age=86400' : 'no-store',
+        'cache-control': 'no-store',
       },
     }), 'local')
   }
@@ -56,7 +56,7 @@ export async function handleSubtitleStreamRequest(request: Request, embyPath: st
   const lyrics = await fetchLyrics(decoded.songmid, decoded.playlistId, account, { request, endpoint: `subtitle_${format}` })
   const headers = {
     'content-type': subtitleContentType(format),
-    'cache-control': lyrics ? 'public, max-age=86400' : 'no-store',
+    'cache-control': 'no-store',
   }
   const isJsonSubtitle = format === 'js' || format === 'json'
   if (request.method === 'HEAD') return new Response(null, { status: lyrics || isJsonSubtitle ? 200 : 404, headers })

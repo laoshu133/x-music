@@ -1,10 +1,11 @@
+import { createUser } from '@/lib/db/users'
+import { bindQQAuthorization } from '@/lib/db/accounts'
+import { readFavorites, setSongFavorite } from '@/lib/core/favorites'
+import { librarySongs } from '@/lib/core/media-library'
+import { ensureTrack } from '@/lib/cache/store'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setQQFavoriteSong } from '@/lib/qq/favorites'
-import { syncPendingFavorites } from '@/lib/qq/favorite-sync'
-import { getFavoriteStatus, setLocalFavorite } from '@/lib/db/favorites'
-import { getAccountByQQ } from '@/lib/db/accounts'
-import { clearQQLoginCookie, saveQQLoginCookie } from '@/lib/db/qq-session'
 import { db } from '@/lib/db'
 import type { MusicInfo } from '@/lib/types'
 import { decryptQQMusicAg1Request, qqMusicGtk } from '@/lib/qq/crypto'
@@ -13,13 +14,9 @@ const originalFetch = globalThis.fetch
 
 test.afterEach(() => {
   globalThis.fetch = originalFetch
-  delete process.env.QQ_MUSIC_COOKIE
-  delete process.env.QQ_FAVORITE_SYNC_MAX_ATTEMPTS
-  clearQQLoginCookie()
 })
 
 test('setQQFavoriteSong writes like playlist through signed PlaylistDetailWrite request', async () => {
-  process.env.QQ_MUSIC_COOKIE = 'uin=o123456; qm_keyst=test-key; euin=encrypted-uin'
   const requests: Array<{ url: string; body: any; headers: Headers }> = []
 
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
@@ -79,7 +76,6 @@ test('setQQFavoriteSong writes like playlist through signed PlaylistDetailWrite 
 })
 
 test('setQQFavoriteSong resolves a missing numeric songId before writing', async () => {
-  process.env.QQ_MUSIC_COOKIE = 'uin=o123456; qm_keyst=test-key; euin=encrypted-uin'
   const requests: Array<{ pathname: string; body: any }> = []
   globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
     const requestUrl = new URL(String(url))
@@ -179,130 +175,36 @@ test('setQQFavoriteSong rejects a mutation when readback keeps the old favorite 
   )
 })
 
-test('syncPendingFavorites moves a successful pending favorite to synced', async () => {
-  const account = testAccount('670001')
-  const song = testSong('pending-favorite-success', 670001)
-  setLocalFavorite(song, true, account.userId)
-  globalThis.fetch = (async () => Response.json({
-    code: 0,
-    req: { code: 0, data: { retCode: 0 } },
-  })) as typeof fetch
-
-  const result = await syncPendingFavorites({
-    userId: account.userId,
-    cookie: account.qqCookie,
-  })
-
-  assert.equal(result.total, 1)
-  assert.equal(result.synced, 1)
-  assert.equal(result.deferred, 0)
-  const status = getFavoriteStatus('tx', song.songmid, account.userId)
-  assert.equal(status.favorite, true)
-  assert.equal(status.syncState, 'synced')
-  assert.equal(status.error, undefined)
-})
-
-test('syncPendingFavorites schedules retry with backoff after a transient failure', async () => {
-  const account = testAccount('670002')
-  const song = testSong('pending-favorite-retry', 670002)
-  setLocalFavorite(song, true, account.userId)
-  globalThis.fetch = (async () => Response.json({
-    code: 1,
-    req: { code: 1, subcode: 860100001, trace: 'test-trace' },
-  })) as typeof fetch
-
-  const result = await syncPendingFavorites({
-    userId: account.userId,
-    cookie: account.qqCookie,
-  })
-  assert.equal(result.deferred, 1)
-  assert.equal(result.failed, 0)
-
-  const status = getFavoriteStatus('tx', song.songmid, account.userId)
-  assert.equal(status.syncState, 'pending')
-  assert.match(status.error ?? '', /request was rejected/)
-  const row = db.prepare(`
-    SELECT attempts, next_retry_at AS nextRetryAt
-    FROM user_favorites uf
-    INNER JOIN tracks t ON t.id = uf.track_id
-    WHERE uf.user_id = ? AND t.songmid = ?
-  `).get(account.userId, song.songmid) as { attempts: number; nextRetryAt: string | null }
-  assert.equal(row.attempts, 1)
-  assert.ok(row.nextRetryAt)
-
-  const notDue = await syncPendingFavorites({
-    userId: account.userId,
-    cookie: account.qqCookie,
-  })
-  assert.equal(notDue.total, 0)
-})
-
-test('syncPendingFavorites marks a favorite failed after max attempts', async () => {
-  process.env.QQ_FAVORITE_SYNC_MAX_ATTEMPTS = '1'
-  const account = testAccount('670003')
-  const song = testSong('pending-favorite-failed', 670003)
-  setLocalFavorite(song, true, account.userId)
-  globalThis.fetch = (async () => Response.json({
-    code: 1,
-    req: { code: 1, subcode: 860100001 },
-  })) as typeof fetch
-
-  const result = await syncPendingFavorites({
-    userId: account.userId,
-    cookie: account.qqCookie,
-  })
-
-  assert.equal(result.failed, 1)
-  assert.equal(result.deferred, 0)
-  const status = getFavoriteStatus('tx', song.songmid, account.userId)
-  assert.equal(status.syncState, 'failed')
-})
-
-test('manual favorite sync retries terminal failures', async () => {
-  process.env.QQ_FAVORITE_SYNC_MAX_ATTEMPTS = '1'
-  const account = testAccount('670004')
-  const song = testSong('pending-favorite-manual-retry', 670004)
-  setLocalFavorite(song, true, account.userId)
-  globalThis.fetch = (async () => Response.json({
-    code: 1,
-    req: { code: 1, subcode: 860100001 },
-  })) as typeof fetch
-
-  const first = await syncPendingFavorites({
-    userId: account.userId,
-    cookie: account.qqCookie,
-  })
-  assert.equal(first.failed, 1)
-  assert.equal(getFavoriteStatus('tx', song.songmid, account.userId).syncState, 'failed')
-
-  globalThis.fetch = (async () => Response.json({
-    code: 0,
-    req: { code: 0, data: { retCode: 0 } },
-  })) as typeof fetch
-  const retried = await syncPendingFavorites({
-    userId: account.userId,
-    cookie: account.qqCookie,
-    includeFailed: true,
-    includeFuture: true,
-  })
-  assert.equal(retried.synced, 1)
-  assert.equal(getFavoriteStatus('tx', song.songmid, account.userId).syncState, 'synced')
-})
-
-function testAccount(uin: string) {
-  saveQQLoginCookie(`uin=o${uin}; qm_keyst=test-key; euin=encrypted-${uin}`)
-  const account = getAccountByQQ(uin)
-  assert.ok(account)
-  return account
-}
-
-function testSong(songmid: string, songId: number): MusicInfo {
-  return {
-    source: 'tx',
-    songmid,
-    name: `Favorite ${songmid}`,
-    singer: 'Favorite Test Artist',
-    albumName: 'Favorite Test Album',
-    raw: { songId, songType: 0 },
+test('all QQ pages merge with bound play events and never include unrelated tracks or create archive jobs', async () => {
+  const { user } = await createUser({ username: 'qqfavorites', password: crypto.randomUUID() })
+  const account = bindQQAuthorization(user.id, 'uin=o670001; qm_keyst=fixture; euin=fake')
+  const song: MusicInfo = { source: 'tx', songmid: 'first', name: 'First', singer: 'Tests', raw: { songId: 99 } }
+  const track = ensureTrack(song)
+  const insert = db.prepare('INSERT INTO play_events(user_id,binding,track_id,quality) VALUES (?,?,?,?)')
+  for (let i = 0; i < 105; i++) {
+    const item = ensureTrack({ ...song, songmid: 'history' + i })
+    insert.run(account.userId, account.qqUin, item.id, '320k')
   }
-}
+  insert.run(account.userId, account.qqUin, track.id, '320k')
+  insert.run(account.userId, 'other', ensureTrack({ ...song, songmid: 'foreign' }).id, '320k')
+  ensureTrack({ ...song, songmid: 'unplayed' })
+  const pages: number[] = []
+  globalThis.fetch = async (_, init) => {
+    const { method, param } = JSON.parse(decryptQQMusicAg1Request(String(init?.body))).req_0
+    if (method === 'CgiGetDiss') {
+      pages.push(param.song_begin)
+      const songlist = Array.from({ length: param.song_begin ? 1 : 100 }, (_, i) =>
+        ({ mid: param.song_begin ? 'last' : i ? 'qq' + i : 'first', title: 'Fixture' }))
+      return Response.json({ code: 0, req_0: { code: 0, data: { songlist, total_song_num: 101 } } })
+    }
+    return Response.json({ code: 0, req_0: { code: 0, data: { retCode: 0, m_fan: { first: false } } } })
+  }
+  assert.equal((await librarySongs(account)).length, 206)
+  assert.deepEqual(pages, [0, 100])
+  const before = db.prepare('SELECT count(*) FROM jobs').pluck().get()
+  await setSongFavorite({ ...account, webdavDsn: 'https://archive.invalid' }, song, false)
+  assert.equal((await readFavorites(account)).length, 100)
+  assert.equal((await librarySongs(account)).length, 206)
+  assert.equal(db.prepare('SELECT count(*) FROM jobs').pluck().get(), before)
+  assert.deepEqual(pages, [0, 100])
+})

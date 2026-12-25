@@ -17,21 +17,21 @@ export interface RefreshUmCryptoJobPayload {
 
 export function enqueueRefreshUmCryptoJob(input: { reason: RefreshUmCryptoJobPayload['reason'] }): void {
   if (input.reason !== 'manual' && db.prepare(`
-    SELECT 1 FROM jobs WHERE type='refresh_um_crypto'
+    SELECT 1 FROM jobs WHERE type='system.dependencies.refresh'
       AND datetime(updated_at) > datetime('now', CASE WHEN error LIKE '%403%' THEN '-3 days' ELSE '-1 day' END)
-      AND id=(SELECT MAX(id) FROM jobs WHERE type='refresh_um_crypto')
+      AND id=(SELECT MAX(id) FROM jobs WHERE type='system.dependencies.refresh')
   `).get()) return
   const existing = db.prepare(`
     SELECT id
     FROM jobs
-    WHERE type = 'refresh_um_crypto'
+    WHERE type = 'system.dependencies.refresh'
       AND status IN ('queued', 'running')
     LIMIT 1
   `).get() as { id: number } | undefined
   if (existing) return
 
   createJob<RefreshUmCryptoJobPayload>({
-    type: 'refresh_um_crypto',
+    type: 'system.dependencies.refresh',
     payload: {
       reason: input.reason,
       scheduledAt: new Date().toISOString(),
@@ -41,7 +41,7 @@ export function enqueueRefreshUmCryptoJob(input: { reason: RefreshUmCryptoJobPay
 
 export async function processOneRefreshUmCryptoJob(maxAttempts: number): Promise<boolean> {
   const job = claimNextJob<RefreshUmCryptoJobPayload>({
-    type: 'refresh_um_crypto',
+    type: 'system.dependencies.refresh',
     maxAttempts,
   })
   if (!job) return false
@@ -74,7 +74,7 @@ export async function processRefreshUmCryptoJobById(jobId: number): Promise<void
   const maxAttempts = Number(process.env.WORKER_MAX_ATTEMPTS ?? 3)
   const job = claimJobById<RefreshUmCryptoJobPayload>({
     id: jobId,
-    type: 'refresh_um_crypto',
+    type: 'system.dependencies.refresh',
     maxAttempts,
   })
   if (!job) return

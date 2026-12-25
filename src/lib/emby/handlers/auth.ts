@@ -1,4 +1,4 @@
-import { authenticatePlayer, authorizePlayerSession, authorizedLocalAccount } from '@/lib/core/auth'
+import { authorizePlayerRequest, authenticatePlayer, authorizePlayerSession, authorizedLocalAccount } from '@/lib/core/auth'
 export { authenticatePlayer, authorizedLocalAccount, authorizePlayerRequest } from '@/lib/core/auth'
 import {
   listAccounts,
@@ -6,7 +6,7 @@ import {
   markAccountLogin,
   type AccountRecord,
 } from '@/lib/db/accounts'
-import { QQAuthExpiredError, qqAuthExpiredResponse, requireActiveQQAccount } from '@/lib/qq/auth-state'
+import { QQAuthExpiredError, qqAuthExpiredResponse } from '@/lib/qq/auth-state'
 import { createLocalAccessToken, findAccountByAccessToken, localEmbyUserId } from '../tokens'
 import { readClientAccessToken } from '../client-compat'
 import { readRequestIp } from '@/lib/request-ip'
@@ -108,7 +108,7 @@ export async function handleAuthenticateByName(request: Request): Promise<Respon
   }
 
   try {
-    await requireActiveQQAccount(account)
+    await authorizePlayerRequest(request, account)
   } catch (error) {
     if (error instanceof QQAuthExpiredError) return qqAuthExpiredResponse(error)
     throw error

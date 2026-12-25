@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { getAccountByPlayerUsername } from '@/lib/db/accounts'
-import { authenticatePlayer, authorizePlayerSession } from '@/lib/core/auth'
+import { authenticatePlayer, authorizePlayerRequest, authorizePlayerSession } from '@/lib/core/auth'
 import { readEmbyAccessToken } from '@/lib/protocols/session-header'
 
 export class ProtocolError extends Error {
@@ -18,7 +18,7 @@ export async function authenticate(request: Request, params: URLSearchParams) {
     if (account?.status !== 'active' || !account.embyPassword) return
     // Subsonic 1.13+ wire format. No hashes or salts are persisted.
     const expected = createHash('md5').update(account.embyPassword + salt, 'utf8').digest()
-    if (timingSafeEqual(expected, Buffer.from(token, 'hex'))) return account
+    if (timingSafeEqual(expected, Buffer.from(token, 'hex'))) return authorizePlayerRequest(request, account)
     return
   }
   if (password !== null) {
@@ -27,7 +27,9 @@ export async function authenticate(request: Request, params: URLSearchParams) {
       if (!/^(?:[0-9a-f]{2})+$/i.test(hex)) return
       password = Buffer.from(hex, 'hex').toString('utf8')
     }
-    return authenticatePlayer(user, password)
+    const account = authenticatePlayer(user, password)
+    if (account) return authorizePlayerRequest(request, account)
+    return
   }
   // Narjo sends an Emby session header on its Subsonic metadata requests.
   if (request.headers.has('x-emby-authorization') || request.headers.has('x-emby-token')) {

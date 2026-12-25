@@ -15,8 +15,8 @@ export function saveQQLoginCookie(cookieText: string, options: { loginIp?: strin
     if (!db.prepare('SELECT 1 FROM users WHERE id = ?').get(state.uin)) {
       db.prepare(`INSERT INTO users (id, username, password_hash, role, status, last_login_at, last_login_ip) VALUES (?, ?, 'test-only', 'user', 'active', CURRENT_TIMESTAMP, ?)`).run(state.uin, `QQ${state.uin}`, options.loginIp ?? null)
     }
-    if (!db.prepare('SELECT 1 FROM user_emby_profiles WHERE user_id = ?').get(state.uin)) {
-      db.prepare(`INSERT INTO user_emby_profiles (user_id, player_password_encrypted) VALUES (?, ?)`).run(state.uin, encryptSecret(randomToken(18)))
+    if (!db.prepare('SELECT 1 FROM player_profiles WHERE user_id = ?').get(state.uin)) {
+      db.prepare(`INSERT INTO player_profiles (user_id, player_password_encrypted) VALUES (?, ?)`).run(state.uin, encryptSecret(randomToken(18)))
     }
     account = bindQQAuthorization(state.uin, cookieText)
   } else {

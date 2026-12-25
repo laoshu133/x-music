@@ -13,7 +13,7 @@ test('new account architecture isolates QQ and user-owned sync state', () => {
     import { bindQQAuthorization, getAccountByUserId } from './src/lib/db/accounts.ts'
     import { db } from './src/lib/db/index.ts'
     import { ensureTrack } from './src/lib/cache/store.ts'
-    import { enqueuePendingWebdavTrackSyncs, requestUserTrackSync } from './src/lib/webdav/sync.ts'
+    import { enqueueTrackArchive } from './src/lib/archive/track.ts'
     import { localEmbyUserId } from './src/lib/emby/tokens.ts'
 
     const first = await createUser({ username: 'Owner_One', password: 'correct-horse-1' })
@@ -32,16 +32,18 @@ test('new account architecture isolates QQ and user-owned sync state', () => {
       /QQ_ALREADY_BOUND/,
     )
 
-    db.prepare('UPDATE user_emby_profiles SET source_webdav_dsn = ? WHERE user_id = ?')
+    db.prepare('UPDATE player_profiles SET source_webdav_dsn = ? WHERE user_id = ?')
       .run('https://webdav.example/dav/music', first.user.id)
     const song = { source: 'tx', songmid: 'shared-track', name: 'Shared Track', singer: 'Tester' }
     const track = ensureTrack(song)
-    assert.equal(requestUserTrackSync(first.user.id, track.id, 'playback'), true)
-    assert.equal(requestUserTrackSync(second.user.id, track.id, 'favorite'), false)
-    enqueuePendingWebdavTrackSyncs(song)
-    const jobs = db.prepare("SELECT user_id FROM jobs WHERE type = 'sync_webdav_track' ORDER BY user_id").all()
+    for (const userId of [first.user.id, second.user.id, first.user.id]) {
+      enqueueTrackArchive({userId, source:'tx', songmid:song.songmid, musicInfo:song, reason:'playback_completed'})
+    }
+    const jobs = db.prepare("SELECT user_id FROM jobs WHERE type = 'archive.track'").all()
     assert.deepEqual(jobs.map(row => row.user_id), [first.user.id])
-    assert.equal(db.prepare('SELECT 1 FROM user_track_sync_requests WHERE user_id = ? AND track_id = ?').get(second.user.id, track.id), undefined)
+    for (const table of ['track_files','sync_events','user_track_sync_requests','user_favorites','subsonic_playlists']) {
+      assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(table), undefined)
+    }
     assert.notEqual(localEmbyUserId(first.user.id), localEmbyUserId(second.user.id))
     assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'").get(), undefined)
   `
@@ -118,11 +120,11 @@ test('beta reset removes legacy users and credentials while preserving shared me
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM users').get().count, 0)
     assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'accounts'").get(), undefined)
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM tracks').get().count, 1)
-    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM track_files').get().count, 1)
+    assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='track_files'").get(), undefined)
     assert.equal(db.prepare('SELECT COUNT(*) AS count FROM resource_cache').get().count, 1)
     assert.equal(db.prepare("SELECT COUNT(*) AS count FROM app_settings WHERE key LIKE 'emby.%'").get().count, 0)
     assert.equal(db.prepare("SELECT value_json FROM app_settings WHERE key = 'qq.enabled'").get().value_json, 'true')
-    assert.equal(db.prepare("SELECT value FROM app_meta WHERE key = 'schema_version'").get().value, '2')
+    assert.equal(db.prepare("SELECT value FROM app_meta WHERE key = 'schema_version'").get().value, '3')
     assert.ok(fs.readdirSync(path.dirname(${JSON.stringify(databasePath)})).some(name => name.includes('.pre-user-reset-') && name.endsWith('.bak')))
   `
 

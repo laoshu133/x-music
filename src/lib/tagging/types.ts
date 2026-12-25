@@ -1,7 +1,6 @@
 import type { MusicQuality, OnlineSource } from '@/lib/types'
 
-export interface TagTrackFileJobPayload {
-  trackFileId: number
+export interface TaggingInput {
   rawPath: string
   source: OnlineSource
   songmid: string

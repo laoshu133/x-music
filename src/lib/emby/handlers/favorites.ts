@@ -11,7 +11,8 @@ export async function handleFavoriteItemMutationRequest(request: Request, embyPa
   }
 
   if (!account) return Response.json({ error: 'Unauthorized' }, { status: 401 })
-  const changed = await changeSongFavorite(account, decoded.songmid, favorite, decoded.playlistId)
+  const changed = await changeSongFavorite(account, decoded.songmid, favorite, decoded.playlistId).catch(() => undefined)
+  if (changed === undefined) return Response.json({ error: 'QQ favorite change failed' }, { status: 502 })
   if (!changed) return Response.json({ error: 'Virtual song not found' }, { status: 404 })
   return favoriteItemMutationResponse(itemId, favorite)
 }

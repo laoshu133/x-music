@@ -1,5 +1,5 @@
+import { activateMusicAccount } from './activation'
 import { getAccountByPlayerUsername, markAccountActive, type AccountRecord } from '@/lib/db/accounts'
-import { requireActiveQQAccount } from '@/lib/qq/auth-state'
 import { findAccountByAccessToken } from './tokens'
 
 const authorizedAccountByRequest = new WeakMap<Request, AccountRecord>()
@@ -19,10 +19,11 @@ export async function authorizePlayerSession(request: Request, token: string | u
 }
 
 export async function authorizePlayerRequest(request: Request, account: AccountRecord) {
+  if (account.status !== 'active') return
+  activateMusicAccount(account)
   markAccountActive(account.userId)
-  const verified = await requireActiveQQAccount(account)
-  if (verified) authorizedAccountByRequest.set(request, verified)
-  return verified
+  authorizedAccountByRequest.set(request, account)
+  return account
 }
 
 export function authorizedLocalAccount(request: Request): AccountRecord | undefined {

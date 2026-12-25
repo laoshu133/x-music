@@ -90,7 +90,7 @@ export function QQAuthorizationView({
           </button>
         </div>
         <div className="qq-auth-body">
-          <p className="qq-auth-intro">绑定后即可使用播放器，并同步你的收藏、歌单和播放记录。</p>
+          <p className="qq-auth-intro">{account.data?.qq?.status === 'expired' ? 'QQ 授权已过期。重新授权后即可继续在线听歌。' : '绑定 QQ 音乐，在线听歌，发现每日推荐。'}</p>
           <div className="login-methods">
             {loginMethod === 'qr' ? (
               <section className="qq-auth-method" role="tabpanel">

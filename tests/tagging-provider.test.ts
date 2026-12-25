@@ -2,21 +2,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import test from 'node:test'
-import { ensureTrack, upsertTrackFileStatus } from '@/lib/cache/store'
 import { appConfig } from '@/lib/config'
-import { db } from '@/lib/db'
-import { createJob } from '@/lib/jobs'
-import { triggerInlineTagging } from '@/lib/tagging/inline'
-import { processTagTrackFileJobById } from '@/lib/tagging/job'
 import { createTaggingProvider, taggingInternals } from '@/lib/tagging/provider'
-import type { TagTrackFileJobPayload } from '@/lib/tagging/types'
-import type { MusicInfo } from '@/lib/types'
+import type { TaggingInput } from '@/lib/tagging/types'
 import type { IAudioMetadata } from 'music-metadata'
-import { saveQQLoginCookie } from '@/lib/db/qq-session'
-import { requestUserTrackSync } from '@/lib/webdav/sync'
 
-const payload: TagTrackFileJobPayload = {
-  trackFileId: 1,
+const payload: TaggingInput = {
   rawPath: '/tmp/x-music-inbox/raw.flac',
   source: 'tx',
   songmid: '0039MnYb0qxYhV',
@@ -92,15 +83,15 @@ test('payload metadata wins over existing file metadata', () => {
   assert.equal(metadata.year, '1999')
 })
 
-test('builtin tagging rewrites flac tags without parsing stale picture blocks', async () => {
-  await fs.mkdir(appConfig.inboxDir, { recursive: true })
-  const rawPath = path.join(appConfig.inboxDir, `stale-picture-${Date.now()}.flac`)
+test('builtin tagging rewrites flac tags without parsing stale picture blocks', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(null,{status:404}))
+  await fs.mkdir(appConfig.dataDir, { recursive: true })
+  const rawPath = path.join(appConfig.dataDir, `stale-picture-${Date.now()}.flac`)
   await fs.writeFile(rawPath, buildMinimalFlacWithMalformedPictureBlock())
 
   const result = await createTaggingProvider().tagFile({
     ...payload,
     rawPath,
-    trackFileId: Date.now(),
     songmid: `offline-flac-${Date.now()}`,
     title: '云南里',
     artist: '方大同',
@@ -113,113 +104,6 @@ test('builtin tagging rewrites flac tags without parsing stale picture blocks', 
   assert.match(output.toString('utf8'), /TITLE=云南里/)
   assert.match(output.toString('utf8'), /ARTIST=方大同/)
 })
-
-test('inline tagging drains queued builtin tag jobs', async () => {
-  await fs.mkdir(appConfig.inboxDir, { recursive: true })
-  const rawPath = path.join(appConfig.inboxDir, `raw-${Date.now()}.txt`)
-  await fs.writeFile(rawPath, 'fake audio')
-
-  const musicInfo: MusicInfo = {
-    source: 'tx',
-    songmid: `TAG_${Date.now()}`,
-    name: 'Inline Tag Test',
-    singer: 'Tester',
-    albumName: 'Inline Album',
-  }
-  const track = ensureTrack(musicInfo)
-  const trackFile = upsertTrackFileStatus(track.id, '128k', 'tagging', { rawPath, finalPath: rawPath })
-  const job = createJob({
-    type: 'tag_track_file',
-    payload: {
-      trackFileId: trackFile.id,
-      rawPath,
-      source: 'tx',
-      songmid: musicInfo.songmid,
-      quality: '128k',
-      title: musicInfo.name,
-      artist: musicInfo.singer,
-      album: musicInfo.albumName,
-    },
-  })
-
-  triggerInlineTagging()
-  await waitFor(() => {
-    const row = db.prepare('SELECT status FROM jobs WHERE id = ?').get(job.id) as { status: string } | undefined
-    return row?.status === 'completed'
-  })
-
-  const row = db.prepare('SELECT status, final_path, raw_path, tagged_at FROM track_files WHERE id = ?').get(trackFile.id) as
-    | { status: string; final_path: string; raw_path: string | null; tagged_at: string | null }
-    | undefined
-  assert.equal(row?.status, 'ready')
-  assert.ok(row?.final_path.includes(path.join('Tester', 'Inline Album')))
-  assert.ok(row?.tagged_at)
-  assert.equal(row?.raw_path, null)
-  await assert.rejects(fs.access(rawPath), { code: 'ENOENT' })
-  await fs.access(row!.final_path)
-})
-
-test('manual tag job processing preserves XMusic user context for WebDAV sync', async () => {
-  await fs.mkdir(appConfig.inboxDir, { recursive: true })
-  const songmid = `TAG_MANUAL_${Date.now()}`
-  const rawPath = path.join(appConfig.inboxDir, `manual-${Date.now()}.txt`)
-  await fs.writeFile(rawPath, 'fake audio')
-  db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-
-  const musicInfo: MusicInfo = {
-    source: 'tx',
-    songmid,
-    name: 'Manual Tag Context',
-    singer: 'Tester',
-    albumName: 'Manual Album',
-  }
-  const track = ensureTrack(musicInfo)
-  const trackFile = upsertTrackFileStatus(track.id, '128k', 'tagging', { rawPath, finalPath: rawPath })
-  saveQQLoginCookie('uin=o700003; qm_keyst=test-key')
-  db.prepare('UPDATE user_emby_profiles SET source_webdav_dsn = ? WHERE user_id = ?')
-    .run('https://webdav.example/dav/music', '700003')
-  requestUserTrackSync('700003', track.id, 'manual')
-  const job = createJob({
-    type: 'tag_track_file',
-    payload: {
-      trackFileId: trackFile.id,
-      rawPath,
-      source: 'tx',
-      songmid,
-      quality: '128k',
-      title: musicInfo.name,
-      artist: musicInfo.singer,
-      album: musicInfo.albumName,
-    },
-  })
-
-  try {
-    await processTagTrackFileJobById(job.id)
-
-    const syncJob = db.prepare(`
-      SELECT user_id AS userId, payload_json AS payloadJson
-      FROM jobs
-      WHERE type = 'sync_webdav_track'
-        AND json_extract(payload_json, '$.songmid') = ?
-      LIMIT 1
-    `).get(songmid) as { userId: string; payloadJson: string } | undefined
-    assert.equal(syncJob?.userId, '700003')
-    const syncPayload = JSON.parse(syncJob?.payloadJson ?? '{}') as Record<string, unknown>
-    assert.equal('qqUin' in syncPayload, false)
-  } finally {
-    db.prepare("DELETE FROM jobs WHERE json_extract(payload_json, '$.songmid') = ?").run(songmid)
-    db.prepare("DELETE FROM tracks WHERE source = 'tx' AND songmid = ?").run(songmid)
-  }
-})
-
-async function waitFor(predicate: () => boolean): Promise<void> {
-  const deadline = Date.now() + 2000
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise(resolve => setTimeout(resolve, 25))
-  }
-  assert.fail('condition not met before timeout')
-}
 
 function buildMinimalFlacWithMalformedPictureBlock(): Buffer {
   const streamInfo = Buffer.alloc(34)

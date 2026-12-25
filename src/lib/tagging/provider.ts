@@ -4,11 +4,11 @@ import { parseFile } from 'music-metadata'
 import type { IAudioMetadata, IPicture } from 'music-metadata'
 import NodeID3 from 'node-id3'
 import { z } from 'zod'
-import { appConfig } from '@/lib/config'
+import { safePathSegment, mediaPaths } from '@/lib/core/storage'
 import { getCachedResource, getCachedTextResource } from '@/lib/cache/resources'
 import { getQQLyrics } from '@/lib/qq'
 import { qqArtworkHeaders, qqArtworkUrl } from '@/lib/qq/artwork'
-import type { TagTrackFileJobPayload } from '@/lib/tagging/types'
+import type { TaggingInput } from '@/lib/tagging/types'
 
 export type TaggingMode = 'builtin'
 
@@ -21,7 +21,7 @@ export interface TaggingResult {
 }
 
 export interface TaggingProvider {
-  tagFile(payload: TagTrackFileJobPayload): Promise<TaggingResult>
+  tagFile(payload: TaggingInput): Promise<TaggingResult>
 }
 
 interface NormalizedMetadata {
@@ -74,7 +74,7 @@ const taggingEnv = z.object({
   TAGGING_FETCH_TIMEOUT_MS: z.coerce.number().int().positive().default(5000),
   TAGGING_WRITE_TAGS: envBoolean.default(true),
   TAGGING_FETCH_ONLINE_METADATA: envBoolean.default(true),
-  TAGGING_ORGANIZE_FILES: envBoolean.default(true),
+
 }).parse(process.env)
 
 const flacBlockType = {
@@ -143,28 +143,9 @@ function scoreMetadataMatch(input: Pick<NormalizedMetadata, 'title' | 'artist' |
   return titleScore + artistScore + albumScore
 }
 
-function safePathSegment(value: string | undefined, fallback: string): string {
-  const normalized = value
-    ?.normalize('NFKC')
-    .replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/[. ]+$/g, '')
-    .trim()
-  return normalized || fallback
-}
-
-function buildFinalPath(payload: TagTrackFileJobPayload, metadata: NormalizedMetadata): string {
-  const ext = path.extname(payload.rawPath).toLowerCase() || '.mp3'
-  const title = safePathSegment(metadata.title ?? payload.title, payload.songmid)
-  const artist = safePathSegment(metadata.artist ?? payload.artist, 'Unknown Artist')
-  const album = safePathSegment(metadata.album ?? payload.album, 'Unknown Album')
-  const filename = `${artist} - ${title}${ext}`
-
-  if (!taggingEnv.TAGGING_ORGANIZE_FILES) {
-    return path.join(appConfig.musicDir, filename)
-  }
-
-  return path.join(appConfig.musicDir, artist, album, filename)
+function buildFinalPath(payload: TaggingInput, metadata: NormalizedMetadata): string {
+  const paths = mediaPaths({ name:metadata.title ?? payload.title ?? '', singer:metadata.artist ?? payload.artist ?? '', albumName:metadata.album ?? payload.album })
+  return path.join(path.dirname(payload.rawPath), 'tagged', paths.base + path.extname(payload.rawPath).toLowerCase())
 }
 
 function buildSidecarPaths(finalPath: string, metadata: NormalizedMetadata): {
@@ -187,7 +168,7 @@ async function pathExists(filePath: string): Promise<boolean> {
   }
 }
 
-async function copyRawToLibrary(rawPath: string, targetPath: string): Promise<string> {
+async function copyForTagging(rawPath: string, targetPath: string): Promise<string> {
   await fs.mkdir(path.dirname(targetPath), { recursive: true })
   await fs.copyFile(rawPath, targetPath)
   return targetPath
@@ -198,7 +179,7 @@ function extensionFromMime(mime: string): string {
   return '.jpg'
 }
 
-function mergePayloadMetadata(payload: TagTrackFileJobPayload, existing?: IAudioMetadata): NormalizedMetadata {
+function mergePayloadMetadata(payload: TaggingInput, existing?: IAudioMetadata): NormalizedMetadata {
   const existingLyrics = existing?.common.lyrics?.map((lyric) => lyric.text).find(Boolean)
   const existingCover = existing?.common.picture?.[0]
   return {
@@ -222,13 +203,13 @@ function coverFromPicture(picture: IPicture): CoverImage {
 
 function mergeOnlineMetadata(base: NormalizedMetadata, online?: NormalizedMetadata): NormalizedMetadata {
   if (!online) return base
-  const artist = firstValue(online.artist, base.artist)
+  const artist = firstValue(base.artist, online.artist)
   return {
-    title: firstValue(online.title, base.title),
+    title: firstValue(base.title, online.title),
     artist,
     artists: splitArtists(artist) ?? base.artists,
-    album: firstValue(online.album, base.album),
-    albumId: firstValue(online.albumId, base.albumId),
+    album: firstValue(base.album, online.album),
+    albumId: firstValue(base.albumId, online.albumId),
     year: firstValue(online.year, base.year),
     lyrics: firstValue(online.lyrics, base.lyrics),
     cover: online.cover ?? base.cover,
@@ -368,7 +349,7 @@ async function fetchCover(url: string | undefined): Promise<CoverImage | undefin
   }
 }
 
-async function resolveOnlineMetadata(payload: TagTrackFileJobPayload, base: NormalizedMetadata): Promise<NormalizedMetadata | undefined> {
+async function resolveOnlineMetadata(payload: TaggingInput, base: NormalizedMetadata): Promise<NormalizedMetadata | undefined> {
   if (!taggingEnv.TAGGING_FETCH_ONLINE_METADATA || payload.source !== 'tx') return undefined
 
   const byMid = await fetchQQSongDetail(payload.songmid)
@@ -431,6 +412,7 @@ async function writeTags(filePath: string, metadata: NormalizedMetadata): Promis
 
     const result = NodeID3.update(tags, filePath)
     if (result instanceof Error) throw result
+    if (!result) throw new Error('MP3 tagging failed')
     return undefined
   }
 
@@ -438,7 +420,7 @@ async function writeTags(filePath: string, metadata: NormalizedMetadata): Promis
   return undefined
 }
 
-async function writeEmbySidecars(finalPath: string, metadata: NormalizedMetadata): Promise<{
+async function writeSidecars(finalPath: string, metadata: NormalizedMetadata): Promise<{
   lyricsPath?: string
   coverPath?: string
 }> {
@@ -653,13 +635,13 @@ function uint32BE(value: number): Buffer {
   return buffer
 }
 
-async function tagWithBuiltinProvider(payload: TagTrackFileJobPayload): Promise<TaggingResult> {
+async function tagWithBuiltinProvider(payload: TaggingInput): Promise<TaggingResult> {
   const existing = await readExistingMetadata(payload.rawPath)
   const payloadMetadata = mergePayloadMetadata(payload, existing)
   const onlineMetadata = await resolveOnlineMetadata(payload, payloadMetadata).catch(() => undefined)
   const metadata = mergeOnlineMetadata(payloadMetadata, onlineMetadata)
-  const targetPath = buildFinalPath(payload, metadata)
-  const finalPath = await copyRawToLibrary(payload.rawPath, targetPath)
+  const targetPath = buildFinalPath(payload, payloadMetadata)
+  const finalPath = await copyForTagging(payload.rawPath, targetPath)
   const warnings: string[] = []
 
   const shouldWriteTags = supportedTagWriteExtensions.has(path.extname(finalPath).toLowerCase())
@@ -667,7 +649,7 @@ async function tagWithBuiltinProvider(payload: TagTrackFileJobPayload): Promise<
     ? await writeTags(finalPath, metadata)
     : `tag writing unsupported for ${path.extname(finalPath).toLowerCase() || 'unknown extension'}`
   if (writeWarning) warnings.push(writeWarning)
-  const sidecars = await writeEmbySidecars(finalPath, metadata)
+  const sidecars = await writeSidecars(finalPath, metadata)
 
   return {
     mode: 'builtin',
@@ -682,7 +664,7 @@ export function createTaggingProvider(): TaggingProvider {
   return {
     async tagFile(payload) {
       if (!await pathExists(payload.rawPath)) {
-        throw new Error(`Inbox file does not exist: ${payload.rawPath}`)
+        throw new Error(`Staged audio does not exist: ${payload.rawPath}`)
       }
 
       return tagWithBuiltinProvider(payload)

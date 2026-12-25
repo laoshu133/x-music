@@ -50,7 +50,7 @@ function requestOptions(login: QQLoginState) {
   }
 }
 
-function resolveNumericSongId(musicInfo: MusicInfo): number | undefined {
+export function resolveNumericSongId(musicInfo: MusicInfo): number | undefined {
   const raw = musicInfo.raw
   if (!raw || typeof raw !== 'object') return undefined
   const record = raw as Record<string, unknown>
@@ -106,8 +106,12 @@ async function reportQQPlayHistory(input: {
       },
     },
   }
-  const data = await qqSignedPost<QQPlayHistoryResponse<unknown>>(body, requestOptions(input.login))
+  const data = await qqSignedPost<QQPlayHistoryResponse<{ ret?: number; code?: number }>>(body, requestOptions(input.login))
   assertBusinessSuccess(data, 'QQ play history report request failed')
+  const result = data.req?.data
+  if ((result?.ret ?? 0) !== 0 || (result?.code ?? 0) !== 0) {
+    throw new QQMusicError('QQ play history report rejected', 502)
+  }
   return data
 }
 
@@ -174,27 +178,4 @@ export async function syncQQPlayHistory(input: {
       raw: error instanceof QQMusicError ? error.payload : undefined,
     }
   }
-}
-
-export function syncQQPlayHistoryBestEffort(input: {
-  cookie?: string
-  musicInfo: MusicInfo
-  quality?: MusicQuality
-  playUrl?: string
-  playedAt?: string | Date | number
-}): void {
-  void syncQQPlayHistory(input).then((result) => {
-    if (!result.synced) {
-      const detail = result.skipped ? result.reason : result.error
-      if (process.env.X_MUSIC_DEBUG_BACKGROUND_SYNC === '1') {
-        console.debug(`QQ play history sync skipped/failed for ${input.musicInfo.songmid}: ${detail}`)
-      }
-    }
-  }).catch((error: unknown) => {
-    if (process.env.X_MUSIC_DEBUG_BACKGROUND_SYNC === '1') {
-      console.debug(
-        `QQ play history sync crashed for ${input.musicInfo.songmid}: ${error instanceof Error ? error.message : String(error)}`,
-      )
-    }
-  })
 }

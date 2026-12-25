@@ -71,10 +71,10 @@ function compareItemCreatedDescending(a: any, b: any): number {
 
 function itemCreatedTimeMs(item: any): number {
   for (const value of [
+    item?.[FAVORITE_SORT_TIME],
     item?.DateCreated,
     item?.PremiereDate,
     item?.DateLastMediaAdded,
-    item?.[FAVORITE_SORT_TIME],
   ]) {
     const time = parseTimeMs(value)
     if (time > 0) return time

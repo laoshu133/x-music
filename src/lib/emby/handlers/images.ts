@@ -24,10 +24,10 @@ export async function handleImageRequest(request: Request, embyPath: string): Pr
     if (legacyAlbumImage) return fetchVirtualImageResponse(legacyAlbumImage, request)
     const songmid = localSongmidForExternalItemId(itemId, playerAccountForRequest(request)) ?? (looksLikeQQSongMid(itemId) ? itemId : undefined)
     if (!songmid) return emptyImageResponse()
-    return getArtworkBySongId(request, songmid)
+    return getArtworkBySongId(request, songmid, undefined, playerAccountForRequest(request))
   }
 
-  if (decoded.kind === 'qq-song') return getArtworkBySongId(request, decoded.songmid, decoded.playlistId)
+  if (decoded.kind === 'qq-song') return getArtworkBySongId(request, decoded.songmid, decoded.playlistId, playerAccountForRequest(request))
 
   if (isPlaylistRef(decoded)) {
     const account = playerAccountForRequest(request)

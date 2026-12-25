@@ -58,7 +58,7 @@ export async function createUser(input: { username: string; password: string; lo
         loginIp: input.loginIp ?? null,
       })
       db.prepare(`
-        INSERT INTO user_emby_profiles (user_id, player_password_encrypted)
+        INSERT INTO player_profiles (user_id, player_password_encrypted)
         VALUES (?, ?)
       `).run(userId, encryptSecret(playerPassword))
     }).immediate()

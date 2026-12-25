@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { ExternalLink, KeyRound, Link2, LogOut, RefreshCw, Settings, UserRound } from 'lucide-react'
 import type { ApiState, AccountState, AccountRefreshResult, ConnectionInfo } from './api'
 import { formatDateTime, maskedSecret } from './format'
@@ -59,6 +59,7 @@ export function AccountSummary({ account, avatarUrl, onLogout }: { account: Acco
 }
 
 export function HomePanel({
+  children,
   account,
   connection,
   playerPath,
@@ -66,6 +67,7 @@ export function HomePanel({
   onOpenConfig,
   onRefreshQQAuthorization,
 }: {
+  children: ReactNode
   account: AccountState
   connection: ConnectionInfo
   playerPath: string
@@ -84,11 +86,11 @@ export function HomePanel({
     <div className="home-layout">
       <section className="home-banner">
         <div className="home-banner-copy">
-          <h2>在浏览器里听歌</h2>
-          <p>播放器会自动连接当前账号，无需再次登录。</p>
+          <h2>把音乐装进自己口袋</h2>
+          <p>连接 QQ 音乐与播放器，同步你的收藏、歌单和播放记录。</p>
         </div>
         <div className="toolbar">
-          <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>
+          {account.qq?.authorized && <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>}
         </div>
       </section>
       <section className="connect-panel">
@@ -102,30 +104,31 @@ export function HomePanel({
           <InfoCard icon={KeyRound} title="播放器密码" value={maskedSecret(connection.password)} copyValue={connection.password} />
         </div>
         <p className="protocol-note">
-          选择 <strong>OpenSubsonic</strong> 或 <strong>Subsonic</strong>，填写上面的根地址，无需追加 /rest。
-          Emby 客户端使用同一地址和播放器密码。请通过 HTTPS 连接。
+          Emby 和 Subsonic 共用以上连接信息。使用 Subsonic 时，地址末尾无需添加 /rest。
         </p>
       </section>
-      <section className="connect-panel">
-        <div className="section-head">
-          <h3>QQ 授权</h3>
-          <button className="secondary-button compact-button auth-refresh-button" onClick={onRefreshQQAuthorization} disabled={accountRefresh.loading}>
-            <RefreshCw className={accountRefresh.loading ? 'spin' : undefined} size={15} />
-            刷新授权
-          </button>
-        </div>
-        <div className="status-table">
-          <div>
-            <span>上次刷新</span>
-            <strong>{lastRefreshedAt ? formatDateTime(lastRefreshedAt) : '-'}</strong>
+      {account.qq?.authorized ? (
+        <section className="connect-panel">
+          <div className="section-head">
+            <h3>QQ 授权</h3>
+            <button className="secondary-button compact-button auth-refresh-button" onClick={onRefreshQQAuthorization} disabled={accountRefresh.loading}>
+              <RefreshCw className={accountRefresh.loading ? 'spin' : undefined} size={15} />
+              刷新授权
+            </button>
           </div>
-          <div>
-            <span>有效期</span>
-            <strong>{accessTokenExpiresAt ? formatDateTime(accessTokenExpiresAt) : '未知'}</strong>
+          <div className="status-table">
+            <div>
+              <span>上次刷新</span>
+              <strong>{lastRefreshedAt ? formatDateTime(lastRefreshedAt) : '-'}</strong>
+            </div>
+            <div>
+              <span>有效期</span>
+              <strong>{accessTokenExpiresAt ? formatDateTime(accessTokenExpiresAt) : '未知'}</strong>
+            </div>
           </div>
-        </div>
-        <Status state={accountRefresh} />
-      </section>
+          <Status state={accountRefresh} />
+        </section>
+      ) : children}
       <section className="connect-panel">
         <div className="section-head">
           <h3>客户端官网</h3>

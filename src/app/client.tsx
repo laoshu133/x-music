@@ -27,13 +27,9 @@ import {
   type LoginQrState,
   type LoginQrPhase,
   type UserAvatarResult,
-  type AdminConfig,
   type HealthStatus,
-  type FavoriteStatusSummary,
-  type FavoriteStatusSyncResult,
   type JobsResult,
   type UsersResult,
-  type ConfigDraft,
   type AccountEmbyConfig,
   type ConnectionInfo,
   ApiError,
@@ -102,9 +98,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   const [loginQrPhase, setLoginQrPhase] = useState<LoginQrPhase>('idle')
   const [avatar, setAvatar] = useState<ApiState<UserAvatarResult>>(emptyState)
   const [accountEmbyConfig, setAccountEmbyConfig] = useState<ApiState<AccountEmbyConfig>>(emptyState)
-  const [adminConfig, setAdminConfig] = useState<ApiState<AdminConfig>>(emptyState)
   const [health, setHealth] = useState<ApiState<HealthStatus>>(emptyState)
-  const [favoriteStatus, setFavoriteStatus] = useState<ApiState<FavoriteStatusSummary>>(emptyState)
   const [jobs, setJobs] = useState<ApiState<JobsResult>>(emptyState)
   const [users, setUsers] = useState<ApiState<UsersResult>>(emptyState)
   const [message, setMessage] = useState(initialAccount.systemError ? initialAccount.actionable ?? '系统出错，请稍后重试。' : '')
@@ -115,13 +109,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   const [webdavDraft, setWebdavDraft] = useState('')
   const loginQrCheckInFlightRef = useRef(false)
   const navigationRef = useRef<HTMLElement | null>(null)
-  const [configDraft, setConfigDraft] = useState<ConfigDraft>({
-    qqEnabled: true,
-    qqSyncFavorites: true,
-    qqSyncPlaylists: true,
-    qqSyncPlayHistory: true,
-  })
-
   const mobileAuthorizeUrl = '/auth/mobile/start'
   const connectionInfo: ConnectionInfo = {
     server: browserOrigin,
@@ -143,19 +130,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     try {
       setAccount({ loading: false, error: '', data: await fetchJson<AccountState>('/api/account') })
     } catch (error) {
-      if (error instanceof ApiError && error.code === 'QQ_AUTH_EXPIRED') {
-        const actionable = error.actionable ?? '重新完成 QQ 授权登录后再继续使用 XMusic。'
-        setMessage(actionable)
-        setAccount({
-          loading: false,
-          error: '',
-          data: {
-            loggedIn: false,
-            actionable,
-          },
-        })
-        return
-      }
       setAccount({
         loading: false,
         error: error instanceof Error ? error.message : String(error),
@@ -175,23 +149,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     if (!body) throw new Error(`Request failed: ${response.status}`)
     return body
   })
-  const loadFavoriteStatus = () => run(s => setFavoriteStatus(s), () => fetchJson<FavoriteStatusSummary>('/api/favorites/status'))
-  const syncFavoriteStatus = async () => {
-    setMessage('')
-    setFavoriteStatus({ loading: true, error: '', data: favoriteStatus.data })
-    try {
-      const result = await fetchJson<FavoriteStatusSyncResult>('/api/favorites/status', { method: 'POST' })
-      setFavoriteStatus({ loading: false, error: '', data: { qqTotal: result.qqTotal, localTotal: result.localTotal } })
-      setMessage(`同步收藏完成：新增 ${result.changed} 首；QQ 源收藏 ${result.qqTotal} 首，本地收藏 ${result.localTotal} 首`)
-      loadHealth()
-    } catch (error) {
-      setFavoriteStatus({
-        loading: false,
-        error: error instanceof Error ? error.message : String(error),
-        data: favoriteStatus.data,
-      })
-    }
-  }
   const [jobFilter, setJobFilter] = useState('')
   const [jobOffset, setJobOffset] = useState(0)
   const loadJobs = (status = jobFilter, offset = jobOffset) => {
@@ -210,17 +167,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     }
   }
   const loadUsers = () => run(s => setUsers(s), () => fetchJson<UsersResult>('/api/admin/users'))
-  const loadAdminConfig = () => account.data?.isAdmin && run(s => setAdminConfig(s), async () => {
-    const data = await fetchJson<AdminConfig>('/api/admin/config')
-    setConfigDraft({
-      qqEnabled: data.qq.enabled,
-      qqSyncFavorites: data.qq.syncFavorites,
-      qqSyncPlaylists: data.qq.syncPlaylists,
-      qqSyncPlayHistory: data.qq.syncPlayHistory,
-    })
-    return data
-  })
-
   const login = async () => {
     setMessage('')
     setAccount(current => ({ loading: true, error: '', data: current.data }))
@@ -232,7 +178,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       })
       setAccount({ loading: false, error: '', data: result })
       setCookieText('')
-      await loadAdminConfig()
       await loadAccountEmbyConfig()
     } catch (error) {
       setAccount(current => ({
@@ -272,7 +217,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       setMobileAuthUrl('')
       setMessage(result.message)
       setAccount({ loading: false, error: '', data: result.account })
-      await loadAdminConfig()
       await loadAccountEmbyConfig()
     } catch (error) {
       setAccount(current => ({
@@ -322,7 +266,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       setLoginQrPhase('idle')
       setMessage(result.message)
       setAccount({ loading: false, error: '', data: result.account })
-      await loadAdminConfig()
       await loadAccountEmbyConfig()
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -378,12 +321,9 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 
   const loadViewData = (next: View) => {
     if (!isViewAllowed(next, account.data)) return
-    if (!account.data?.qq?.authorized && next === 'home') return
-    if (next === 'home' || next === 'config') loadAdminConfig()
     if (next === 'home' || next === 'config') loadAccountEmbyConfig()
     if (next === 'status') {
       loadHealth()
-      loadFavoriteStatus()
     }
     if (next === 'users' && account.data?.isAdmin) loadUsers()
     if (next === 'jobs' && account.data?.isAdmin) loadJobs()
@@ -396,17 +336,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       setMessage('请输入播放器密码')
       return
     }
-    const payload: Record<string, unknown> = {
-      qqEnabled: configDraft.qqEnabled,
-      qqSyncFavorites: configDraft.qqSyncFavorites,
-      qqSyncPlaylists: configDraft.qqSyncPlaylists,
-      qqSyncPlayHistory: configDraft.qqSyncPlayHistory,
-    }
-    if (account.data?.isAdmin) await run(s => setAdminConfig(s), () => fetchJson<AdminConfig>('/api/admin/config', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    }))
     await run(s => setAccountEmbyConfig(s), async () => {
       const data = await fetchJson<AccountEmbyConfig>('/api/account/emby', {
         method: 'POST',
@@ -465,12 +394,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     if (!account.data?.loggedIn) return
     if (!isViewAllowed(view, account.data)) openView('home')
   }, [account.data?.loggedIn, account.data?.qq?.authorized, account.data?.isAdmin, view])
-
-  useEffect(() => {
-    if (account.data?.loggedIn && account.data.qq?.authorized) {
-      void loadAccountEmbyConfig()
-    }
-  }, [account.data?.loggedIn, account.data?.qq?.authorized])
 
   useEffect(() => {
     if (!account.data?.loggedIn || !account.data.qq?.uin) {
@@ -572,18 +495,18 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       </aside>
 
       <section className="content">
-        {view !== 'home' || !account.data.qq?.authorized ? (
+        {view !== 'home' ? (
           <header className="content-header">
-            <h2>{view === 'home' ? '绑定 QQ 音乐' : headingFor(view)}</h2>
+            <h2>{headingFor(view)}</h2>
             <div className="toolbar content-header-actions">
               {view === 'player' ? (
                 <a className="secondary-button compact-button" href={EMBEDDED_PLAYER_AUTO_INIT_PATH} target="_blank" rel="noreferrer"><ExternalLink size={15} />新窗口打开</a>
               ) : null}
               {view === 'config' ? (
-                <IconButton label="刷新" onClick={() => loadViewData('config')} disabled={adminConfig.loading || accountEmbyConfig.loading}><RefreshCw size={16} /></IconButton>
+                <IconButton label="刷新" onClick={() => loadViewData('config')} disabled={accountEmbyConfig.loading}><RefreshCw size={16} /></IconButton>
               ) : null}
               {view === 'status' ? (
-                <IconButton label="刷新" onClick={() => { loadHealth(); loadFavoriteStatus() }} disabled={health.loading || favoriteStatus.loading}><RefreshCw size={16} /></IconButton>
+                <IconButton label="刷新" onClick={() => { loadHealth() }} disabled={health.loading}><RefreshCw size={16} /></IconButton>
               ) : null}
               {view === 'jobs' ? (
                 <>
@@ -614,19 +537,15 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 
         {view === 'home' && (
           <section className="workspace">
-            {account.data.qq?.authorized ? (
-              <>
-                <Status state={adminConfig} />
-                <HomePanel
-                  account={account.data}
-                  connection={connectionInfo}
-                  playerPath={EMBEDDED_PLAYER_AUTO_INIT_PATH}
-                  accountRefresh={accountRefresh}
-                  onOpenConfig={() => openView('config')}
-                  onRefreshQQAuthorization={refreshQQAuthorization}
-                />
-              </>
-            ) : (
+            <Status state={accountEmbyConfig} />
+            <HomePanel
+              account={account.data}
+              connection={connectionInfo}
+              playerPath={EMBEDDED_PLAYER_AUTO_INIT_PATH}
+              accountRefresh={accountRefresh}
+              onOpenConfig={() => openView('config')}
+              onRefreshQQAuthorization={refreshQQAuthorization}
+            >
               <QQAuthorizationView
                 account={account}
                 cookieText={cookieText}
@@ -640,7 +559,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
                 loginQrPhase={loginQrPhase}
                 onRequestLoginQr={requestLoginQr}
               />
-            )}
+            </HomePanel>
           </section>
         )}
 
@@ -652,19 +571,15 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 
         {view === 'config' && (
           <section className="workspace">
-            <Status state={adminConfig} />
             <ConfigPanel
-              isAdmin={Boolean(account.data?.isAdmin)}
-              draft={configDraft}
               embyConfig={accountEmbyConfig}
               connection={connectionInfo}
               passwordDraft={embyPasswordDraft}
               webdavDraft={webdavDraft}
-              onChange={setConfigDraft}
               onPasswordChange={setEmbyPasswordDraft}
               onWebdavChange={setWebdavDraft}
               onSave={saveAdminConfig}
-              loading={adminConfig.loading || accountEmbyConfig.loading}
+              loading={accountEmbyConfig.loading}
             />
           </section>
         )}
@@ -675,9 +590,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
             {health.data ? (
               <HealthPanel
                 health={health.data}
-                favoriteStatus={favoriteStatus}
                 isAdmin={Boolean(account.data?.isAdmin)}
-                onSyncFavorites={syncFavoriteStatus}
                 onOpenConfig={() => openView('config')}
                 onOpenJobs={() => openView('jobs')}
               />
@@ -706,7 +619,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 function isViewAllowed(view: View, account?: AccountState | null): boolean {
   if (!isViewVisible(view, account)) return false
   if (view === 'users' || view === 'jobs') return Boolean(account?.isAdmin)
-  if (view === 'home' || view === 'player' || view === 'config') return true
+  if (view === 'home' || view === 'config') return true
   return Boolean(account?.qq?.authorized)
 }
 

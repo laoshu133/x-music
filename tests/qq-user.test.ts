@@ -28,6 +28,7 @@ test('getQQUserPlaylists reads and maps PlaylistBaseRead results', async () => {
             v_playlist: [
               {
                 tid: 10001,
+                uin: '123456',
                 dirId: 201,
                 dirName: 'First Playlist',
                 songNum: 12,
@@ -60,6 +61,7 @@ test('getQQUserPlaylists reads and maps PlaylistBaseRead results', async () => {
     assert.deepEqual(result.list, [{
       source: 'tx',
       id: '10001',
+      dirId: 201, owned: true, collected: false,
       name: 'First Playlist',
       author: 'Playlist Owner',
       img: 'https://y.qq.com/first.jpg',

@@ -87,7 +87,7 @@ async function ampcastAutoInitResponse(request: Request): Promise<Response> {
   }
 
   const account = await getCurrentAccount({ verifyQQ: false })
-  if (account?.status !== 'active') return ampcastPlayerRedirect()
+  if (account?.status !== 'active' || account.qqAuthState !== 'active') return ampcastPlayerRedirect()
 
   const { origin, searchParams } = new URL(request.url)
   const useEmby = searchParams.get('service') === 'emby' || !account.embyPassword

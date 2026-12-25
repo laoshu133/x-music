@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { Activity, AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react'
 import { fetchJson, type JobsResult, type JobItem } from './api'
+import { jobRegistry, type JobType } from '@/lib/jobs/registry'
 import { jobTypeLabel, formatDateTime } from './format'
 import { MetricCard, StatusBadge, statusLabel } from './shared'
 
@@ -88,6 +89,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
               <button className="job-row" onClick={() => setDetail(group)}>
                 <span>#{first.id}</span>
                 <span>{jobTypeLabel(first.type)} {group.length > 1 && `× ${group.length}`}
+                  {!first.error && <small>{jobRegistry[first.type as JobType]?.group ?? '历史记录'}</small>}
                   {first.error && <small title={first.error}>{first.error}</small>}</span>
                 <span><StatusBadge status={first.status} /></span>
                 <span>{first.attempts}</span>

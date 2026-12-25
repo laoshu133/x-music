@@ -72,7 +72,7 @@ function serializeJob(job: JobRow) {
   const payload = (job.payload ?? {}) as Record<string, unknown>
   const song = payload.musicInfo as Record<string, unknown> | undefined
   const error = job.error ? publicJobError(job.error) : null
-  const subject = job.type === 'tag_track_file' ? payload.trackFileId : payload.songmid
+  const subject = payload.eventId ?? payload.songmid
   const group = createHash('sha256').update(JSON.stringify([
     job.type, job.userId, job.status, payload.source, subject, error,
   ])).digest('hex')
@@ -87,7 +87,7 @@ function serializeJob(job: JobRow) {
     payload: {
       name: song?.name ?? payload.title, singer: song?.singer ?? payload.artist,
       quality: payload.quality ?? payload.preferredQuality, reason: payload.reason,
-      source: payload.source, songmid: payload.songmid, trackFileId: payload.trackFileId,
+      source: payload.source, songmid: payload.songmid,
     },
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,

@@ -1,7 +1,7 @@
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeOptionalDbDateTime } from '@/lib/db/time'
 import { buildQQLoginState, parseQQAccessTokenExpiresAt, parseQQMusickeyCreatedAt, type QQLoginState } from '@/lib/qq/account'
-import { getQQFavoriteSongs } from '@/lib/qq/favorites'
+import { accountScope } from '@/lib/core/account-scope'
 import { getQQUserProfile } from '@/lib/qq/user'
 import { decryptSecret, encryptSecret } from '@/lib/security'
 import { getUserById, markUserActive, markUserLogin, type UserRole, type UserStatus } from '@/lib/db/users'
@@ -132,7 +132,7 @@ const accountSelect = `
     e.player_password_encrypted,
     e.source_webdav_dsn
   FROM users u
-  INNER JOIN user_emby_profiles e ON e.user_id = u.id
+  INNER JOIN player_profiles e ON e.user_id = u.id
   LEFT JOIN qq_authorizations q ON q.user_id = u.id
 `
 
@@ -149,6 +149,7 @@ export function bindQQAuthorization(userId: string, cookieText: string): Account
         'active', CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP
       )
       ON CONFLICT(user_id) DO UPDATE SET
+        music_active_at = CASE WHEN qq_uin = excluded.qq_uin THEN music_active_at END,
         qq_uin = excluded.qq_uin,
         encrypted_cookie = excluded.encrypted_cookie,
         encrypted_uin = excluded.encrypted_uin,
@@ -204,7 +205,7 @@ export function listAccountSummaries(): AccountListItem[] {
     embyUsername: account.embyUsername,
     isAdmin: account.role === 'admin',
     playCount: countAccountRecentPlays(account.userId),
-    favoriteCount: countAccountFavorites(account.userId),
+    favoriteCount: countAccountFavorites(account),
     createdAt: account.createdAt,
     updatedAt: account.updatedAt,
     lastLoginAt: account.lastLoginAt,
@@ -244,24 +245,15 @@ export async function getAccountFavorites(userId: string, page = 1, limit = 50):
   if (!account) return undefined
   const normalizedPage = normalizePage(page)
   const normalizedLimit = normalizeLimit(limit)
-  const local = listAccountLocalFavorites(userId, normalizedPage, normalizedLimit)
-  if (account.qqAuthState !== 'active') {
-    return { source: 'local', total: countAccountFavorites(userId), items: local, page: normalizedPage, limit: normalizedLimit }
-  }
+  const result = { page: normalizedPage, limit: normalizedLimit, source: 'qq' as const }
+  if (account.qqAuthState !== 'active') return { ...result, items: [], total: 0 }
   try {
-    const remote = await getQQFavoriteSongs({ cookie: account.qqCookie, page: normalizedPage, limit: normalizedLimit })
-    const seen = new Set(remote.list.map(item => `${item.source}:${item.songmid}`))
-    const items = [...remote.list, ...local.filter(item => !seen.has(`${item.source}:${item.songmid}`))]
-    return { source: 'qq', total: Math.max(remote.total, items.length), items, page: normalizedPage, limit: normalizedLimit }
-  } catch (error) {
-    return {
-      source: 'local',
-      total: countAccountFavorites(userId),
-      items: local,
-      page: normalizedPage,
-      limit: normalizedLimit,
-      error: error instanceof Error ? error.message : String(error),
-    }
+    const { readFavorites } = await import('@/lib/core/favorites')
+    const songs = await readFavorites(account)
+    const start = (normalizedPage - 1) * normalizedLimit
+    return { ...result, total: songs.length, items: songs.slice(start, start + normalizedLimit) }
+  } catch {
+    return { ...result, total: 0, items: [], error: '暂时无法获取 QQ 收藏' }
   }
 }
 
@@ -323,7 +315,7 @@ export function updateAccountQQCookie(userId: string, cookieText: string): Accou
 
 export function updateAccountEmbyPassword(userId: string, password: string): AccountRecord | undefined {
   const normalized = password.trim()
-  if (normalized) db.prepare('UPDATE user_emby_profiles SET player_password_encrypted = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?').run(encryptSecret(normalized), userId)
+  if (normalized) db.prepare('UPDATE player_profiles SET player_password_encrypted = ?, updated_at = CURRENT_TIMESTAMP WHERE user_id = ?').run(encryptSecret(normalized), userId)
   return getAccountByUserId(userId)
 }
 
@@ -335,7 +327,7 @@ export function updateAccountEmbyConfig(
   if (!current) return undefined
   const password = input.password?.trim() || current.embyPassword
   db.prepare(`
-    UPDATE user_emby_profiles
+    UPDATE player_profiles
     SET player_password_encrypted = @password,
         source_webdav_dsn = @sourceWebdavDsn,
         updated_at = CURRENT_TIMESTAMP
@@ -367,11 +359,11 @@ export function summarizeAccount(account: AccountRecord) {
     username: account.username,
     isAdmin: account.role === 'admin',
     qq: summarizeAccountQQ(account),
-    emby: account.qqAuthState === 'active' ? {
+    emby: {
       username: account.username,
       hasPassword: Boolean(account.embyPassword),
       hasSourceWebdavDsn: Boolean(account.webdavDsn),
-    } : undefined,
+    },
   }
 }
 
@@ -415,37 +407,18 @@ function rowToAccount(row: AccountRow): AccountRecord {
   }
 }
 
-function countAccountFavorites(userId: string): number {
-  return (db.prepare("SELECT COUNT(*) AS count FROM user_favorites WHERE user_id = ? AND desired_state = 'favorite'").get(userId) as { count: number }).count
-}
-
-function listAccountLocalFavorites(userId: string, page: number, limit: number): AccountTrackItem[] {
-  const rows = db.prepare(`
-    SELECT t.*, uf.updated_at AS favorite_updated_at, uf.sync_state
-    FROM user_favorites uf INNER JOIN tracks t ON t.id = uf.track_id
-    WHERE uf.user_id = ? AND uf.desired_state = 'favorite'
-    ORDER BY uf.updated_at DESC LIMIT ? OFFSET ?
-  `).all(userId, limit, (page - 1) * limit) as Array<Record<string, any>>
-  return rows.map(row => ({
-    source: row.source,
-    songmid: row.songmid,
-    name: row.name,
-    singer: row.singer,
-    albumName: row.album_name ?? undefined,
-    albumId: row.album_id ?? undefined,
-    interval: row.interval ?? undefined,
-    img: row.image_url ?? undefined,
-    raw: parseRawJson(row.raw_json),
-    favoriteUpdatedAt: normalizeDbDateTime(row.favorite_updated_at),
-    syncState: row.sync_state,
-  }))
+function countAccountFavorites(account: AccountRecord): number {
+  if (account.qqAuthState !== 'active') return 0
+  const row = db.prepare(`SELECT json_array_length(value_json) AS count FROM music_snapshots
+    WHERE user_id=? AND scope=? AND resource='favorites'`).get(account.userId, accountScope(account)) as {count:number} | undefined
+  return row?.count ?? 0
 }
 
 function listAccountRecentPlays(userId: string, page: number, limit: number): AccountTrackItem[] {
   const rows = db.prepare(`
     SELECT t.*, pe.quality, pe.played_at
     FROM play_events pe INNER JOIN tracks t ON t.id = pe.track_id
-    WHERE pe.user_id = ? ORDER BY pe.played_at DESC, pe.id DESC LIMIT ? OFFSET ?
+    WHERE pe.user_id = ? AND pe.binding=(SELECT qq_uin FROM qq_authorizations WHERE user_id=pe.user_id) ORDER BY pe.played_at DESC, pe.id DESC LIMIT ? OFFSET ?
   `).all(userId, limit, (page - 1) * limit) as Array<Record<string, any>>
   return rows.map(row => ({
     source: row.source,
@@ -463,7 +436,7 @@ function listAccountRecentPlays(userId: string, page: number, limit: number): Ac
 }
 
 function countAccountRecentPlays(userId: string): number {
-  return (db.prepare('SELECT COUNT(*) AS count FROM play_events WHERE user_id = ?').get(userId) as { count: number }).count
+  return (db.prepare('SELECT COUNT(*) AS count FROM play_events pe WHERE user_id = ? AND binding=(SELECT qq_uin FROM qq_authorizations WHERE user_id=pe.user_id)').get(userId) as { count: number }).count
 }
 
 function normalizeOptionalUrl(value: string | null | undefined, current: string | undefined): string | null {

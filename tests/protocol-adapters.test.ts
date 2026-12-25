@@ -54,45 +54,28 @@ test('a player login alone cannot start an unarchived QQ stream', async t => {
   const params = new URLSearchParams({ id: songVirtualId(song), u: user.username, p: playerPassword, f: 'json', v: '1.16.1', c: 'test' })
   const response = await dispatchPlayerRequest(new Request('https://local/rest/stream?' + params))
   assert.equal((await response.json())['subsonic-response'].error.code, 50)
+  const auth = await dispatchPlayerRequest(new Request('https://local/Users/AuthenticateByName', {
+    method: 'POST', body: JSON.stringify({ Username: user.username, Pw: playerPassword }),
+  }))
+  assert.equal(auth.status, 428)
+  params.delete('id')
+  const ping = await dispatchPlayerRequest(new Request('https://local/rest/ping?' + params))
+  assert.equal((await ping.json())['subsonic-response'].error.code, 50)
   assert.equal(fetch.mock.callCount(), 0)
 })
 
-test('a private Subsonic playlist appears in Emby only for its owner, preserving duplicates and order', async t => {
+test('a rejected QQ create cannot leave a private playlist behind', async t => {
   const { createUser } = await import('@/lib/db/users')
   const { bindQQAuthorization } = await import('@/lib/db/accounts')
-  const { createLocalAccessToken } = await import('@/lib/core/tokens')
-  const { rememberVirtualSong } = await import('@/lib/core/virtual-store')
-  const { songVirtualId } = await import('@/lib/core/virtual-ids')
-  const owner = await createUser({ username: 'playlist_owner', password: crypto.randomUUID() })
-  const other = await createUser({ username: 'playlist_other', password: crypto.randomUUID() })
-  const account = bindQQAuthorization(owner.user.id, 'uin=o700775; qm_keyst=test')
-  const second = bindQQAuthorization(other.user.id, 'uin=o700776; qm_keyst=test')
-  const tokens = [createLocalAccessToken(account), createLocalAccessToken(second)]
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 0 }))
-  const ids = ['one', 'two'].map(songmid => {
-    const song = { source: 'tx' as const, songmid, name: songmid, singer: 'Artist' }
-    rememberVirtualSong(song)
-    return songVirtualId(song)
-  })
-  const params = new URLSearchParams({ name: 'My queue', u: owner.user.username, p: owner.playerPassword, f: 'json', v: '1.16.1', c: 'test' })
-  for (const id of [...ids, ids[0]]) params.append('songId', id)
-  const created = await dispatchPlayerRequest(new Request('https://local/rest/createPlaylist?' + params))
-  const playlist = (await created.json())['subsonic-response'].playlist
-  assert.equal(playlist.songCount, 3)
-  const emby = (path: string, index = 0) => dispatchPlayerRequest(new Request('https://local' + path, {
-    headers: { 'X-Emby-Token': tokens[index] },
-  }))
-  const browse = '/Items?ParentId=x-music-music&IncludeItemTypes=Playlist'
-  const lists = (await (await emby(browse)).json()).Items
-  const found = lists.find((item: { Name: string }) => item.Name === playlist.name)
-  assert.equal(found.RecursiveItemCount, 3)
-  const path = '/Playlists/' + found.Id + '/Items'
-  const page = await (await emby(path + '?StartIndex=1&Limit=2')).json()
-  assert.equal(page.TotalRecordCount, 3)
-  assert.deepEqual(page.Items.map((item: { Id: string }) => item.Id), [ids[1], ids[0]])
-  assert.equal((await emby(path, 1)).status, 404)
-  assert.equal((await emby('/Items/' + found.Id, 1)).status, 404)
-  assert.equal((await emby(path)).status, 200)
+  const { db } = await import('@/lib/db')
+  const { user, playerPassword } = await createUser({ username: 'playlist_owner', password: crypto.randomUUID() })
+  bindQQAuthorization(user.id, 'uin=o700775; qm_keyst=test')
+  const upstream = t.mock.method(globalThis, 'fetch', async () => Response.json({ code: 403 }))
+  const params = new URLSearchParams({ name: 'Rejected', u: user.username, p: playerPassword, f: 'json', v: '1.16.1', c: 'test' })
+  const result = await dispatchPlayerRequest(new Request('https://local/rest/createPlaylist?' + params))
+  assert.equal((await result.json())['subsonic-response'].status, 'failed')
+  assert.ok(upstream.mock.callCount())
+  assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name='subsonic_playlists'").get(), undefined)
 })
 
 test('Emby and Subsonic share one QQ snapshot, ordered tracks and first-track cover per authorization', async t => {
@@ -149,6 +132,9 @@ test('Emby and Subsonic share one QQ snapshot, ordered tracks and first-track co
   assert.equal((await emby(path, otherToken)).status, 404)
   assert.equal((await emby(image, otherToken)).status, 204)
   bindQQAuthorization(user.id, 'uin=o706611; qm_keyst=changed; euin=fixture')
+  assert.equal((await (await sonic('getPlaylist', list.id)).json())['subsonic-response'].playlist.songCount, 3)
+  assert.equal(lists, 2)
+  bindQQAuthorization(user.id, 'uin=o706613; qm_keyst=changed; euin=fixture')
   assert.equal((await (await sonic('getPlaylist', list.id)).json())['subsonic-response'].error.code, 70)
   assert.equal(lists, 3)
   assert.equal(details, 1)
