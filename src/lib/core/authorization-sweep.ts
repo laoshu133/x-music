@@ -27,7 +27,11 @@ export function scheduleAuthorizationSweep() {
     const due = !latest || latest <= Date.now() - 86400000
     if (due && !db.prepare(`SELECT 1 FROM qq_authorizations q JOIN users u ON u.id=q.user_id
       WHERE u.status='active' AND q.qq_uin<>'' LIMIT 1`).get()) return
-    const job = due ? createJob({ type: 'qq.auth.refresh', payload: {}, dedupeKey: 'scheduled' }) : undefined
+    // Jitter execution, not the daily scheduling anchor. Only a new row gets a new delay.
+    const job = due ? createJob({
+      type: 'qq.auth.refresh', payload: {}, dedupeKey: 'scheduled',
+      initialDelaySeconds: randomInt(60, 1801),
+    }) : undefined
     db.prepare("INSERT OR REPLACE INTO app_meta(key,value) VALUES ('qq.sweep.last',?)")
       .run(String(job ? Date.now() : latest))
     return job

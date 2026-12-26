@@ -37,7 +37,7 @@ export function commitReport(job: JobRow, report: JobReport) {
 }
 
 const descriptions: Record<string, string> = {
-  'qq.auth.refresh': '逐个检查 QQ 授权，账号间随机间隔 1–10 分钟。',
+  'qq.auth.refresh': '每日任务入队后随机等待 1–30 分钟，之后各账号间随机间隔 1–10 分钟。',
   'library.refresh': '合并最近 100 条播放记录，预载收藏、歌单和推荐。',
   'storage.cleanup': '清理过期缓存、转存临时目录和会话，保留 WebDAV 文件。',
   'history.report': '将本次播放同步到 QQ 音乐，跳过已同步记录。',

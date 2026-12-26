@@ -40,6 +40,7 @@ export interface CreateJobInput<TPayload> {
   type: JobType
   payload: TPayload
   dedupeKey?: string
+  initialDelaySeconds?: number
   userId?: string
   status?: Extract<JobStatus, 'queued' | 'running'>
 }
@@ -96,14 +97,17 @@ export function createJob<TPayload>(input: CreateJobInput<TPayload>): JobRow<TPa
   }
 
   const result = db.prepare(`
-    INSERT INTO jobs (type, scope, user_id, status, payload_json, dedupe_key)
-    VALUES (@type, @scope, @userId, @status, @payloadJson, @dedupeKey) ON CONFLICT DO NOTHING
+    INSERT INTO jobs (type, scope, user_id, status, payload_json, dedupe_key, next_run_at)
+    VALUES (@type, @scope, @userId, @status, @payloadJson, @dedupeKey,
+      CASE WHEN @delay > 0 THEN datetime('now', '+' || @delay || ' seconds') END)
+    ON CONFLICT DO NOTHING
   `).run({
     type: input.type,
     scope: userId ? 'user' : 'global',
     userId: userId ?? null,
     status: input.status ?? 'queued',
     dedupeKey: input.dedupeKey ?? null,
+    delay: input.initialDelaySeconds ?? 0,
     payloadJson: JSON.stringify(input.payload),
   })
 

@@ -58,6 +58,13 @@ test('daily sweep persists pauses, isolates accounts and records failures indepe
       : { code: 0, data: { musickey: 'updated', expired_at: 90*86400 } }})
   })
   const run = () => processJob('qq.auth.refresh')
+  const initialDelay = Date.parse(job.nextRunAt!) - Date.parse(job.createdAt)
+  assert.ok(initialDelay >= 60000 && initialDelay <= 1800000)
+  assert.equal(getJob(job.id)!.nextRunAt, job.nextRunAt)
+  assert.equal(await run(), false)
+  assert.equal(calls, 0)
+  assert.equal(getJob(job.id)!.attempts, 0)
+  db.prepare("UPDATE jobs SET next_run_at=CURRENT_TIMESTAMP WHERE id=?").run(job.id)
   assert.equal(await run(), true)
   const paused = getJob(job.id)!
   assert.equal(paused.status, 'queued')
