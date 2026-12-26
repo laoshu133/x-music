@@ -1,3 +1,4 @@
+import { renewalWarning } from '@/lib/core/renewal'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeOptionalDbDateTime } from '@/lib/db/time'
 import { buildQQLoginState, parseQQAccessTokenExpiresAt, parseQQMusickeyCreatedAt, type QQLoginState } from '@/lib/qq/account'
@@ -19,6 +20,7 @@ export interface AccountRecord {
   encryptedUin?: string
   qqmusicKey?: string
   qqAuthState: 'missing' | 'active' | 'expired'
+  qqRenewalFailed?: boolean
   qqAuthCheckedAt?: string
   qqAuthError?: string
   embyUsername: string
@@ -61,6 +63,7 @@ interface AccountRow {
   encrypted_uin: string | null
   qqmusic_key: string | null
   auth_state: string | null
+  renewal_failed: number | null
   auth_checked_at: string | null
   auth_error: string | null
   player_password_encrypted: string
@@ -127,6 +130,7 @@ const accountSelect = `
     q.encrypted_uin,
     q.qqmusic_key,
     q.auth_state,
+    r.failed AS renewal_failed,
     q.auth_checked_at,
     q.auth_error,
     e.player_password_encrypted,
@@ -134,6 +138,7 @@ const accountSelect = `
   FROM users u
   INNER JOIN player_profiles e ON e.user_id = u.id
   LEFT JOIN qq_authorizations q ON q.user_id = u.id
+  LEFT JOIN qq_renewals r ON r.user_id = u.id
 `
 
 export function bindQQAuthorization(userId: string, cookieText: string): AccountRecord {
@@ -369,6 +374,7 @@ export function summarizeAccount(account: AccountRecord) {
 
 function summarizeAccountQQ(account: AccountRecord) {
   return {
+    renewalWarning: account.qqAuthState === 'active' ? renewalWarning(account.qqCookie, !!account.qqRenewalFailed) : undefined,
     authorized: account.qqAuthState === 'active',
     status: account.qqAuthState,
     uin: account.qqUin || undefined,
@@ -396,6 +402,7 @@ function rowToAccount(row: AccountRow): AccountRecord {
     encryptedUin: row.encrypted_uin ?? undefined,
     qqmusicKey: row.qqmusic_key ?? undefined,
     qqAuthState,
+    qqRenewalFailed: Boolean(row.renewal_failed),
     qqAuthCheckedAt: normalizeOptionalDbDateTime(row.auth_checked_at),
     qqAuthError: qqAuthState === 'expired' ? 'QQ 音乐授权已过期，请重新授权。' : undefined,
     embyUsername: row.username,

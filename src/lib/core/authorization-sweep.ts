@@ -1,6 +1,6 @@
-import { listAccounts } from '@/lib/db/accounts'
+import { dueRenewals, refreshAccountQQAuthorization } from '@/lib/core/qq-authorization'
+import { getAccountByUserId } from '@/lib/db/accounts'
 import { logServiceEvent } from '@/lib/request-log'
-import { QQAuthExpiredError, requireActiveQQAccount } from './auth-state'
 
 export interface QQAuthorizationSweepResult {
   checked: number
@@ -17,14 +17,16 @@ export async function sweepQQAuthorizations(): Promise<QQAuthorizationSweepResul
     failed: 0,
   }
 
-  for (const account of listAccounts()) {
-    if (account.status !== 'active' || account.qqAuthState === 'missing') continue
+  for (const userId of dueRenewals()) {
+    const account = getAccountByUserId(userId)
+    if (!account || account.status !== 'active' || account.qqAuthState === 'missing') continue
     result.checked += 1
     try {
-      await requireActiveQQAccount(account)
-      result.active += 1
+      const updated = await refreshAccountQQAuthorization(account)
+      if (updated.account.qqRenewalFailed) result.failed += 1
+      else result.active += 1
     } catch (error) {
-      if (error instanceof QQAuthExpiredError) {
+      if (getAccountByUserId(userId)?.qqAuthState === 'expired') {
         result.expired += 1
         continue
       }

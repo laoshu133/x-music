@@ -1,3 +1,4 @@
+import { canRenew, expiryMs, nextRenewalAt, warningWindow } from './renewal'
 import { db } from '@/lib/db'
 import { qqAuthorizationState } from '@/lib/core/account-scope'
 import {
@@ -32,7 +33,13 @@ const refreshing = new Map<string, { cookie: string; pending: Promise<AccountQQA
 export function refreshAccountQQAuthorization(account: AccountRecord) {
   const current = refreshing.get(account.userId)
   if (current?.cookie === account.qqCookie) return current.pending
-  const pending = renew(account).finally(() => {
+  const pending = renew(account).catch(error => {
+    db.transaction(() => {
+      const current = getAccountByUserId(account.userId)
+      if (current?.qqCookie === account.qqCookie) saveRenewal(current, true)
+    }).immediate()
+    throw error
+  }).finally(() => {
     if (refreshing.get(account.userId)?.pending === pending) refreshing.delete(account.userId)
   })
   refreshing.set(account.userId, { cookie: account.qqCookie, pending })
@@ -59,12 +66,45 @@ async function renew(
       (result.upstreamCode !== 0 || !(result.keyRefreshed || (result.accessTokenExpiresAt && result.tokenRefreshed))))) {
       throw new QQMusicError('QQ 音乐授权已过期，请在首页重新授权。', 401, { code: 'QQ_AUTH_EXPIRED' })
     }
-    return updateAccountQQCookie(account.userId, result.cookie)!
+    const updated = updateAccountQQCookie(account.userId, result.cookie)!
+    const before = expiryMs(account.qqCookie)
+    const after = expiryMs(updated.qqCookie)
+    saveRenewal(updated, after - Date.now() <= warningWindow && after <= before)
+    return getAccountByUserId(account.userId)!
   }).immediate()
   return {
     account: refreshedAccount,
     result,
   }
+}
+
+function saveRenewal(account: AccountRecord, failed: boolean) {
+  const due = canRenew(account.qqCookie) ? nextRenewalAt(expiryMs(account.qqCookie), Date.now(), failed) : null
+  db.prepare('UPDATE qq_renewals SET due_at=?,failed=? WHERE user_id=?').run(due, Number(failed), account.userId)
+}
+
+// A new binding starts with due_at=0. Plan it locally without contacting QQ.
+export function dueRenewals(now = Date.now()) {
+  const rows = db.prepare(`SELECT r.user_id,r.due_at FROM qq_renewals r JOIN users u ON u.id=r.user_id
+    WHERE r.due_at<=? AND u.status='active'
+    AND NOT EXISTS (SELECT 1 FROM qq_auth_attempts a WHERE a.user_id=r.user_id
+      AND julianday(a.expires_at)>julianday('now'))
+    ORDER BY r.due_at`).all(now) as { user_id: string; due_at: number }[]
+  const due: string[] = []
+  for (const row of rows) {
+    if (row.due_at !== 0) { due.push(row.user_id); continue }
+    db.transaction(() => {
+      const account = getAccountByUserId(row.user_id)
+      if (!account) return
+      const deadline = expiryMs(account.qqCookie)
+      const checked = Date.parse(account.qqAuthCheckedAt ?? '') || now
+      const next = !canRenew(account.qqCookie) ? null :
+        account.qqAuthState === 'expired' || deadline - now <= warningWindow ? now : nextRenewalAt(deadline, checked)
+      const changed = db.prepare('UPDATE qq_renewals SET due_at=? WHERE user_id=? AND due_at=0').run(next, row.user_id)
+      if (changed.changes && next !== null && next <= now) due.push(row.user_id)
+    }).immediate()
+  }
+  return due
 }
 
 export async function refreshAccountQQAuthorizationIfNeeded(
@@ -168,8 +208,7 @@ export function getAccountQQAuthorizationRefreshDecision(
   const minIntervalMs = options.minIntervalMs ?? defaultRefreshMinIntervalMs
   const lastAttemptAt = lastRefreshAttemptByUser.get(account.userId)
   const deadline = Date.parse(parseQQAccessTokenExpiresAt(account.qqCookie) ?? '')
-  // During the final day try on each hourly sweep instead of leaving a six-hour gap.
-  const interval = deadline - now <= 86400000 ? Math.min(minIntervalMs, 3600000) : minIntervalMs
+  const interval = deadline - now <= 86400000 ? Math.min(minIntervalMs, 7200000) : minIntervalMs
   if (lastAttemptAt && now - lastAttemptAt < interval) {
     return {
       shouldRefresh: false,

@@ -1117,93 +1117,77 @@ a {
 }
 
 .qq-auth-layout {
-  width: 100%;
+  --auth-tone: var(--accent);
+  --auth-bg: #eff8f4;
   min-width: 0;
-}
-
-.qq-auth-content {
-  min-width: 0;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--auth-tone) 22%, white);
+  border-radius: 10px;
   background: var(--surface);
   overflow: hidden;
-  box-shadow: 0 1px 0 rgba(28, 43, 37, 0.02);
 }
 
-.qq-auth-tabs {
-  min-width: 0;
+.qq-auth-layout.expired { --auth-tone: var(--danger); --auth-bg: #fff5f1; }
+.qq-auth-layout.warning { --auth-tone: #89510e; --auth-bg: #fff8e7; }
+
+.qq-auth-notice {
   display: flex;
-  justify-content: center;
-  gap: 24px;
-  overflow-x: auto;
-  scrollbar-width: none;
-  border-bottom: 1px solid var(--line);
-  padding: 0 24px;
-}
-
-.qq-auth-tabs::-webkit-scrollbar {
-  display: none;
-}
-
-.qq-auth-tabs button {
-  position: relative;
-  min-width: max-content;
-  min-height: 48px;
-  display: inline-flex;
   align-items: center;
-  justify-content: center;
-  gap: 7px;
-  border: 0;
-  background: transparent;
-  color: var(--muted);
-  padding: 0 2px;
-  white-space: nowrap;
-  transition: color 150ms ease;
+  gap: 14px;
+  padding: 20px 24px;
+  background: var(--auth-bg);
 }
 
-.qq-auth-tabs button:hover {
-  color: var(--ink);
-}
-
-.qq-auth-tabs button.active {
-  color: var(--accent-strong);
-  font-weight: 600;
-}
-
-.qq-auth-tabs button.active::after {
-  position: absolute;
-  right: 0;
-  bottom: -1px;
-  left: 0;
-  height: 2px;
-  background: var(--accent);
-  content: "";
-}
-
-.qq-auth-body {
-  width: min(720px, 100%);
-  margin-inline: auto;
+.qq-auth-symbol {
+  flex: none;
   display: grid;
-  gap: 20px;
-  padding: 28px 24px 32px;
+  place-items: center;
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  color: var(--auth-tone);
+  background: color-mix(in srgb, var(--auth-tone) 10%, transparent);
 }
 
-.qq-auth-intro {
-  font-size: 14px;
+.qq-auth-notice h3 { font-size: 17px; line-height: 1.45; color: var(--auth-tone); }
+.qq-auth-notice p, .qq-qr-start p { margin: 4px 0 0; font-size: 14px; line-height: 1.6; color: #545e59; }
+.qq-auth-notice button { margin-left: auto; flex: none; }
+.qq-auth-content {
+  display: grid;
+  align-items: start;
+  gap: 24px;
+  grid-template-columns: 154px minmax(0, 1fr);
+  padding: 20px 24px;
 }
 
-.qq-auth-method {
+.qq-auth-tabs { display: grid; gap: 4px; }
+.qq-auth-tabs button {
   min-width: 0;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  color: var(--muted);
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  padding: 0 14px;
+  font-size: 14px;
+  white-space: nowrap;
 }
-
-.qq-auth-method > button,
-.qq-auth-method .mobile-auth-form > button {
-  width: fit-content;
+.qq-auth-tabs button:hover { background: var(--surface-2); color: var(--ink); }
+.qq-auth-tabs button.active { background: var(--accent-soft); color: var(--accent-strong); font-weight: 600; }
+.qq-auth-body {
+  min-width: 0;
+  align-self: stretch;
+  display: grid;
+  align-content: center;
+  border-left: 1px solid var(--line);
+  padding-left: 28px;
 }
-
-.qq-auth-content .login-methods textarea {
-  background: var(--surface-2);
-}
+.qq-auth-body .login-methods { width: min(100%, 600px); }
+.qq-auth-method > button, .qq-auth-method .mobile-auth-form > button { width: fit-content; }
+.qq-qr-start { display: grid; justify-items: start; gap: 14px; }
+.qq-auth-content .login-methods textarea { background: var(--surface-2); }
 
 .player-layout {
   display: grid;
@@ -2595,24 +2579,16 @@ button.user-row.active {
     padding: 22px;
   }
 
-  .qq-auth-tabs {
-    justify-content: flex-start;
-    gap: 0;
-    padding: 0 8px;
-  }
-
-  .qq-auth-tabs button {
-    min-height: 44px;
-    flex: 1 0 96px;
-    gap: 5px;
-    padding: 0 8px;
-    font-size: 13px;
-  }
-
-  .qq-auth-body {
-    gap: 18px;
-    padding: 22px 16px 24px;
-  }
+  .qq-auth-notice { display: grid; grid-template-columns: auto 1fr; align-items: start; padding: 16px; gap: 10px; }
+  .qq-auth-symbol { width: 32px; height: 32px; }
+  .qq-auth-notice h3 { font-size: 16px; }
+  .qq-auth-notice p { font-size: 13px; }
+  .qq-auth-notice button { grid-column: 2; margin: 0; justify-self: start; }
+  .qq-auth-content { grid-template-columns: minmax(0, 1fr); gap: 16px; padding: 14px; }
+  .qq-auth-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; }
+  .qq-auth-tabs button { justify-content: center; gap: 4px; padding: 0; font-size: 13px; }
+  .qq-auth-body { padding: 16px 0 4px; border-left: none; border-top: 1px solid var(--line); }
+  .qq-qr-start { justify-items: center; text-align: center; }
 
   .system-auth-form {
     gap: 7px;

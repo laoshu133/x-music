@@ -22,7 +22,7 @@ Added while investigating frequent QQ reauthorization prompts.
   - Purpose: separate automatic expired-account recovery, transient degraded operation, and final expired marking.
   - Policy: keep degraded/expired logs; the successful refresh event has been removed.
 
-- `src/lib/qq/auth-sweep.ts`
+- `src/lib/core/authorization-sweep.ts`
   - Events: `qq_auth_sweep_completed`, `qq_auth_sweep_account_failed`
   - Gate: healthy zero-change summaries require `X_MUSIC_QQ_AUTH_SWEEP_LOG_HEALTHY=1`; expired or failed results are always logged when service logging is enabled.
   - Purpose: verify that the worker proactively checks and renews stored QQ sessions even without website traffic.

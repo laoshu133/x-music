@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { ExternalLink, KeyRound, LogIn, RefreshCw, Smartphone } from 'lucide-react'
+import { ExternalLink, KeyRound, QrCode, RefreshCw, Smartphone, ShieldAlert, ShieldCheck, Clock3 } from 'lucide-react'
 import type { ApiState, AccountState, LoginQrState, LoginQrPhase } from './api'
 import { formatDateTime } from './format'
 import { Status } from './shared'
@@ -49,54 +49,40 @@ export function QQAuthorizationView({
     if (isMobileLoginDevice()) setLoginMethod('mobile')
   }, [])
 
+  const qq = account.data?.qq
+  const expired = qq?.status === 'expired'
+  const warning = qq?.renewalWarning
+  const [expanded, setExpanded] = useState(false)
+  const showMethods = !warning || expanded || !!loginQr.data
+  const Icon = expired ? ShieldAlert : warning ? Clock3 : ShieldCheck
+  const deadline = qq?.accessTokenExpiresAt && formatDateTime(qq.accessTokenExpiresAt)
+
   return (
-    <section className="qq-auth-layout">
-      <div className="qq-auth-content">
-        {account.data?.qq?.status === 'expired' && <div role="alert">
-          <h3>QQ 音乐授权已过期</h3>
-          <p className="qq-auth-intro">{account.data.qq.accessTokenExpiresAt && Date.parse(account.data.qq.accessTokenExpiresAt) <= Date.now()
-            ? formatDateTime(account.data.qq.accessTokenExpiresAt) + ' 到期。' : ''}重新授权后，播放器和已连接的客户端即可继续使用。</p>
-        </div>}
+    <section className={`qq-auth-layout ${expired ? 'expired' : warning ? 'warning' : ''}`} aria-label="QQ 音乐授权">
+      <div className="qq-auth-notice" role={expired || warning ? 'alert' : undefined}>
+        <span className="qq-auth-symbol"><Icon size={22} /></span>
+        <div>
+          <h3>{expired ? 'QQ 音乐授权已过期' : warning ? 'QQ 音乐授权即将到期' : '绑定 QQ 音乐'}</h3>
+          <p>{expired
+            ? (deadline && Date.parse(qq.accessTokenExpiresAt!) <= Date.now() ? '已于 ' + deadline + ' 到期。' : '') + '请重新授权，恢复播放器和客户端连接。'
+            : warning
+            ? (warning === 'manual' ? '当前授权无法自动续期。' : '自动续期尚未成功。') + '请在 ' + deadline + ' 前重新授权，以免播放中断。'
+            : '连接你的 QQ 音乐账号，使用收藏、歌单和每日推荐。'}</p>
+        </div>
+        {warning && !showMethods && <button className="primary-link" onClick={() => setExpanded(true)}>重新授权</button>}
+      </div>
+      {showMethods && <div className="qq-auth-content">
         <div className="qq-auth-tabs" role="tablist" aria-label="QQ 绑定方式">
-          <button
-            type="button"
-            className={loginMethod === 'qr' ? 'active' : ''}
-            role="tab"
-            aria-selected={loginMethod === 'qr'}
-            title="扫码授权"
-            aria-label="扫码授权"
-            onClick={() => setLoginMethod('qr')}
-          >
-            <LogIn size={16} />
-            <span>扫码授权</span>
-          </button>
-          <button
-            type="button"
-            className={loginMethod === 'mobile' ? 'active' : ''}
-            role="tab"
-            aria-selected={loginMethod === 'mobile'}
-            title="手机授权"
-            aria-label="手机授权"
-            onClick={() => setLoginMethod('mobile')}
-          >
-            <Smartphone size={16} />
-            <span>手机授权</span>
-          </button>
-          <button
-            type="button"
-            className={loginMethod === 'cookie' ? 'active' : ''}
-            role="tab"
-            aria-selected={loginMethod === 'cookie'}
-            title="Cookie"
-            aria-label="Cookie"
-            onClick={() => setLoginMethod('cookie')}
-          >
-            <KeyRound size={16} />
-            <span>Cookie</span>
-          </button>
+          {([
+            ['qr', '扫码授权', QrCode], ['mobile', '手机授权', Smartphone], ['cookie', 'Cookie', KeyRound],
+          ] as const).map(([key, label, TabIcon]) => (
+            <button key={key} type="button" role="tab" aria-selected={loginMethod === key}
+              className={loginMethod === key ? 'active' : ''} onClick={() => setLoginMethod(key)}>
+              <TabIcon size={16} /><span>{label}</span>
+            </button>
+          ))}
         </div>
         <div className="qq-auth-body">
-          {account.data?.qq?.status !== 'expired' && <p className="qq-auth-intro">绑定 QQ 音乐，在线听歌，发现每日推荐。</p>}
           <div className="login-methods">
             {loginMethod === 'qr' ? (
               <section className="qq-auth-method" role="tabpanel">
@@ -116,7 +102,10 @@ export function QQAuthorizationView({
                     </div>
                   </div>
                 ) : (
-                  <button onClick={onRequestLoginQr} disabled={loginQr.loading}><LogIn size={16} />获取二维码</button>
+                  <div className="qq-qr-start">
+                    <p>使用手机 QQ 扫码，在手机上确认授权。</p>
+                    <button onClick={onRequestLoginQr} disabled={loginQr.loading}><QrCode size={17} />获取二维码</button>
+                  </div>
                 )}
                 <Status state={loginQr} />
               </section>
@@ -156,7 +145,7 @@ export function QQAuthorizationView({
           </div>
           <Status state={account} />
         </div>
-      </div>
+      </div>}
     </section>
   )
 }

@@ -89,6 +89,7 @@ export function HomePanel({
           {account.qq?.authorized && <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>}
         </div>
       </section>
+      {(!account.qq?.authorized || account.qq.renewalWarning) && children}
       {account.qq?.authorized && <section className="connect-panel">
         <div className="section-head">
           <h3>连接其他客户端</h3>
@@ -103,7 +104,7 @@ export function HomePanel({
           Emby 和 Subsonic 共用以上连接信息。使用 Subsonic 时，地址末尾无需添加 /rest。
         </p>
       </section>}
-      {account.qq?.authorized ? (
+      {account.qq?.authorized && !account.qq.renewalWarning && (
         <section className="connect-panel">
           <div className="section-head">
             <h3>QQ 授权</h3>
@@ -124,7 +125,7 @@ export function HomePanel({
           </div>
           <Status state={accountRefresh} />
         </section>
-      ) : children}
+      )}
       <section className="connect-panel">
         <div className="section-head">
           <h3>客户端官网</h3>

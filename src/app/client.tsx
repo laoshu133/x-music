@@ -301,9 +301,9 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       const result = await fetchJson<AccountRefreshResult>('/api/account/refresh', { method: 'POST' })
       setAccountRefresh({ loading: false, error: '', data: result })
       if (result.account) setAccount({ loading: false, error: '', data: result.account })
-      setMessage(result.keyRefreshed || result.tokenRefreshed ? '已更新 QQ 授权凭据' : '已检查 QQ 授权')
+      setMessage(result.account?.qq?.renewalWarning ? '授权有效期尚未延长，请重新授权' : result.keyRefreshed || result.tokenRefreshed ? '已更新 QQ 授权凭据' : '已检查 QQ 授权')
     } catch (error) {
-      if (error instanceof ApiError && error.status === 401) void loadAccount()
+      void loadAccount()
       setAccountRefresh({
         loading: false,
         error: error instanceof Error ? error.message : String(error),
@@ -378,9 +378,12 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       }
     }
     const expiry = Date.parse(account.data.qq.accessTokenExpiresAt ?? '')
+    const warningAt = expiry - 7 * 86400000
+    const next = warningAt > Date.now() ? warningAt : expiry
     const timer = account.data.qq.authorized && Number.isFinite(expiry)
-      ? window.setTimeout(sync, Math.max(1000, Math.min(2147483647, expiry - Date.now() + 250))) : undefined
-    const poll = account.data.qq.status === 'expired' ? window.setInterval(sync, 60000) : undefined
+      ? window.setTimeout(sync, Math.max(1000, Math.min(2147483647, next - Date.now() + 250))) : undefined
+    const poll = account.data.qq.status === 'expired' || warningAt <= Date.now()
+      ? window.setInterval(sync, 5 * 60000) : undefined
     window.addEventListener('focus', sync)
     return () => {
       cancelled = true
@@ -437,14 +440,14 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 
   useEffect(() => {
     const shouldPollQr = loginQrPhase === 'active' || loginQrPhase === 'scanned' || loginQrPhase === 'retrying'
-    if (!loginQr.data || !shouldPollQr || account.data?.qq?.authorized) return
+    if (!loginQr.data || !shouldPollQr || (account.data?.qq?.authorized && !account.data.qq.renewalWarning)) return
 
     const timer = window.setInterval(() => {
       void checkLoginQr()
     }, 2500)
 
     return () => window.clearInterval(timer)
-  }, [loginQr.data, loginQrPhase, account.data?.qq?.authorized])
+  }, [loginQr.data, loginQrPhase, account.data?.qq?.authorized, account.data?.qq?.renewalWarning])
 
   if (account.loading && !account.data) {
     return (

@@ -4,7 +4,8 @@ import { getAccountByUserId } from '@/lib/db/accounts'
 import { claimNextJob, clearStaleRunningJobs, completeJob, createJob, failExhaustedQueuedJobs,
   requeueJob, serializeJobError, skipJob, type JobRow, type JobType } from '@/lib/jobs'
 import { jobRegistry, jobTypes } from '@/lib/jobs/registry'
-import { sweepQQAuthorizations } from '@/lib/qq/auth-sweep'
+import { dueRenewals } from '@/lib/core/qq-authorization'
+import { sweepQQAuthorizations } from '@/lib/core/authorization-sweep'
 import { enqueueRefreshUmCryptoJob, processOneRefreshUmCryptoJob } from '@/lib/cache/um-crypto-job'
 import { cleanupResourceCache } from '@/lib/cache/resources'
 import { cleanExpiredMusicUrlCandidates } from '@/lib/music-url/candidates'
@@ -27,7 +28,7 @@ function schedule(type: JobType, interval: number) {
 function maintain() {
   clearStaleRunningJobs({ olderThanSeconds, maxAttempts })
   failExhaustedQueuedJobs(maxAttempts)
-  schedule('qq.auth.refresh', Number(process.env.QQ_AUTH_SWEEP_INTERVAL_MS ?? 3600000))
+  if (dueRenewals().length) createJob({ type: 'qq.auth.refresh', payload: {}, dedupeKey: 'scheduled' })
   schedule('storage.cleanup', Number(process.env.WORKER_CLEANUP_INTERVAL_MS ?? 86400000))
   enqueueRefreshUmCryptoJob({ reason: 'scheduled' })
 }
@@ -38,7 +39,7 @@ async function execute(job: JobRow) {
       const { expired, failed } = await sweepQQAuthorizations()
       if (expired || failed) db.prepare(`UPDATE jobs SET status='warning',error=?,updated_at=CURRENT_TIMESTAMP
         WHERE id=? AND status='running' AND attempts=?`).run(
-        `QQ 授权已过期 ${expired} 个，检查失败 ${failed} 个。请在首页重新授权。`, job.id, job.attempts)
+        `QQ 授权已过期 ${expired} 个，续期未完成 ${failed} 个。请在首页重新授权。`, job.id, job.attempts)
       return
     }
     case 'history.report':

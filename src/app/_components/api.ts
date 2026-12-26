@@ -13,6 +13,7 @@ export interface AccountState {
   username?: string
   qq?: {
     authorized: boolean
+    renewalWarning?: 'pending' | 'manual'
     status: 'missing' | 'active' | 'expired'
     uin?: string
     nickname?: string
