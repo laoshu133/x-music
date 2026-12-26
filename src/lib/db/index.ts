@@ -60,6 +60,9 @@ export const db = withDatabaseInitLock(() => {
         OR key IN ('qq.syncFavorites','qq.enabled','qq.syncPlaylists','qq.syncPlayHistory');
     `)
     database.exec(fs.readFileSync(schemaPath, 'utf8'))
+    // Retire legacy update jobs without losing their history or retrying them on restart.
+    database.prepare(`UPDATE jobs SET status='archived', next_run_at=NULL
+      WHERE type='system.dependencies.refresh' AND status IN ('queued','running','warning','failed','skipped')`).run()
     if (process.env.NODE_ENV === 'test') createLegacyTestView(database)
     if (currentVersion < schemaVersion) database.prepare(`
       INSERT INTO app_meta (key, value, updated_at)

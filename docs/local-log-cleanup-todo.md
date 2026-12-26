@@ -120,7 +120,6 @@ Added for best-effort background paths where request failures should not break p
 These appear to be normal operational logs rather than temporary optimization/debug logs:
 
 - `src/worker/index.ts` worker lifecycle/job logs.
-- `src/lib/cache/*-job.ts` cache cleanup and UM crypto job result logs.
 - `src/lib/tagging/job.ts`, `src/lib/tagging/inline.ts`, and WebDAV upload warning logs for actual failures.
 
 ## Remaining Optional Cleanup

@@ -1,26 +1,37 @@
-import { setTimeout as delay } from 'node:timers/promises'
-import { enqueueRefreshUmCryptoJob, processRefreshUmCryptoJobById } from '@/lib/cache/um-crypto-job'
-import { getJob, serializeJobError } from '@/lib/jobs'
+import { refreshUmCrypto } from '@/lib/cache/um-crypto'
 
-async function main() {
-  const id = enqueueRefreshUmCryptoJob({ reason: 'manual' })
-  if (!id) throw Error('无法创建依赖更新任务')
-  console.log('音频处理依赖更新任务 #' + id)
-  // A running worker can claim this job between enqueue and manual execution.
-  await processRefreshUmCryptoJobById(id)
-  const deadline = Date.now() + 60_000
-  let job = getJob(id)
-  while (job?.status === 'running' && Date.now() < deadline) {
-    await delay(500)
-    job = getJob(id)
+function advice(error: unknown): string {
+  const message = error instanceof Error ? error.message : ''
+  const status = message.match(/failed with (\d{3})$/)?.[1]
+  if (status === '401' || status === '403') {
+    return `HTTP ${status}，仓库拒绝访问。请联系仓库维护者确认访问权限，权限恢复前保留现有版本。`
   }
-  if (job?.status !== 'completed') {
-    throw Error('任务状态 ' + (job?.status ?? '未知') + '，请在任务页查看结果')
+  if (status === '404') return 'HTTP 404，未找到发布文件。请联系仓库维护者核对发布状态。'
+  if (status) return `HTTP ${status}，请检查仓库服务状态和网络连接。`
+  const code = (error as NodeJS.ErrnoException | undefined)?.code
+  if (code === 'ENOSPC') return '磁盘空间不足。请检查数据卷和临时目录的可用空间。'
+  if (code === 'EACCES' || code === 'EROFS' || code === 'EPERM') return '请检查数据卷和临时目录的读写权限。'
+  if (message.includes('mismatch')) return '更新包校验失败。请勿使用该文件，请联系发布方核实。'
+  if (error instanceof SyntaxError || message.includes('metadata') || message.includes('Invalid package version')) {
+    return '仓库返回的版本信息无效。请确认仓库服务正常且账号有权访问。'
   }
-  console.log('依赖检查完成，已是最新版本或已安装更新。')
+  if (message.includes('fetch failed') || (error instanceof Error && error.name === 'TimeoutError')) {
+    return '网络连接失败或超时。请检查容器的 DNS 和 HTTPS 连接。'
+  }
+  return '请检查发布包、tar 命令和数据卷权限。'
 }
 
-main().catch(error => {
-  console.error(serializeJobError(error))
+let step = '启动'
+try {
+  const result = await refreshUmCrypto(message => {
+    step = message.replace(/[\x00-\x1f\x7f]/g, '')
+    console.log('[UM Crypto]', step)
+  })
+  console.log(result.downloaded
+    ? `已安装 ${result.version}。请重启 Web 和 Worker，使新版本生效。`
+    : '当前版本已是最新，无需更新。')
+} catch (error) {
+  console.error(`[UM Crypto] ${step}失败。${advice(error)}`)
+  console.error('处理后请手动重试 npm run update:um-crypto。不会自动重试。')
   process.exitCode = 1
-})
+}

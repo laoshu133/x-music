@@ -48,7 +48,13 @@ const loaderRelativePath = path.join('package', 'dist', 'loader-inline.js')
 const packageRoot = () => path.join(appConfig.toolsDir, 'um-crypto')
 let loadedModule: Promise<UmCryptoModule> | undefined
 
-export async function refreshUmCrypto(): Promise<UmCryptoRefreshResult> {
+type Progress = (step: string) => void
+
+export async function refreshUmCrypto(progress: Progress = () => {}): Promise<UmCryptoRefreshResult> {
+  progress('检查本地版本')
+  const installed = await findBestInstalledUmCrypto()
+  progress('本地版本 ' + (installed?.version ?? '未安装'))
+  progress('查询仓库版本')
   const metadata = await fetchPackageMetadata()
   const version = metadata['dist-tags']?.latest
   const dist = version ? metadata.versions?.[version]?.dist : undefined
@@ -56,7 +62,8 @@ export async function refreshUmCrypto(): Promise<UmCryptoRefreshResult> {
     throw new Error('UM crypto package metadata does not include a latest tarball')
   }
 
-  const installed = await findBestInstalledUmCrypto()
+  if (!/^v?\d+(?:\.\d+)*(?:[-+][a-zA-Z0-9.-]+)?$/.test(version)) throw Error('Invalid package version')
+  progress('仓库版本 ' + version)
   if (installed && compareVersions(installed.version, version) >= 0) {
     return {
       status: 'up_to_date',
@@ -66,7 +73,8 @@ export async function refreshUmCrypto(): Promise<UmCryptoRefreshResult> {
     }
   }
 
-  const loaderPath = await installPackage(version, dist)
+  progress('准备安装目录')
+  const loaderPath = await installPackage(version, dist, progress)
   loadedModule = undefined
   return {
     status: 'installed',
@@ -79,7 +87,7 @@ export async function refreshUmCrypto(): Promise<UmCryptoRefreshResult> {
 export async function resolveUmCryptoLoaderPath(): Promise<string> {
   const installed = await findBestInstalledUmCrypto()
   if (installed) return installed.loaderPath
-  return (await refreshUmCrypto()).path
+  throw new Error('UM Crypto 未安装，运行时已禁用自动下载。请联系管理员。')
 }
 
 export async function createQmc2Decryptor(ekey: string): Promise<Qmc2Decryptor> {
@@ -138,6 +146,7 @@ async function fetchPackageMetadata(): Promise<NpmPackageMetadata> {
 async function installPackage(
   version: string,
   dist: NonNullable<NonNullable<NpmPackageMetadata['versions']>[string]['dist']>,
+  progress: Progress,
 ): Promise<string> {
   const installDir = path.join(packageRoot(), version)
   const loaderPath = path.join(installDir, loaderRelativePath)
@@ -150,8 +159,11 @@ async function installPackage(
     const tarballUrl = dist.tarball
     if (!tarballUrl) throw new Error(`UM crypto package ${version} does not include a tarball URL`)
     const tarballPath = path.join(tempDir, `crypto-${version}.tgz`)
+    progress('下载更新包')
     await downloadFile(tarballUrl, tarballPath)
+    progress('检查更新包完整性')
     await verifyPackage(tarballPath, dist)
+    progress('解压并检查安装文件')
     await extractTarGz(tarballPath, installDir)
     if (!await isFile(loaderPath)) {
       throw new Error(`UM crypto loader was not found in package ${version}`)

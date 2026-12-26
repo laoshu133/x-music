@@ -1,12 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync, utimesSync } from 'node:fs'
-import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
-import path from 'node:path'
 import { db } from '@/lib/db'
-import { appConfig } from '@/lib/config'
-import { enqueueRefreshUmCryptoJob, processOneRefreshUmCryptoJob } from '@/lib/cache/um-crypto-job'
 import {
   claimJobById,
   claimNextJob,
@@ -216,81 +210,3 @@ test('terminal jobs can be cleared by status', () => {
   assert.equal(getJob(queued.id)?.status, 'queued')
   assert.equal(getJob(running.id)?.status, 'running')
 })
-
-test('UM crypto refresh job downloads latest package once and reuses local version', async () => {
-  const originalFetch = globalThis.fetch
-  const version = `99.0.${Date.now()}`
-  const toolDir = path.join(appConfig.toolsDir, 'um-crypto', version)
-  const archivePath = `/tmp/x-music-um-crypto-job-${version}.tgz`
-  const fixtureDir = `/tmp/x-music-um-crypto-job-fixture-${version}`
-
-  try {
-    db.prepare("DELETE FROM jobs WHERE type = 'system.dependencies.refresh'").run()
-    rmSync(toolDir, { recursive: true, force: true })
-    rmSync(fixtureDir, { recursive: true, force: true })
-    const archive = await createUmCryptoPackage({
-      fixtureDir,
-      archivePath,
-      loader: `
-'use strict';
-exports.ready = Promise.resolve(true);
-exports.QMC2 = class QMC2 { decrypt() {} };
-exports.detectAudioType = () => ({ audioType: 'mp3', needMore: false });
-`,
-    })
-    const integrity = `sha512-${createHash('sha512').update(archive).digest('base64')}`
-    const tarballUrl = `https://release.example/crypto-${version}.tgz`
-    let archiveDownloads = 0
-
-    globalThis.fetch = (async (url: string | URL | Request) => {
-      const requestUrl = String(url)
-      if (requestUrl.includes('/api/packages/um/npm/%40unlock-music%2Fcrypto')) {
-        return Response.json({
-          'dist-tags': { latest: version },
-          versions: { [version]: { dist: { integrity, tarball: tarballUrl } } },
-        })
-      }
-      if (requestUrl === tarballUrl) {
-        archiveDownloads += 1
-        return new Response(new Uint8Array(archive))
-      }
-      return new Response('not found', { status: 404 })
-    }) as typeof fetch
-
-    enqueueRefreshUmCryptoJob({ reason: 'startup' })
-    assert.equal(await processOneRefreshUmCryptoJob(3), true)
-    assert.equal(archiveDownloads, 1)
-
-    enqueueRefreshUmCryptoJob({ reason: 'manual' })
-    assert.equal(await processOneRefreshUmCryptoJob(3), true)
-    assert.equal(archiveDownloads, 1)
-  } finally {
-    rmSync(toolDir, { recursive: true, force: true })
-    rmSync(fixtureDir, { recursive: true, force: true })
-    rmSync(archivePath, { force: true })
-    db.prepare("DELETE FROM jobs WHERE type = 'system.dependencies.refresh'").run()
-    globalThis.fetch = originalFetch
-  }
-})
-
-async function createUmCryptoPackage(input: {
-  fixtureDir: string
-  archivePath: string
-  loader: string
-}): Promise<Buffer> {
-  rmSync(input.fixtureDir, { recursive: true, force: true })
-  const distDir = path.join(input.fixtureDir, 'package', 'dist')
-  mkdirSync(distDir, { recursive: true })
-  writeFileSync(path.join(input.fixtureDir, 'package', 'package.json'), JSON.stringify({
-    name: '@unlock-music/crypto',
-    version: '0.0.0',
-    main: 'dist/loader-inline.js',
-  }))
-  writeFileSync(path.join(distDir, 'loader-inline.js'), input.loader)
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn('tar', ['-czf', input.archivePath, '-C', input.fixtureDir, 'package'])
-    child.on('error', reject)
-    child.on('exit', code => code === 0 ? resolve() : reject(new Error(`tar exited ${code}`)))
-  })
-  return readFileSync(input.archivePath)
-}

@@ -6,7 +6,6 @@ import { claimNextJob, clearStaleRunningJobs, completeJob, createJob, failExhaus
 import { jobRegistry, jobTypes } from '@/lib/jobs/registry'
 import { dueRenewals } from '@/lib/core/qq-authorization'
 import { sweepQQAuthorizations } from '@/lib/core/authorization-sweep'
-import { enqueueRefreshUmCryptoJob, processOneRefreshUmCryptoJob } from '@/lib/cache/um-crypto-job'
 import { cleanupResourceCache } from '@/lib/cache/resources'
 import { cleanExpiredMusicUrlCandidates } from '@/lib/music-url/candidates'
 import { cleanupArchiveTemp } from '@/lib/core/storage'
@@ -30,7 +29,6 @@ function maintain() {
   failExhaustedQueuedJobs(maxAttempts)
   if (dueRenewals().length) createJob({ type: 'qq.auth.refresh', payload: {}, dedupeKey: 'scheduled' })
   schedule('storage.cleanup', Number(process.env.WORKER_CLEANUP_INTERVAL_MS ?? 86400000))
-  enqueueRefreshUmCryptoJob({ reason: 'scheduled' })
 }
 
 async function execute(job: JobRow) {
@@ -71,7 +69,6 @@ async function execute(job: JobRow) {
 }
 
 export async function processJob(type: JobType) {
-  if (type === 'system.dependencies.refresh') return processOneRefreshUmCryptoJob(maxAttempts)
   const job = claimNextJob({ type, maxAttempts })
   if (!job) return false
   const heartbeat = setInterval(() => {

@@ -44,7 +44,13 @@ test('UM crypto resolver downloads and reuses latest package asset', async () =>
       return new Response('not found', { status: 404 })
     }) as typeof fetch
 
-    await refreshUmCrypto()
+    const steps: string[] = []
+    assert.equal((await refreshUmCrypto(step => steps.push(step))).status, 'installed')
+    assert.deepEqual(steps, [
+      '检查本地版本', '本地版本 未安装', '查询仓库版本', '仓库版本 ' + version,
+      '准备安装目录', '下载更新包', '检查更新包完整性', '解压并检查安装文件',
+    ])
+    assert.equal((await refreshUmCrypto()).status, 'up_to_date')
     const first = await resolveUmCryptoLoaderPath()
     const second = await resolveUmCryptoLoaderPath()
     assert.equal(first, second)

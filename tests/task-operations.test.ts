@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { db } from '@/lib/db'
-import { enqueueRefreshUmCryptoJob, processOneRefreshUmCryptoJob } from '@/lib/cache/um-crypto-job'
 import { completeJob, createJob, failJob, getJob, serializeJobError } from '@/lib/jobs'
 import { getJobSummary, listJobs } from '@/lib/jobs/status'
 import { applyJobAction, parseJobAction } from '@/lib/jobs/actions'
@@ -34,26 +33,4 @@ test('bounded actions reject unknown inputs, deduplicate retries and close only 
   assert.equal(getJobSummary().recentFailed, recent - 1)
   assert.deepEqual(applyJobAction({ action: 'ignore', ids: [jobs[2].id] }).changed, [jobs[2].id])
   assert.equal(getJob(jobs[2].id)?.status, 'ignored')
-})
-
-test('403 ends scheduled updates immediately, respects cooldown on restart and allows explicit retry', async () => {
-  const original = globalThis.fetch
-  try {
-    globalThis.fetch = async () => new Response('', { status: 403 })
-    enqueueRefreshUmCryptoJob({ reason: 'scheduled' })
-    await processOneRefreshUmCryptoJob(3)
-    const job = listJobs({ type: 'system.dependencies.refresh' })[0]
-    assert.equal(job.status, 'failed')
-    assert.equal(job.attempts, 1)
-    db.prepare("UPDATE jobs SET updated_at=datetime('now','-48 hours') WHERE id=?").run(job.id)
-    enqueueRefreshUmCryptoJob({ reason: 'startup' })
-    assert.equal(listJobs({ type: 'system.dependencies.refresh' }).length, 1)
-    const manual = enqueueRefreshUmCryptoJob({ reason: 'manual' })
-    assert.ok(manual)
-    assert.equal(enqueueRefreshUmCryptoJob({ reason: 'manual' }), manual)
-    assert.equal(getJob(manual)?.status, 'queued')
-    assert.equal(listJobs({ type: 'system.dependencies.refresh' }).length, 2)
-  } finally {
-    globalThis.fetch = original
-  }
 })
