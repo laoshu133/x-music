@@ -5,6 +5,7 @@ import { db } from '@/lib/db'
 import { saveQQLoginCookie } from '@/lib/db/qq-session'
 import { bindQQAuthorization, getAccountByQQ } from '@/lib/db/accounts'
 import { ensureTrack } from '@/lib/cache/store'
+import { authorizeMusicAccount } from '@/lib/core/activation'
 import { addEvent } from '@/lib/db/play-events'
 
 test('history stays local, keeps over 100 plays and queues only one refresh per activation and binding', async t => {
@@ -25,6 +26,11 @@ test('history stays local, keeps over 100 plays and queues only one refresh per 
   bindQQAuthorization(account.userId, 'uin=o700003; qm_keyst=next')
   assert.deepEqual(await history(), [])
   assert.equal(count(), 3)
+  db.prepare("UPDATE jobs SET status='completed'").run()
+  authorizeMusicAccount(account.userId, 'uin=o700003; qm_keyst=renewed')
+  assert.equal(count(), 4)
+  await history()
+  assert.equal(count(), 4)
   assert.equal(fetch.mock.callCount(), 0)
 })
 

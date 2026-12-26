@@ -1,4 +1,5 @@
-import { bindQQAuthorization, getAccountByUserId, refreshAccountQQProfile, summarizeAccount } from '@/lib/db/accounts'
+import { authorizeMusicAccount } from '@/lib/core/activation'
+import { getAccountByUserId, refreshAccountQQProfile, summarizeAccount } from '@/lib/db/accounts'
 import { qqMusicErrorResponse } from '@/lib/qq'
 import { parseQQAccessTokenExpiresAt } from '@/lib/qq/account'
 import { getCurrentAccount } from '@/lib/session'
@@ -15,7 +16,7 @@ export async function POST(request: Request): Promise<Response> {
     if (Date.parse(parseQQAccessTokenExpiresAt(body.cookie) ?? '') <= Date.now()) {
       return Response.json({ error: '该 Cookie 已过期，请重新授权 QQ 音乐。' }, { status: 400 })
     }
-    bindQQAuthorization(account.userId, body.cookie)
+    authorizeMusicAccount(account.userId, body.cookie)
     const refreshed = await refreshAccountQQProfile(account.userId).catch(() => undefined)
     return Response.json(summarizeAccount(refreshed ?? getAccountByUserId(account.userId)!))
   } catch (error) {

@@ -154,7 +154,7 @@ export function bindQQAuthorization(userId: string, cookieText: string): Account
         'active', CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP
       )
       ON CONFLICT(user_id) DO UPDATE SET
-        music_active_at = CASE WHEN qq_uin = excluded.qq_uin THEN music_active_at END,
+        music_active_at = NULL,
         qq_uin = excluded.qq_uin,
         encrypted_cookie = excluded.encrypted_cookie,
         encrypted_uin = excluded.encrypted_uin,

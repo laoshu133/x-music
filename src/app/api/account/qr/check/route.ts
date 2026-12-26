@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { checkQQLoginQr, qqMusicErrorResponse } from '@/lib/qq'
-import { bindQQAuthorization, getAccountByUserId, refreshAccountQQProfile, summarizeAccount } from '@/lib/db/accounts'
+import { authorizeMusicAccount } from '@/lib/core/activation'
+import { getAccountByUserId, refreshAccountQQProfile, summarizeAccount } from '@/lib/db/accounts'
 import { getCurrentAccount } from '@/lib/session'
 import { consumeQQAuthAttempt, readQQAuthAttempt } from '@/lib/db/qq-auth-attempts'
 
@@ -16,7 +17,7 @@ export async function POST(request: Request) {
     const attempt = readQQAuthAttempt<{ ptqrtoken: string | number; qrsig: string }>({ id: body.attemptId, userId: account.userId, method: 'qr' })
     const result = await checkQQLoginQr(attempt)
     if (!result.isOk) return NextResponse.json(result)
-    bindQQAuthorization(account.userId, result.session.cookie)
+    authorizeMusicAccount(account.userId, result.session.cookie)
     consumeQQAuthAttempt(account.userId, 'qr')
     const refreshed = await refreshAccountQQProfile(account.userId).catch(() => undefined)
     return NextResponse.json({ isOk: true, message: result.message, account: summarizeAccount(refreshed ?? getAccountByUserId(account.userId)!) })

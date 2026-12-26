@@ -1,6 +1,6 @@
 import { connected } from './account-scope'
 import { db } from '@/lib/db'
-import type { AccountRecord } from '@/lib/db/accounts'
+import { bindQQAuthorization, type AccountRecord } from '@/lib/db/accounts'
 import { createJob } from '@/lib/jobs'
 import { QQAuthExpiredError } from '@/lib/qq/auth-state'
 
@@ -20,4 +20,10 @@ export function activateMusicAccount(account: AccountRecord) {
     }
   }).immediate()
   return account
+}
+
+// Explicit sign-in must retry a library refresh that failed under the previous credentials.
+// Background token rotation uses updateAccountQQCookie and keeps the activation window.
+export function authorizeMusicAccount(userId: string, cookie: string) {
+  return db.transaction(() => activateMusicAccount(bindQQAuthorization(userId, cookie))).immediate()
 }
