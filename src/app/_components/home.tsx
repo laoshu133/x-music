@@ -75,12 +75,8 @@ export function HomePanel({
   onOpenConfig: () => void
   onRefreshQQAuthorization: () => void
 }) {
-  const accessTokenExpiresAt = accountRefresh.data?.accessTokenExpiresAt
-    ?? accountRefresh.data?.account?.qq?.accessTokenExpiresAt
-    ?? account.qq?.accessTokenExpiresAt
-  const lastRefreshedAt = accountRefresh.data?.refreshedAt
-    ?? accountRefresh.data?.account?.qq?.musickeyCreatedAt
-    ?? account.qq?.musickeyCreatedAt
+  const accessTokenExpiresAt = account.qq?.accessTokenExpiresAt
+  const lastRefreshedAt = account.qq?.musickeyCreatedAt
 
   return (
     <div className="home-layout">
@@ -93,7 +89,7 @@ export function HomePanel({
           {account.qq?.authorized && <a className="primary-link" href={playerPath} target="_blank" rel="noreferrer"><ExternalLink size={16} />打开播放器</a>}
         </div>
       </section>
-      <section className="connect-panel">
+      {account.qq?.authorized && <section className="connect-panel">
         <div className="section-head">
           <h3>连接其他客户端</h3>
           <button className="secondary-button compact-button" onClick={onOpenConfig}><Settings size={15} />管理</button>
@@ -106,7 +102,7 @@ export function HomePanel({
         <p className="protocol-note">
           Emby 和 Subsonic 共用以上连接信息。使用 Subsonic 时，地址末尾无需添加 /rest。
         </p>
-      </section>
+      </section>}
       {account.qq?.authorized ? (
         <section className="connect-panel">
           <div className="section-head">
@@ -118,11 +114,11 @@ export function HomePanel({
           </div>
           <div className="status-table">
             <div>
-              <span>上次刷新</span>
+              <span>授权密钥更新时间</span>
               <strong>{lastRefreshedAt ? formatDateTime(lastRefreshedAt) : '-'}</strong>
             </div>
             <div>
-              <span>有效期</span>
+              <span>授权到期时间</span>
               <strong>{accessTokenExpiresAt ? formatDateTime(accessTokenExpiresAt) : '未知'}</strong>
             </div>
           </div>

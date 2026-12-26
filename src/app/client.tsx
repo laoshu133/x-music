@@ -301,8 +301,9 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
       const result = await fetchJson<AccountRefreshResult>('/api/account/refresh', { method: 'POST' })
       setAccountRefresh({ loading: false, error: '', data: result })
       if (result.account) setAccount({ loading: false, error: '', data: result.account })
-      setMessage('QQ 授权已刷新')
+      setMessage(result.keyRefreshed || result.tokenRefreshed ? '已更新 QQ 授权凭据' : '已检查 QQ 授权')
     } catch (error) {
+      if (error instanceof ApiError && error.status === 401) void loadAccount()
       setAccountRefresh({
         loading: false,
         error: error instanceof Error ? error.message : String(error),
@@ -361,6 +362,33 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
   useEffect(() => {
     persistSidebarCollapsed(sidebarCollapsed)
   }, [sidebarCollapsed])
+
+  useEffect(() => {
+    if (!account.data?.loggedIn || !account.data.qq?.uin) return
+    let cancelled = false
+    const sync = async () => {
+      if (document.hidden) return
+      try {
+        const next = await fetchJson<AccountState>('/api/account')
+        if (cancelled) return
+        setAccount(current => current.data === account.data ? { loading: false, error: '', data: next } : current)
+        if (view === 'status') void loadHealth()
+      } catch {
+        // The server checks authorization on every request, even while this tab is offline.
+      }
+    }
+    const expiry = Date.parse(account.data.qq.accessTokenExpiresAt ?? '')
+    const timer = account.data.qq.authorized && Number.isFinite(expiry)
+      ? window.setTimeout(sync, Math.max(1000, Math.min(2147483647, expiry - Date.now() + 250))) : undefined
+    const poll = account.data.qq.status === 'expired' ? window.setInterval(sync, 60000) : undefined
+    window.addEventListener('focus', sync)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      window.clearInterval(poll)
+      window.removeEventListener('focus', sync)
+    }
+  }, [account.data, view])
 
   useEffect(() => {
     if (!message || !account.data?.loggedIn) return
@@ -590,6 +618,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
             {health.data ? (
               <HealthPanel
                 health={health.data}
+                onAuthorize={() => { void loadAccount(); openView('home') }}
                 isAdmin={Boolean(account.data?.isAdmin)}
                 onOpenConfig={() => openView('config')}
                 onOpenJobs={() => openView('jobs')}
@@ -619,7 +648,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
 function isViewAllowed(view: View, account?: AccountState | null): boolean {
   if (!isViewVisible(view, account)) return false
   if (view === 'users' || view === 'jobs') return Boolean(account?.isAdmin)
-  if (view === 'home' || view === 'config') return true
+  if (view === 'home' || view === 'config' || view === 'status') return true
   return Boolean(account?.qq?.authorized)
 }
 

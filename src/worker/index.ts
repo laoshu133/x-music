@@ -34,8 +34,13 @@ function maintain() {
 
 async function execute(job: JobRow) {
   switch (job.type) {
-    case 'qq.auth.refresh':
-      return sweepQQAuthorizations()
+    case 'qq.auth.refresh': {
+      const { expired, failed } = await sweepQQAuthorizations()
+      if (expired || failed) db.prepare(`UPDATE jobs SET status='warning',error=?,updated_at=CURRENT_TIMESTAMP
+        WHERE id=? AND status='running' AND attempts=?`).run(
+        `QQ 授权已过期 ${expired} 个，检查失败 ${failed} 个。请在首页重新授权。`, job.id, job.attempts)
+      return
+    }
     case 'history.report':
       return reportQQPlay(job.payload as { eventId: number }, job.userId!)
     case 'archive.track':

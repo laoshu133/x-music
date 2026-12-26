@@ -140,5 +140,6 @@ function parseCookieEpochSecondsValue(value: string | undefined): string | undef
   if (!value) return undefined
   const seconds = Number(value)
   if (!Number.isFinite(seconds) || seconds <= 0) return undefined
-  return new Date(seconds * 1000).toISOString()
+  const date = new Date(seconds * 1000)
+  return Number.isFinite(date.getTime()) ? date.toISOString() : undefined
 }

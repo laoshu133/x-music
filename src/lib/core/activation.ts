@@ -1,10 +1,11 @@
+import { connected } from './account-scope'
 import { db } from '@/lib/db'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { createJob } from '@/lib/jobs'
 import { QQAuthExpiredError } from '@/lib/qq/auth-state'
 
 export function activateMusicAccount(account: AccountRecord) {
-  if (account.status !== 'active' || account.qqAuthState !== 'active' || !account.qqCookie || !account.qqUin) {
+  if (!connected(account)) {
     throw new QQAuthExpiredError()
   }
   db.transaction(() => {

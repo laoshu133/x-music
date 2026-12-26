@@ -63,8 +63,12 @@ function handleRefreshFailure(
   options: { allowExpire: boolean },
 ): AccountRecord {
   const message = error instanceof Error ? error.message : String(error)
-  if (options.allowExpire && isQQAuthExpiredError(error)) {
-    throw markQQAccountAuthorizationExpired(account, error)
+  if (options.allowExpire) {
+    const current = getAccountByUserId(account.userId)
+    if (current?.qqCookie === account.qqCookie && isQQAuthExpiredError(error)) {
+      throw markQQAccountAuthorizationExpired(account, error)
+    }
+    throw new QQAuthExpiredError()
   }
 
   logServiceEvent('qq_auth_refresh_degraded', {
@@ -99,7 +103,7 @@ function shouldRecheckExpiredAccount(account: AccountRecord, options: { force?: 
   if (lastAttemptAt && Date.now() - lastAttemptAt < expiredRecheckIntervalMs) return false
   const accessTokenExpiresAt = parseQQAccessTokenExpiresAt(account.qqCookie)
   const expiresAtMs = accessTokenExpiresAt ? Date.parse(accessTokenExpiresAt) : NaN
-  if (Number.isFinite(expiresAtMs) && expiresAtMs > Date.now()) return true
+  if (Number.isFinite(expiresAtMs)) return true
 
   const checkedAtMs = account.qqAuthCheckedAt ? Date.parse(account.qqAuthCheckedAt) : NaN
   return !Number.isFinite(checkedAtMs) || Date.now() - checkedAtMs >= expiredRecheckIntervalMs
@@ -134,7 +138,7 @@ export function qqAuthExpiredResponse(error?: unknown): Response {
   return Response.json({
     error: '当前帐号需要完成 QQ 授权。',
     code: 'QQ_AUTH_REQUIRED',
-    actionable: '请在首页完成或刷新 QQ 授权后重试。',
+    actionable: '请在首页重新授权 QQ 音乐后重试。',
   }, { status: 428 })
 }
 

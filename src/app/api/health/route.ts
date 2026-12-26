@@ -8,6 +8,7 @@ import { jobTypes } from '@/lib/jobs/registry'
 import { publicJobError } from '@/lib/jobs/errors'
 import { getJobSummary } from '@/lib/jobs/status'
 import { getCurrentAccount } from '@/lib/session'
+import { parseQQAccessTokenExpiresAt } from '@/lib/qq/account'
 import type { AccountRecord } from '@/lib/db/accounts'
 
 export const runtime = 'nodejs'
@@ -71,6 +72,7 @@ const accountStatus = (account: AccountRecord | undefined) => {
     qqUin: account.qqUin || undefined,
     qqNickname: account.qqNickname,
     qqAuthState: account.qqAuthState,
+    accessTokenExpiresAt: parseQQAccessTokenExpiresAt(account.qqCookie),
     qqAuthCheckedAt: account.qqAuthCheckedAt,
     qqAuthError: account.qqAuthError,
     embyGatewayUsername: hasActiveQQ ? account.embyUsername : undefined,

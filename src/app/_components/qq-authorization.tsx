@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { ExternalLink, KeyRound, LogIn, RefreshCw, Smartphone } from 'lucide-react'
 import type { ApiState, AccountState, LoginQrState, LoginQrPhase } from './api'
+import { formatDateTime } from './format'
 import { Status } from './shared'
 
 export function QQAuthorizationView({
@@ -51,6 +52,11 @@ export function QQAuthorizationView({
   return (
     <section className="qq-auth-layout">
       <div className="qq-auth-content">
+        {account.data?.qq?.status === 'expired' && <div role="alert">
+          <h3>QQ 音乐授权已过期</h3>
+          <p className="qq-auth-intro">{account.data.qq.accessTokenExpiresAt && Date.parse(account.data.qq.accessTokenExpiresAt) <= Date.now()
+            ? formatDateTime(account.data.qq.accessTokenExpiresAt) + ' 到期。' : ''}重新授权后，播放器和已连接的客户端即可继续使用。</p>
+        </div>}
         <div className="qq-auth-tabs" role="tablist" aria-label="QQ 绑定方式">
           <button
             type="button"
@@ -90,7 +96,7 @@ export function QQAuthorizationView({
           </button>
         </div>
         <div className="qq-auth-body">
-          <p className="qq-auth-intro">{account.data?.qq?.status === 'expired' ? 'QQ 授权已过期。重新授权后即可继续在线听歌。' : '绑定 QQ 音乐，在线听歌，发现每日推荐。'}</p>
+          {account.data?.qq?.status !== 'expired' && <p className="qq-auth-intro">绑定 QQ 音乐，在线听歌，发现每日推荐。</p>}
           <div className="login-methods">
             {loginMethod === 'qr' ? (
               <section className="qq-auth-method" role="tabpanel">

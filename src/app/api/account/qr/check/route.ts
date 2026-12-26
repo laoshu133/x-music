@@ -19,7 +19,7 @@ export async function POST(request: Request) {
     bindQQAuthorization(account.userId, result.session.cookie)
     consumeQQAuthAttempt(account.userId, 'qr')
     const refreshed = await refreshAccountQQProfile(account.userId).catch(() => undefined)
-    return NextResponse.json({ ...result, account: summarizeAccount(refreshed ?? getAccountByUserId(account.userId)!) })
+    return NextResponse.json({ isOk: true, message: result.message, account: summarizeAccount(refreshed ?? getAccountByUserId(account.userId)!) })
   } catch (error) {
     if (error instanceof Error && error.message === 'QQ_ALREADY_BOUND') {
       return NextResponse.json({ error: '该 QQ 已绑定其他帐号', code: 'QQ_ALREADY_BOUND' }, { status: 409 })

@@ -659,3 +659,53 @@ test('qqMusicErrorResponse hides backend details for server errors', async () =>
     else process.env.X_MUSIC_REQUEST_LOGS = originalLogging
   }
 })
+
+test('expired timestamps block both protocols, account and health agree, only actual renewal reopens access', async () => {
+  const { dispatchPlayerRequest } = await import('@/lib/protocols/registry')
+  const { createLocalAccessToken } = await import('@/lib/core/tokens')
+  const { GET: health } = await import('@/app/api/health/route')
+  const { GET: summary } = await import('@/app/api/account/route')
+  const past = Math.floor(Date.now()/1000) - 86400
+  saveQQLoginCookie(modernCookie('123491') + '; psrf_access_token_expiresAt=' + past)
+  const account = getAccountByQQ('123491')!
+  const headers = { 'X-Emby-Token': createLocalAccessToken(account) }
+  const ping = async () => (await (await dispatchPlayerRequest(new Request('http://local/rest/ping.view?' +
+    new URLSearchParams({ u: account.username, p: account.embyPassword, f: 'json', c: 'test' })))).json())['subsonic-response']
+  const endpoint = () => dispatchPlayerRequest(new Request('http://local/System/Endpoint', { headers }))
+  let requests = 0
+  globalThis.fetch = async (_url, init) => {
+    requests++
+    assert.equal(JSON.parse(String(init?.body)).QQRefreshKey.param.forceRefreshToken, 1)
+    return Response.json({ code: 0, QQRefreshKey: { code: 1000, data: {
+      musicid: 0, access_token: 'rotated', needRefreshKeyIn: 0, keyExpiresIn: 0,
+    } } })
+  }
+  assert.equal((await (await summary()).json()).qq.authorized, false)
+  assert.equal((await (await health()).json()).account.qqAuthState, 'expired')
+  assert.equal((await endpoint()).status, 428)
+  assert.equal((await ping()).error.code, 50)
+  assert.equal(requests, 0)
+  await assert.rejects(refreshAccountQQAuthorization(account), /过期/)
+  assert.equal(requests, 1)
+  globalThis.fetch = async () => refreshResponse('still-old', { expired_at: past })
+  await assert.rejects(refreshAccountQQAuthorization(account), /过期/)
+  assert.equal(getAccountByQQ('123491')?.qqmusicKey, 'old-key')
+  globalThis.fetch = async () => { requests++; return refreshResponse('renewed') }
+  await Promise.all([refreshAccountQQAuthorization(account), refreshAccountQQAuthorization(account)])
+  assert.equal(requests, 2)
+  assert.equal((await (await summary()).json()).qq.authorized, true)
+  assert.equal((await (await health()).json()).account.qqAuthState, 'active')
+  assert.equal((await endpoint()).status, 200)
+  assert.equal((await ping()).status, 'ok')
+})
+
+test('old renewal cannot overwrite a new QR login on the same account', async () => {
+  saveQQLoginCookie(modernCookie('123492'))
+  const account = getAccountByQQ('123492')!
+  globalThis.fetch = async () => {
+    saveQQLoginCookie(modernCookie('123492', 'rebound'))
+    return refreshResponse('outdated')
+  }
+  await assert.rejects(refreshAccountQQAuthorization(account), /changed during refresh/)
+  assert.equal(getAccountByQQ('123492')?.qqmusicKey, 'rebound')
+})

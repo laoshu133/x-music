@@ -64,6 +64,7 @@ export interface HealthStatus {
     qqUin?: string
     qqNickname?: string
     qqAuthState: 'active' | 'expired' | 'missing'
+    accessTokenExpiresAt?: string
     qqAuthCheckedAt?: string
     qqAuthError?: string
     embyGatewayUsername?: string

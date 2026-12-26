@@ -18,7 +18,7 @@ export async function sweepQQAuthorizations(): Promise<QQAuthorizationSweepResul
   }
 
   for (const account of listAccounts()) {
-    if (account.qqAuthState === 'missing') continue
+    if (account.status !== 'active' || account.qqAuthState === 'missing') continue
     result.checked += 1
     try {
       await requireActiveQQAccount(account)

@@ -1,7 +1,7 @@
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeOptionalDbDateTime } from '@/lib/db/time'
 import { buildQQLoginState, parseQQAccessTokenExpiresAt, parseQQMusickeyCreatedAt, type QQLoginState } from '@/lib/qq/account'
-import { accountScope } from '@/lib/core/account-scope'
+import { accountScope, qqAuthorizationState } from '@/lib/core/account-scope'
 import { getQQUserProfile } from '@/lib/qq/user'
 import { decryptSecret, encryptSecret } from '@/lib/security'
 import { getUserById, markUserActive, markUserLogin, type UserRole, type UserStatus } from '@/lib/db/users'
@@ -382,6 +382,8 @@ function summarizeAccountQQ(account: AccountRecord) {
 }
 
 function rowToAccount(row: AccountRow): AccountRecord {
+  const qqCookie = row.encrypted_cookie ? decryptSecret(row.encrypted_cookie) : ''
+  const qqAuthState = qqAuthorizationState(row.qq_uin ?? '', qqCookie, row.auth_state)
   return {
     userId: row.user_id,
     username: row.username,
@@ -390,12 +392,12 @@ function rowToAccount(row: AccountRow): AccountRecord {
     displayName: row.display_name ?? undefined,
     qqUin: row.qq_uin ?? '',
     qqNickname: row.qq_nickname ?? undefined,
-    qqCookie: row.encrypted_cookie ? decryptSecret(row.encrypted_cookie) : '',
+    qqCookie,
     encryptedUin: row.encrypted_uin ?? undefined,
     qqmusicKey: row.qqmusic_key ?? undefined,
-    qqAuthState: row.qq_uin ? (row.auth_state === 'expired' ? 'expired' : 'active') : 'missing',
+    qqAuthState,
     qqAuthCheckedAt: normalizeOptionalDbDateTime(row.auth_checked_at),
-    qqAuthError: row.auth_error ?? undefined,
+    qqAuthError: qqAuthState === 'expired' ? 'QQ 音乐授权已过期，请重新授权。' : undefined,
     embyUsername: row.username,
     embyPassword: decryptSecret(row.player_password_encrypted),
     webdavDsn: row.source_webdav_dsn ?? undefined,

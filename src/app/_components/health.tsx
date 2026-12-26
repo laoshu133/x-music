@@ -6,14 +6,18 @@ import { MetricCard } from './shared'
 export function HealthPanel({
   health,
   isAdmin,
+  onAuthorize,
   onOpenConfig,
   onOpenJobs,
 }: {
   health: HealthStatus
   isAdmin: boolean
+  onAuthorize: () => void
   onOpenConfig: () => void
   onOpenJobs: () => void
 }) {
+  const expired = health.account.qqAuthState === 'expired'
+  const needsAuth = health.account.qqAuthState !== 'active'
   const cacheEntries = Object.entries(health.resourceCache.byType)
   const recentFailed = health.jobs.recentFailed
   const hasJobPressure = recentFailed > 0
@@ -22,13 +26,14 @@ export function HealthPanel({
   const pipelineTone = hasJobPressure ? 'bad' : hasQueuedJobs ? 'warn' : 'ok'
   return (
     <div className="ops-layout">
-      <section className={health.ok ? 'status-banner ok' : 'status-banner attention'}>
+      <section className={health.ok && !needsAuth ? 'status-banner ok' : 'status-banner attention'}>
         <div>
-          <h3>{health.ok ? '运行正常' : '需要处理'}</h3>
+          <h3>{expired ? 'QQ 音乐授权已过期' : needsAuth ? '请绑定 QQ 音乐' : health.ok ? '运行正常' : '需要处理'}</h3>
           <p>更新于 {formatDateTime(health.checkedAt)}</p>
         </div>
         <div className="toolbar">
-          {!health.account.webdavConfigured || health.account.qqAuthState !== 'active'
+          {needsAuth && <button className="primary-button compact-button" onClick={onAuthorize}>{expired ? '重新授权' : '绑定 QQ 音乐'}</button>}
+          {!health.account.webdavConfigured
             ? <button className="secondary-button compact-button" onClick={onOpenConfig}><Settings size={15} />配置</button>
             : null}
           {isAdmin && hasJobPressure ? <button className="secondary-button compact-button" onClick={onOpenJobs}><Workflow size={15} />任务</button> : null}
@@ -36,7 +41,7 @@ export function HealthPanel({
       </section>
 
       <section className="metric-grid">
-        <MetricCard icon={UserRound} label="QQ 授权" value={qqAuthLabel(health.account.qqAuthState)} detail={accountLabel} tone={health.account.qqAuthState === 'active' ? 'ok' : 'bad'} />
+        <MetricCard icon={UserRound} label="QQ 授权" value={qqAuthLabel(health.account.qqAuthState)} detail={health.account.accessTokenExpiresAt ? formatDateTime(health.account.accessTokenExpiresAt) + ' 到期' : accountLabel} tone={health.account.qqAuthState === 'active' ? 'ok' : 'bad'} />
         <MetricCard icon={KeyRound} label="音源" value={health.config.missing.length ? '未配置' : '可用'} detail={health.config.missing.length ? '请检查设置' : undefined} tone={health.config.missing.length ? 'bad' : 'ok'} />
         <MetricCard icon={MonitorPlay} label="WebDAV 存储" value={health.account.webdavConfigured ? '已配置' : '未配置'} detail={health.account.webdavConfigured ? '歌曲、歌词和封面' : '未开启自动转存'} tone="ok" />
         <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${health.jobs.queued} 等待 · 24 小时内 ${recentFailed} 失败`} tone={pipelineTone} />
@@ -148,7 +153,7 @@ function JobMetricRow({
 function qqAuthLabel(status: HealthStatus['account']['qqAuthState']): string {
   if (status === 'active') return '有效'
   if (status === 'expired') return '已过期'
-  return '未登录'
+  return '未绑定'
 }
 
 function pipelineLabel(tone: 'ok' | 'warn' | 'bad'): string {

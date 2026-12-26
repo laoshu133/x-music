@@ -90,7 +90,7 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
         deviceName: `DESKTOP-${crypto.randomBytes(6).toString('hex').toUpperCase()}`,
         deviceType: 'Windows',
         expired_in: expiredIn,
-        forceRefreshToken: 0,
+        forceRefreshToken: accessTokenExpiresAt && expiredIn <= 86400 ? 1 : 0,
         musicid: Number(login.uin),
         musickey,
         onlyNeedAccessToken: 0,
@@ -119,6 +119,7 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
   }
 
   const data = await qqPost<RefreshMusickeyResponse>('https://u.y.qq.com/cgi-bin/musicu.fcg', payload, {
+    signal: AbortSignal.timeout(10000),
     headers: {
       accept: '*/*',
       cookie: login.cookie,
@@ -148,7 +149,7 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
       || nextRefreshToken
       || refreshData?.refresh_key,
     )
-  if (data.code !== 0 || (data.QQRefreshKey?.code !== 0 && !noRefreshNeeded) || (!nextMusickey && !noRefreshNeeded)) {
+  if (!accountMatches || data.code !== 0 || (data.QQRefreshKey?.code !== 0 && !noRefreshNeeded) || (!nextMusickey && !noRefreshNeeded)) {
     throw new QQMusicError('QQ Music key refresh failed', 401, {
       code: upstreamCode,
       actionable: 'QQ 音乐没有返回新的 musickey，请重新完成 QQ 授权登录。',
@@ -179,7 +180,7 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
     cookie,
     musickey: nextMusickey,
     keyRefreshed: Boolean(nextMusickey && nextMusickey !== musickey),
-    tokenRefreshed: Boolean(nextAccessToken || nextRefreshToken),
+    tokenRefreshed: Boolean((nextAccessToken && nextAccessToken !== accessToken) || (nextRefreshToken && nextRefreshToken !== refreshToken)),
     changed: Boolean(
       (nextMusickey && nextMusickey !== musickey)
       || (nextAccessToken && nextAccessToken !== accessToken)
@@ -199,7 +200,8 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
 
 function normalizeAccessTokenExpiry(value: number | undefined, nowSeconds: number): number | undefined {
   if (!value || !Number.isFinite(value) || value <= 0) return undefined
-  return value > nowSeconds ? Math.trunc(value) : nowSeconds + Math.trunc(value)
+  // QQ may return a TTL or an absolute Unix timestamp, including one already in the past.
+  return value >= 1_000_000_000 ? Math.trunc(value) : nowSeconds + Math.trunc(value)
 }
 
 function parseLoginType(value: string | undefined) {
