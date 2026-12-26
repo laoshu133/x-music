@@ -43,9 +43,9 @@ export interface Qmc2Decryptor {
   decrypt(buffer: Uint8Array, offset: number): void
 }
 
-const packageMetadataUrl = 'https://git.um-react.app/api/packages/um/npm/%40unlock-music%2Fcrypto'
+export const packageMetadataUrl = 'https://git.um-react.app/api/packages/um/npm/%40unlock-music%2Fcrypto'
 const loaderRelativePath = path.join('package', 'dist', 'loader-inline.js')
-const packageRoot = () => path.join(appConfig.toolsDir, 'um-crypto')
+export const packageRoot = () => path.join(appConfig.toolsDir, 'um-crypto')
 let loadedModule: Promise<UmCryptoModule> | undefined
 
 type Progress = (step: string) => void

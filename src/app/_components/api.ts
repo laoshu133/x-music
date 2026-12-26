@@ -161,7 +161,7 @@ export interface JobItem {
   status: string
   attempts: number
   error: string | null
-  payload: unknown
+  nextRunAt: string | null
   createdAt: string
   updatedAt: string
 }

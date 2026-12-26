@@ -166,10 +166,15 @@ export async function serializeWrite<T>(account: AccountRecord, fn: () => Promis
 export async function preloadMusicResources(account: AccountRecord) {
   if (!connected(account)) return
   const [favorites, playlists] = await Promise.all([import('./favorites'), import('./playlist-source')])
-  await Promise.allSettled([
+  const results = await Promise.allSettled([
     favorites.readFavorites(account, 'background'),
     playlists.remotePlaylist(account, 'daily', 'background'),
     playlists.remotePlaylist(account, 'guess', 'background'),
     playlists.userLists(account, 'background'),
   ])
+  const labels = ['收藏', '每日推荐', '猜你喜欢', '歌单']
+  return {
+    loaded: labels.filter((_, i) => results[i].status === 'fulfilled'),
+    failed: labels.filter((_, i) => results[i].status === 'rejected'),
+  }
 }

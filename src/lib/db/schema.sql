@@ -47,16 +47,15 @@ CREATE TABLE IF NOT EXISTS qq_authorizations (
 
 CREATE TABLE IF NOT EXISTS qq_renewals (
   user_id TEXT PRIMARY KEY REFERENCES qq_authorizations(user_id) ON DELETE CASCADE,
-  due_at INTEGER,
   failed INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_qq_renewals_due ON qq_renewals(due_at);
-INSERT OR IGNORE INTO qq_renewals(user_id, due_at) SELECT user_id, 0 FROM qq_authorizations;
+DROP INDEX IF EXISTS idx_qq_renewals_due;
+INSERT OR IGNORE INTO qq_renewals(user_id) SELECT user_id FROM qq_authorizations;
 CREATE TRIGGER IF NOT EXISTS qq_renewal_added AFTER INSERT ON qq_authorizations BEGIN
-  INSERT INTO qq_renewals(user_id,due_at) VALUES (NEW.user_id,0);
+  INSERT INTO qq_renewals(user_id) VALUES (NEW.user_id);
 END;
 CREATE TRIGGER IF NOT EXISTS qq_renewal_changed AFTER UPDATE OF encrypted_cookie,auth_state ON qq_authorizations BEGIN
-  UPDATE qq_renewals SET due_at=0,failed=0 WHERE user_id=NEW.user_id;
+  UPDATE qq_renewals SET failed=0 WHERE user_id=NEW.user_id;
 END;
 
 CREATE TABLE IF NOT EXISTS qq_auth_attempts (
@@ -121,6 +120,11 @@ CREATE TABLE IF NOT EXISTS jobs (
   created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CHECK ((scope = 'global' AND user_id IS NULL) OR (scope = 'user' AND user_id IS NOT NULL))
+);
+
+CREATE TABLE IF NOT EXISTS job_reports (
+  job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
+  result_json TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_status_type ON jobs(status, type);

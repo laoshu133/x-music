@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import type { describeJob } from '@/lib/core/job-report'
+import { useState, useEffect } from 'react'
 import { Activity, AlertTriangle, CheckCircle2, RefreshCw } from 'lucide-react'
 import { fetchJson, type JobsResult, type JobItem } from './api'
 import { jobRegistry, type JobType } from '@/lib/jobs/registry'
@@ -56,6 +57,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
     <button key={action} className="secondary-button compact-button" disabled={!ids.length || busy}
       onClick={() => submit(action, ids)}>{actions[action]}</button>)
   const job = detail[0]
+  const [expanded, setExpanded] = useState<number[]>([])
   return (
     <div className="jobs-layout">
       <section className="metric-grid">
@@ -86,7 +88,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
             <div className="job-line" key={first.id}>
               {actionable(first) && <input type="checkbox" aria-label={`选择任务 ${first.id} 等 ${ids.length} 条记录`} checked={checked} disabled={busy}
                 onChange={() => setSelected(checked ? selected.filter(id => !ids.includes(id)) : [...selected, ...ids])} />}
-              <button className="job-row" onClick={() => setDetail(group)}>
+              <button className="job-row" onClick={() => { setExpanded(group.length === 1 ? ids : []); setDetail(group) }}>
                 <span>#{first.id}</span>
                 <span>{jobTypeLabel(first.type)} {group.length > 1 && `× ${group.length}`}
                   {!first.error && <small>{jobRegistry[first.type as JobType]?.group ?? '历史记录'}</small>}
@@ -115,10 +117,13 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
             {job.error && <p className={job.status === 'failed' ? 'status error' : 'status'}>{job.error}</p>}
             {error && <p role="alert">{error}</p>}
             {detail.map(item => (
-              <details key={item.id} className="job-payload" open={detail.length === 1}>
-                <summary>#{item.id} · {formatDateTime(item.updatedAt)} · 尝试 {item.attempts} 次</summary>
-                <p>创建于 {formatDateTime(item.createdAt)}</p>
-                <pre>{JSON.stringify(item.payload, null, 2)}</pre>
+              <details key={item.id} className="job-payload" open={expanded.includes(item.id)}
+                onToggle={e => {
+                  const open = e.currentTarget.open
+                  setExpanded(ids => open ? [...new Set([...ids, item.id])] : ids.filter(id => id !== item.id))
+                }}>
+                <summary>#{item.id} · {formatDateTime(item.updatedAt)}{item.attempts > 0 && ' · 尝试 ' + item.attempts + ' 次'}</summary>
+                {expanded.includes(item.id) && <ExecutionReport id={item.id} update={setDetail} />}
                 {actionable(item) && <div className="toolbar job-tools">{controls([item.id])}</div>}
               </details>
             ))}
@@ -127,4 +132,47 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
       )}
     </div>
   )
+}
+
+type Report = ReturnType<typeof describeJob>
+
+function ExecutionReport({ id, update }: { id: number; update: React.Dispatch<React.SetStateAction<JobItem[]>> }) {
+  const [data, setData] = useState<{item: JobItem; report: Report}>()
+  const [error, setError] = useState('')
+  const [refresh, setRefresh] = useState(0)
+  useEffect(() => {
+    let active = true
+    setError('')
+    fetchJson<{item: JobItem; report: Report}>('/api/jobs?id=' + id).then(result => {
+      if (!active) return
+      setData(result)
+      update(items => items.map(item => item.id === id ? result.item : item))
+    }).catch(() => { if (active) setError('无法读取执行记录') })
+    return () => { active = false }
+  }, [id, refresh, update])
+  const reload = <button className="secondary-button compact-button" onClick={() => setRefresh(n => n + 1)}>刷新详情</button>
+  if (error) return <p role="alert">{error} {reload}</p>
+  if (!data) return <p>正在读取执行记录…</p>
+  const { item, report } = data
+  const accounts = report.accounts
+  const rows = accounts ?? report.current
+  return <div className="job-report">
+    <p>{report.description}</p>
+    <dl>
+      {Object.entries(report.fields).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}
+      {report.playedAt && <div><dt>播放时间</dt><dd>{formatDateTime(report.playedAt)}</dd></div>}
+      <div><dt>创建时间</dt><dd>{formatDateTime(item.createdAt)}</dd></div>
+      {item.nextRunAt && <div><dt>{report.waiting ? '下一账号' : '下次执行'}</dt><dd>{formatDateTime(item.nextRunAt)}</dd></div>}
+    </dl>
+    {report.historical && <p>此任务未保存执行明细。</p>}
+    {accounts && <strong>执行时记录 · 已检查 {accounts.filter(a => a.result).length} / {accounts.length} 个账号</strong>}
+    {report.current && <strong>当前待处理账号 · 仅供排查，非执行时记录</strong>}
+    {report.current?.length === 0 && <p>目前没有过期或续期失败的账号。</p>}
+    {rows?.map((row, i) => <div className="job-account" key={i}>
+      <b>{row.username}</b>
+      <span className={['已过期', '续期未完成', '需手动授权'].includes(row.result ?? '') ? 'attention' : ''}>{row.result ?? '等待检查'}</span>
+      {'checkedAt' in row && row.checkedAt && <small>{formatDateTime(row.checkedAt)}</small>}
+    </div>)}
+    {['queued', 'running'].includes(item.status) && reload}
+  </div>
 }

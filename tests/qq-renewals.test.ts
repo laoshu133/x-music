@@ -4,9 +4,12 @@ import { createQQAuthAttempt, consumeQQAuthAttempt } from '@/lib/db/qq-auth-atte
 import { db } from '@/lib/db'
 import { createUser } from '@/lib/db/users'
 import { bindQQAuthorization, getAccountByUserId, summarizeAccount } from '@/lib/db/accounts'
-import { dueRenewals, refreshAccountQQAuthorization } from '@/lib/core/qq-authorization'
-import { sweepQQAuthorizations } from '@/lib/core/authorization-sweep'
-import { nextRenewalAt, renewalWarning } from '@/lib/core/renewal'
+import { refreshAccountQQAuthorization } from '@/lib/core/qq-authorization'
+import { processJob } from '@/worker/index'
+import { getJob, createJob } from '@/lib/jobs'
+import { describeJob, readReport } from '@/lib/core/job-report'
+import { scheduleAuthorizationSweep } from '@/lib/core/authorization-sweep'
+import { renewalWarning } from '@/lib/core/renewal'
 
 const hour = 3600000
 const day = 24 * hour
@@ -15,12 +18,8 @@ function cookie(id: string, deadline: number, refresh = true) {
     (refresh ? '; psrf_qqaccess_token=a; psrf_qqrefresh_token=b; psrf_qqopenid=c' : '')
 }
 
-test('renewal clock advances at each deadline boundary and warnings never block valid credentials', () => {
+test('renewal warnings never block valid credentials', () => {
   const now = 1800000000000
-  for (const [left, delay] of [[40*day, day], [7*day+hour, hour], [7*day, 6*hour],
-    [day+hour, hour], [day, 2*hour], [hour, hour], [0, 6*hour]]) {
-    assert.equal(nextRenewalAt(now + left, now), now + delay)
-  }
   assert.equal(renewalWarning(cookie('1', now+7*day+1000), true, now), undefined)
   assert.equal(renewalWarning(cookie('1', now+7*day), true, now), 'pending')
   assert.equal(renewalWarning(cookie('1', now+7*day), false, now), undefined)
@@ -28,7 +27,7 @@ test('renewal clock advances at each deadline boundary and warnings never block 
   assert.equal(renewalWarning(cookie('1', now), true, now), undefined)
 })
 
-test('only due accounts reach QQ, schedules survive reads and failed renewal clears on recovery or rebind', async t => {
+test('daily sweep persists pauses, isolates accounts and records failures independently of later recovery', async t => {
   const now = Date.now()
   const make = async (uin: string, days: number, refresh = true) => {
     const { user } = await createUser({ username: 'refresh' + uin, password: crypto.randomUUID() })
@@ -39,7 +38,17 @@ test('only due accounts reach QQ, schedules survive reads and failed renewal cle
   const c = await make('77003', 2, false)
   const read = (id: string) => summarizeAccount(getAccountByUserId(id)!).qq
   assert.equal(read(c.userId).renewalWarning, 'manual')
-  assert.deepEqual(dueRenewals(), [a.userId])
+  const d = await make('77005', 3)
+  const e = await make('77006', 3)
+  const f = await make('77007', -2, false)
+  await make('77009', 30)
+  createQQAuthAttempt({userId: d.userId, method: 'qr', verifier: 'qr-test', payload: {}})
+  const legacy = createJob({type: 'qq.auth.refresh', payload: {}})
+  db.prepare("UPDATE jobs SET status='warning',created_at=datetime('now','-25 hours') WHERE id=?").run(legacy.id)
+  assert.equal(describeJob(getJob(legacy.id)!).current?.[0].username, f.username)
+  const job = scheduleAuthorizationSweep()!
+  assert.ok(job)
+  assert.equal(scheduleAuthorizationSweep(), undefined)
   let calls = 0
   t.mock.method(globalThis, 'fetch', async () => {
     calls++
@@ -48,26 +57,71 @@ test('only due accounts reach QQ, schedules survive reads and failed renewal cle
       ? { code: 1000, data: { needRefreshKeyIn: 0 } }
       : { code: 0, data: { musickey: 'updated', expired_at: 90*86400 } }})
   })
-  assert.equal((await sweepQQAuthorizations()).failed, 1)
+  const run = () => processJob('qq.auth.refresh')
+  assert.equal(await run(), true)
+  const paused = getJob(job.id)!
+  assert.equal(paused.status, 'queued')
+  assert.equal(paused.attempts, 0)
+  const delay = Date.parse(paused.nextRunAt!) - Date.parse(paused.updatedAt)
+  assert.ok(delay >= 60000 && delay <= 600000)
+  assert.equal(await run(), false)
+  assert.equal(calls, 1)
   assert.equal(read(a.userId).renewalWarning, 'pending')
   assert.equal(read(a.userId).authorized, true)
-  assert.equal(read(b.userId).renewalWarning, undefined)
-  assert.equal((await sweepQQAuthorizations()).checked, 0)
-  assert.equal(calls, 1)
-  await refreshAccountQQAuthorization(a)
-  assert.equal(read(a.userId).renewalWarning, 'pending')
+  bindQQAuthorization(e.userId, cookie('77008', now+day))
+  db.prepare("UPDATE jobs SET next_run_at=CURRENT_TIMESTAMP WHERE id=?").run(job.id)
+  assert.equal(await run(), true)
+  assert.equal(calls, 2)
+  assert.equal(describeJob(getJob(job.id)!).waiting, true)
+  assert.equal(await run(), false)
+  db.prepare("UPDATE jobs SET next_run_at=CURRENT_TIMESTAMP WHERE id=?").run(job.id)
+  assert.equal(await run(), true)
+  assert.equal(calls, 3)
+  assert.equal(getJob(job.id)!.attempts, 1)
+  assert.equal(getJob(job.id)!.status, 'warning')
+  const report = describeJob(getJob(job.id)!)
+  assert.doesNotMatch(JSON.stringify(report), /userId|scope|psrf|qm_keyst/)
+  const result = (username: string) => report.accounts?.find(a => a.username === username)?.result
+  assert.equal(result(a.username), '续期未完成')
+  assert.equal(result(b.username), '无需更新')
+  assert.equal(result(c.username), '需手动授权')
+  assert.match(result(d.username)!, /正在授权/)
+  assert.match(result(e.username)!, /变更/)
+  assert.equal(result(f.username), '已过期')
+  consumeQQAuthAttempt(d.userId, 'qr')
   await refreshAccountQQAuthorization(getAccountByUserId(a.userId)!)
   assert.equal(read(a.userId).renewalWarning, undefined)
-  assert.equal(calls, 3)
-  assert.deepEqual(dueRenewals(), [])
-  bindQQAuthorization(a.userId, cookie('77001', now+hour))
-  assert.deepEqual(dueRenewals(), [a.userId])
+  assert.equal(describeJob(getJob(job.id)!).accounts?.find(row => row.username === a.username)?.result, '续期未完成')
   db.prepare('UPDATE qq_renewals SET failed=1 WHERE user_id=?').run(a.userId)
   bindQQAuthorization(a.userId, cookie('77004', now+2*day))
   assert.equal(read(a.userId).renewalWarning, undefined)
-  assert.equal(read(a.userId).uin, '77004')
-  createQQAuthAttempt({userId: a.userId, method: 'qr', verifier: 'qr-test', payload: {}})
-  assert.deepEqual(dueRenewals(), [])
-  consumeQQAuthAttempt(a.userId, 'qr')
-  assert.deepEqual(dueRenewals(), [a.userId])
+  db.prepare('DELETE FROM jobs WHERE id=?').run(job.id)
+  assert.equal(readReport(job.id), undefined)
+  assert.equal(scheduleAuthorizationSweep(), undefined)
+  db.prepare("UPDATE app_meta SET value=? WHERE key='qq.sweep.last'").run(String(now - day))
+  assert.ok(scheduleAuthorizationSweep())
+})
+
+test('storage details show actual counts and never echo arbitrary payload', async () => {
+  const job = createJob({type: 'storage.cleanup', payload: {token: 'SECRET'}})
+  await processJob('storage.cleanup')
+  const report = describeJob(getJob(job.id)!)
+  assert.equal(report.fields['播放会话'], 0)
+  assert.equal(report.fields['曲库快照'], 0)
+  assert.doesNotMatch(JSON.stringify(report), /SECRET/)
+})
+
+test('job details isolate history events and redact signed links in archive metadata', async () => {
+  const a = (await createUser({username:'eventowner', password:crypto.randomUUID()})).user.id
+  const b = (await createUser({username:'otheruser', password:crypto.randomUUID()})).user.id
+  const track = db.prepare("INSERT INTO tracks(source,songmid,name,singer) VALUES ('tx','demo','Tune','Artist')").run()
+  const event = db.prepare("INSERT INTO play_events(user_id,track_id,quality) VALUES (?,?,'320k')").run(a, track.lastInsertRowid)
+  const payload = {eventId: Number(event.lastInsertRowid)}
+  const own = createJob({type:'history.report', userId:a, payload})
+  const other = createJob({type:'history.report', userId:b, payload})
+  assert.equal(describeJob(own).fields['歌曲'], 'Tune · Artist')
+  assert.equal(describeJob(other).fields['歌曲'], undefined)
+  const archive = createJob({type:'archive.track', userId:a,
+    payload:{target:'private', musicInfo:{name:'Tune', singer:'https://example.invalid/?token=SECRET'}}})
+  assert.doesNotMatch(JSON.stringify(describeJob(archive)), /private|SECRET/)
 })

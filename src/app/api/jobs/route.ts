@@ -1,3 +1,4 @@
+import { describeJob } from '@/lib/core/job-report'
 import { createHash } from 'node:crypto'
 import { applyJobAction, parseJobAction } from '@/lib/jobs/actions'
 import { publicJobError } from '@/lib/jobs/errors'
@@ -30,7 +31,7 @@ export async function GET(request: Request): Promise<Response> {
     }
     const job = getJobDetail(jobId)
     if (!job) return Response.json({ error: 'Job not found' }, { status: 404 })
-    return Response.json({ item: serializeJob(job) })
+    return Response.json({ item: serializeJob(job), report: describeJob(job) }, { headers: { 'Cache-Control': 'private, no-store' } })
   }
 
   return Response.json({
@@ -70,9 +71,8 @@ export async function DELETE(request: Request): Promise<Response> {
 
 function serializeJob(job: JobRow) {
   const payload = (job.payload ?? {}) as Record<string, unknown>
-  const song = payload.musicInfo as Record<string, unknown> | undefined
   const error = job.error ? publicJobError(job.error) : null
-  const subject = payload.eventId ?? payload.songmid
+  const subject = job.type === 'qq.auth.refresh' ? job.id : payload.eventId ?? payload.songmid
   const group = createHash('sha256').update(JSON.stringify([
     job.type, job.userId, job.status, payload.source, subject, error,
   ])).digest('hex')
@@ -84,11 +84,6 @@ function serializeJob(job: JobRow) {
     group,
     error,
     nextRunAt: job.nextRunAt,
-    payload: {
-      name: song?.name ?? payload.title, singer: song?.singer ?? payload.artist,
-      quality: payload.quality ?? payload.preferredQuality, reason: payload.reason,
-      source: payload.source, songmid: payload.songmid,
-    },
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
   }

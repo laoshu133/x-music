@@ -1,4 +1,4 @@
-import { canRenew, expiryMs, nextRenewalAt, warningWindow } from './renewal'
+import { expiryMs, warningWindow } from './renewal'
 import { db } from '@/lib/db'
 import { qqAuthorizationState } from '@/lib/core/account-scope'
 import {
@@ -79,32 +79,7 @@ async function renew(
 }
 
 function saveRenewal(account: AccountRecord, failed: boolean) {
-  const due = canRenew(account.qqCookie) ? nextRenewalAt(expiryMs(account.qqCookie), Date.now(), failed) : null
-  db.prepare('UPDATE qq_renewals SET due_at=?,failed=? WHERE user_id=?').run(due, Number(failed), account.userId)
-}
-
-// A new binding starts with due_at=0. Plan it locally without contacting QQ.
-export function dueRenewals(now = Date.now()) {
-  const rows = db.prepare(`SELECT r.user_id,r.due_at FROM qq_renewals r JOIN users u ON u.id=r.user_id
-    WHERE r.due_at<=? AND u.status='active'
-    AND NOT EXISTS (SELECT 1 FROM qq_auth_attempts a WHERE a.user_id=r.user_id
-      AND julianday(a.expires_at)>julianday('now'))
-    ORDER BY r.due_at`).all(now) as { user_id: string; due_at: number }[]
-  const due: string[] = []
-  for (const row of rows) {
-    if (row.due_at !== 0) { due.push(row.user_id); continue }
-    db.transaction(() => {
-      const account = getAccountByUserId(row.user_id)
-      if (!account) return
-      const deadline = expiryMs(account.qqCookie)
-      const checked = Date.parse(account.qqAuthCheckedAt ?? '') || now
-      const next = !canRenew(account.qqCookie) ? null :
-        account.qqAuthState === 'expired' || deadline - now <= warningWindow ? now : nextRenewalAt(deadline, checked)
-      const changed = db.prepare('UPDATE qq_renewals SET due_at=? WHERE user_id=? AND due_at=0').run(next, row.user_id)
-      if (changed.changes && next !== null && next <= now) due.push(row.user_id)
-    }).immediate()
-  }
-  return due
+  db.prepare('UPDATE qq_renewals SET failed=? WHERE user_id=?').run(Number(failed), account.userId)
 }
 
 export async function refreshAccountQQAuthorizationIfNeeded(

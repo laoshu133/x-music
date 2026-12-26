@@ -1,11 +1,11 @@
 import { fileURLToPath } from 'node:url'
 import { db } from '@/lib/db'
 import { getAccountByUserId } from '@/lib/db/accounts'
-import { claimNextJob, clearStaleRunningJobs, completeJob, createJob, failExhaustedQueuedJobs,
-  requeueJob, serializeJobError, skipJob, type JobRow, type JobType } from '@/lib/jobs'
+import { claimNextJob, clearStaleRunningJobs, createJob, failExhaustedQueuedJobs,
+  requeueJob, serializeJobError, type JobRow, type JobType } from '@/lib/jobs'
 import { jobRegistry, jobTypes } from '@/lib/jobs/registry'
-import { dueRenewals } from '@/lib/core/qq-authorization'
-import { sweepQQAuthorizations } from '@/lib/core/authorization-sweep'
+import { readReport, commitReport, type JobReport } from '@/lib/core/job-report'
+import { scheduleAuthorizationSweep, sweepQQAuthorizations } from '@/lib/core/authorization-sweep'
 import { cleanupResourceCache } from '@/lib/cache/resources'
 import { cleanExpiredMusicUrlCandidates } from '@/lib/music-url/candidates'
 import { cleanupArchiveTemp } from '@/lib/core/storage'
@@ -27,43 +27,48 @@ function schedule(type: JobType, interval: number) {
 function maintain() {
   clearStaleRunningJobs({ olderThanSeconds, maxAttempts })
   failExhaustedQueuedJobs(maxAttempts)
-  if (dueRenewals().length) createJob({ type: 'qq.auth.refresh', payload: {}, dedupeKey: 'scheduled' })
+  scheduleAuthorizationSweep()
   schedule('storage.cleanup', Number(process.env.WORKER_CLEANUP_INTERVAL_MS ?? 86400000))
 }
 
-async function execute(job: JobRow) {
+async function execute(job: JobRow): Promise<JobReport> {
   switch (job.type) {
-    case 'qq.auth.refresh': {
-      const { expired, failed } = await sweepQQAuthorizations()
-      if (expired || failed) db.prepare(`UPDATE jobs SET status='warning',error=?,updated_at=CURRENT_TIMESTAMP
-        WHERE id=? AND status='running' AND attempts=?`).run(
-        `QQ 授权已过期 ${expired} 个，续期未完成 ${failed} 个。请在首页重新授权。`, job.id, job.attempts)
-      return
-    }
+    case 'qq.auth.refresh':
+      return sweepQQAuthorizations(readReport(job.id)?.accounts)
     case 'history.report':
-      return reportQQPlay(job.payload as { eventId: number }, job.userId!)
+      return { fields: { '同步结果': await reportQQPlay(job.payload as { eventId: number }, job.userId!) } }
     case 'archive.track':
       if (!job.userId || job.userId !== (job.payload as { userId: string }).userId) throw new Error('Archive account mismatch')
-      return archiveTrack(job.payload as Parameters<typeof archiveTrack>[0])
+      return { fields: { '转存结果': await archiveTrack(job.payload as Parameters<typeof archiveTrack>[0]) } }
     case 'library.refresh': {
       const account = getAccountByUserId(job.userId!)
       if (account?.status !== 'active' || account.qqAuthState !== 'active' ||
           account.qqUin !== (job.payload as {binding:string}).binding) {
-        skipJob(job.id, '帐号授权已变更')
-        return
+        return { skip: '账号授权已变更' }
       }
-      const [warning] = await Promise.all([activatePlayHistory(account), preloadMusicResources(account)])
-      if (warning) db.prepare(`UPDATE jobs SET status='warning',error=?,updated_at=CURRENT_TIMESTAMP
-        WHERE id=? AND status='running' AND attempts=?`).run(warning, job.id, job.attempts)
-      return
+      const [history, resources] = await Promise.all([activatePlayHistory(account), preloadMusicResources(account)])
+      const counts = history.result
+      const failed = resources?.failed.join('、')
+      return {
+        fields: {
+          '最近播放': counts ? `新增 ${counts.pulled} 条，重复 ${counts.skipped - counts.invalid} 条，无效 ${counts.invalid} 条` : '拉取失败，保留本地历史',
+          '已预载': resources?.loaded.join('、') || '无',
+          '预载失败': failed || '无',
+        },
+        warning: [history.warning, failed && failed + '预载失败'].filter(Boolean).join('。'),
+      }
     }
-    case 'storage.cleanup':
-      await cleanupResourceCache()
-      cleanExpiredMusicUrlCandidates()
-      await cleanupArchiveTemp()
-      db.prepare('DELETE FROM playback_sessions WHERE updated_ms<?').run(Date.now() - 86400000)
-      db.prepare('DELETE FROM music_snapshots WHERE updated_at<?').run(Date.now() - 30 * 86400000)
-      return
+    case 'storage.cleanup': {
+      const cache = await cleanupResourceCache()
+      return { fields: {
+        '删除资源': cache.deleted + ' 个',
+        '资源缓存释放': cache.bytes.toLocaleString('zh-CN') + ' 字节',
+        '过期播放地址': cleanExpiredMusicUrlCandidates(),
+        '转存临时目录': await cleanupArchiveTemp(),
+        '播放会话': db.prepare('DELETE FROM playback_sessions WHERE updated_ms<?').run(Date.now() - 86400000).changes,
+        '曲库快照': db.prepare('DELETE FROM music_snapshots WHERE updated_at<?').run(Date.now() - 30 * 86400000).changes,
+      } }
+    }
     default: throw new Error('Unsupported task')
   }
 }
@@ -77,8 +82,7 @@ export async function processJob(type: JobType) {
   }, Math.max(1000, olderThanSeconds * 300))
   const owns = () => db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='running' AND attempts=?").get(job.id, job.attempts)
   try {
-    await execute(job)
-    if (owns()) completeJob(job.id)
+    commitReport(job, await execute(job))
   } catch (error) {
     if (owns()) requeueJob(job.id, error, maxAttempts)
   } finally {

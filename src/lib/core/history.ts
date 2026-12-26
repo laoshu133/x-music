@@ -60,7 +60,7 @@ export async function reportQQPlay({ eventId }: { eventId: number }, userId: str
   const [event] = historyEvents(userId, binding, 1, eventId)
   if (!event || event.origin !== 'local' || event.reportedAt) {
     logServiceEvent('history_report_skipped', { userId, eventId, reason: !event ? 'missing_or_rebound' : 'already_synced' })
-    return
+    return !event ? '记录已移除或绑定已变更，跳过上报' : '已同步，无需重复上报'
   }
   let reason = 'authorization_unavailable'
   try {
@@ -78,6 +78,7 @@ export async function reportQQPlay({ eventId }: { eventId: number }, userId: str
     db.prepare('UPDATE play_events SET reported_at=CURRENT_TIMESTAMP WHERE user_id=? AND binding=? AND id=?')
       .run(userId, binding, eventId)
     logServiceEvent('history_reported', { eventId, userId, songmid: event.songmid })
+    return '已上报 QQ 音乐'
   } catch {
     logServiceEvent('history_report_failed', { eventId, userId, songmid: event.songmid, reason }, 'error')
     throw Error('QQ history event ' + eventId + ' failed: ' + reason)
@@ -115,11 +116,12 @@ export async function activatePlayHistory(account: AccountRecord) {
   try {
     const result = await importHistory(account, 100)
     logServiceEvent('history_imported', { userId: account.userId, ...result })
+    return { result }
   } catch (error) {
     const payload = error instanceof QQMusicError ? error.payload as { requestCode?: number; historyCode?: number } : undefined
     const code = payload?.historyCode ?? payload?.requestCode
     const detail = Number.isSafeInteger(code) ? '（QQ ' + code + '）' : ''
     logServiceEvent('history_import_failed', { userId: account.userId, reason: 'qq_read_or_merge_failed', code }, 'error')
-    return '最近播放拉取失败' + detail + '，已保留本地历史'
+    return { warning: '最近播放拉取失败' + detail + '，已保留本地历史' }
   }
 }

@@ -120,7 +120,7 @@ async function download(song: MusicInfo, dir: string, previousBitrate: number) {
   }
 }
 
-export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<void> {
+export async function archiveTrack(payload: ArchiveTrackJobPayload) {
   const account = mediaAccount(getAccountByUserId(payload.userId))
   const song = payload.musicInfo
   const target = storageTarget(account)
@@ -138,10 +138,10 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
   }
   const paths = mediaPaths(song)
   const dav = new Webdav(account.webdavDsn)
-  await withArchiveTemp(async (dir) => {
+  return withArchiveTemp(async (dir) => {
     const flac = await dav.inspect(paths.flac)
     const mp3 = await dav.inspect(paths.mp3)
-    if (flac && !mp3) return
+    if (flac && !mp3) return '已有 FLAC，无需转存'
     const ogg = !mp3 && !flac ? await dav.inspect(paths.ogg) : undefined
     const existing = mp3 ?? ogg
     const old = existing && (await verifyExisting(dav, existing, dir, song))
@@ -152,11 +152,11 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
         throw new Error('Conflicting FLAC')
       assertTarget()
       await dav.remove(mp3)
-      return
+      return '已保留 FLAC，移除重复 MP3'
     }
     const audio = await download(song, dir, ogg ? Infinity : old?.bitrate ?? 0)
     if (!audio) {
-      if (existing) return
+      if (existing) return mp3 ? '保留已有 MP3' : '保留已有 OGG'
       throw new Error('No usable archive audio')
     }
     const tagged = await createTaggingProvider().tagFile({
@@ -170,7 +170,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
       albumId: song.albumId,
     })
     const lossless = audio.quality === 'flac'
-    if (existing && (await stat(tagged.finalPath)).size <= existing.size) return
+    if (existing && (await stat(tagged.finalPath)).size <= existing.size) return '新文件未超过原大小，保留原文件'
     assertTarget()
     const latest = await dav.inspect(paths.flac)
     if (latest) throw new Error('Concurrent archive detected')
@@ -186,6 +186,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload): Promise<voi
       assertTarget()
       await dav.remove(existing)
     }
+    return (existing ? '已升级为 ' : '已上传 ') + audio.quality.toUpperCase()
   }).catch(() => {
     throw new Error('Archive failed: check source, destination conflicts and WebDAV permissions')
   })

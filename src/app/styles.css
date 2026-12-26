@@ -2198,17 +2198,35 @@ button.user-row.active {
   color: var(--ink);
 }
 
-.job-detail pre {
-  max-height: 420px;
-  overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--surface-2);
-  padding: 12px;
-  color: var(--ink);
-  font-size: 12px;
-  line-height: 1.5;
+.job-report {
+  display: grid;
+  gap: 10px;
+  font-size: 14px;
+  overflow-wrap: anywhere;
 }
+.job-report p, .job-report dd { margin: 0; }
+.job-report p, .job-report dt, .job-account small { color: var(--muted); }
+.job-report dl {
+  display: grid;
+  gap: 10px;
+  margin: 0 0 6px;
+  border-radius: 8px;
+  padding: 14px;
+  background: var(--surface-2);
+}
+.job-report dl div { display: grid; grid-template-columns: 7em minmax(0, 1fr); }
+.job-account {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 14px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+.job-account span { color: var(--muted); }
+.job-account .attention { color: var(--danger); font-weight: 600; }
+.job-account small { margin-left: auto; }
+.job-report button { justify-self: start; }
 
 .user-track-list {
   min-width: 0;
