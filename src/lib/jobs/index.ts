@@ -323,13 +323,13 @@ export function failExhaustedQueuedJobs(maxAttempts = 3): ExhaustedQueuedJobsRes
   return { failed: failed.changes }
 }
 
-export function clearJobsByStatus(status: ClearableStatus): number {
-  if (!isClearableStatus(status)) throw new Error('Invalid clear status')
+export function clearJobsByStatus(status: ClearableStatus | ClearableStatus[]): number {
+  const statuses = [...new Set(Array.isArray(status) ? status : [status])]
+  if (!statuses.length || !statuses.every(isClearableStatus)) throw new Error('Invalid clear status')
 
   const result = db.prepare(`
-    DELETE FROM jobs
-    WHERE status = @status
-  `).run({ status })
+    DELETE FROM jobs WHERE status IN (${statuses.map(() => '?').join(',')})
+  `).run(...statuses)
 
   return result.changes
 }

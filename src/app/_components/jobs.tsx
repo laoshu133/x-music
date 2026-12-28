@@ -2,14 +2,14 @@ import type { describeJob } from '@/lib/core/job-report'
 import { useState, useEffect, useRef } from 'react'
 import { Activity, AlertTriangle, Archive, CheckCircle2, ChevronDown, CircleMinus, ListFilter, RefreshCw, RotateCw, ShieldAlert, Trash2, X } from 'lucide-react'
 import { fetchJson, type JobsResult, type JobItem } from './api'
-import { clearableStatuses, isClearableStatus, jobRegistry, type ClearableStatus, type JobType } from '@/lib/jobs/registry'
+import { clearableStatuses, isClearableStatus, jobStatusGroups, jobRegistry, type ClearableStatus, type JobType } from '@/lib/jobs/registry'
 import { jobTypeLabel, formatDateTime } from './format'
 import { MetricCard, StatusBadge, statusLabel } from './shared'
 
 const actions = { retry: '重试', ignore: '忽略', archive: '归档', clear: '删除' }
 const actionIcons = { retry: RotateCw, ignore: CircleMinus, archive: Archive, clear: Trash2 }
 const actionable = (job: JobItem) => ['failed', 'warning', 'skipped'].includes(job.status)
-const filters = ['failed', 'warning', 'queued', 'running', 'completed', 'skipped', 'recovered', 'ignored', 'archived']
+const filters = { attention: '待处理', active: '排队与执行', failed: '失败', warning: '告警', history: '历史记录', '': '全部状态' }
 
 function groupJobs(items: JobItem[]) {
   const groups = new Map<string, JobItem[]>()
@@ -35,23 +35,28 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
   const [error, setError] = useState('')
   const { summary, items } = jobs
   const cleanup = useRef<HTMLDialogElement>(null)
-  const [target, setTarget] = useState<ClearableStatus>()
-  const selectable = (item: JobItem) => actionable(item) || item.status === 'archived' ||
-    (filter === 'completed' && item.status === 'completed')
+  const [targets, setTargets] = useState<ClearableStatus[]>([])
+  const selectable = (item: JobItem) => isClearableStatus(item.status)
   const available = items.filter(selectable).map(job => job.id)
   const count = (status: string) => Object.values(summary.byType ?? {}).reduce((n, row) => n + (row[status] ?? 0), 0)
   const allChecked = !!available.length && available.every(id => selected.includes(id))
   const total = filter === 'attention' ? summary.failed + summary.warnings - summary.authorizationAlerts.length
+    : filter === 'history' || filter === 'active' ? jobStatusGroups[filter].reduce((n, s) => n + count(s), 0)
     : filter ? count(filter) : summary.total
+  const choices = clearableStatuses.filter(count)
+  const chosen = choices.filter(s => targets.includes(s))
+  const selectedCount = chosen.reduce((n, s) => n + count(s), 0)
 
   async function clearStatus() {
-    if (busy || !target || !count(target)) return
+    if (busy || !selectedCount) return
     setBusy(true)
     setError('')
     try {
-      const { deleted } = await fetchJson<{ deleted: number }>('/api/jobs?status=' + target, { method: 'DELETE' })
+      const params = new URLSearchParams()
+      chosen.forEach(status => params.append('status', status))
+      const { deleted } = await fetchJson<{ deleted: number }>('/api/jobs?' + params, { method: 'DELETE' })
       cleanup.current?.close()
-      onMessage(`已清理 ${deleted} 条${statusLabel(target)}记录`)
+      onMessage(`已清理 ${deleted} 条任务记录`)
       await load(filter, 0)
     } catch (err) {
       cleanup.current?.close()
@@ -113,14 +118,12 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
           <label className="job-filter">
             <ListFilter size={16} aria-hidden="true" />
             <select aria-label="按任务状态筛选" value={filter} disabled={busy} onChange={e => load(e.target.value, 0)}>
-              <option value="attention">待处理</option>
-              <option value="">全部状态</option>
-              {filters.map(status => <option key={status} value={status}>{statusLabel(status)}</option>)}
+              {Object.entries(filters).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </select>
             <ChevronDown size={14} aria-hidden="true" />
           </label>
-          <button className="secondary-button compact-button job-clean" disabled={busy || !clearableStatuses.some(count)}
-            onClick={() => { setTarget(isClearableStatus(filter) && count(filter) ? filter : undefined); cleanup.current?.showModal() }}>
+          <button className="secondary-button compact-button job-clean" disabled={busy || !choices.length}
+            onClick={() => { setTargets(isClearableStatus(filter) && count(filter) ? [filter] : []); cleanup.current?.showModal() }}>
             <Trash2 size={15} />清理记录
           </button>
           {!!selected.length && <div className="job-selection">
@@ -169,16 +172,22 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
           <h3 id="job-clean-title">清理任务记录</h3>
           <button className="job-action" disabled={busy} aria-label="关闭清理窗口" onClick={() => cleanup.current?.close()}><X size={17} /></button>
         </div>
-        <p>选择要清理的状态。将永久删除所有页面中该状态的记录和执行明细，不影响音乐文件或账号授权。</p>
-        {clearableStatuses.map(status => <label key={status}>
-          <input name="cleanup-status" type="radio" value={status} disabled={busy || !count(status)}
-            checked={target === status} onChange={() => setTarget(status)} />
+        <p>可多选。将永久删除所有页面中所选状态的记录和执行明细，不影响音乐文件或账号授权。</p>
+        <label>
+          <input type="checkbox" disabled={busy} checked={!!choices.length && chosen.length === choices.length}
+            ref={el => { if (el) el.indeterminate = chosen.length > 0 && chosen.length < choices.length }}
+            onChange={e => setTargets(e.target.checked ? choices : [])} />
+          全选<span>已选 {chosen.length} 项</span>
+        </label>
+        {choices.map(status => <label key={status}>
+          <input name="cleanup-status" type="checkbox" value={status} disabled={busy}
+            checked={targets.includes(status)} onChange={e => setTargets(e.target.checked ? [...targets, status] : targets.filter(s => s !== status))} />
           {statusLabel(status)}<span>{count(status)} 条</span>
         </label>)}
         <footer>
           <button className="secondary-button" disabled={busy} onClick={() => cleanup.current?.close()}>取消</button>
-          <button className="job-confirm" disabled={busy || !target} onClick={clearStatus}>
-            {busy ? '清理中…' : target ? `永久清理 ${count(target)} 条` : '永久清理'}
+          <button className="job-confirm" disabled={busy || !selectedCount} onClick={clearStatus}>
+            {busy ? '清理中…' : selectedCount ? `永久清理 ${selectedCount} 条` : '永久清理'}
           </button>
         </footer>
       </dialog>

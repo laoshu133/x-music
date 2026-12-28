@@ -57,12 +57,12 @@ export async function DELETE(request: Request): Promise<Response> {
   if (forbidden) return forbidden
 
   const url = new URL(request.url)
-  const status = url.searchParams.get('status')
-  if (!isClearableStatus(status)) {
+  const statuses = url.searchParams.getAll('status')
+  if (!statuses.length || !statuses.every(isClearableStatus)) {
     return Response.json({ error: 'Invalid clear status' }, { status: 400 })
   }
 
-  const deleted = clearJobsByStatus(status)
+  const deleted = clearJobsByStatus(statuses)
   return Response.json({
     deleted,
     summary: getJobSummary(),
