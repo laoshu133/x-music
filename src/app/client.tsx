@@ -12,7 +12,6 @@ import {
   Menu,
   MonitorPlay,
   RefreshCw,
-  Trash2,
   Settings,
   Workflow,
   UsersRound,
@@ -155,16 +154,6 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     setJobFilter(status)
     setJobOffset(offset)
     return run(s => setJobs(s), () => fetchJson<JobsResult>(`/api/jobs?limit=100&status=${status}&offset=${offset}`))
-  }
-  const clearJobs = async (status: 'failed' | 'completed') => {
-    if (!window.confirm(`确定永久删除全部${status === 'failed' ? '失败' : '完成'}记录？此操作无法撤销。`)) return
-    try {
-      await fetchJson(`/api/jobs?status=${status}`, { method: 'DELETE' })
-      await loadJobs('', 0)
-      setMessage(status === 'failed' ? '已清空失败任务' : '已清空完成任务')
-    } catch (error) {
-      setMessage(error instanceof Error ? error.message : String(error))
-    }
   }
   const loadUsers = () => run(s => setUsers(s), () => fetchJson<UsersResult>('/api/admin/users'))
   const login = async () => {
@@ -540,15 +529,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
                 <IconButton label="刷新" onClick={() => { loadHealth() }} disabled={health.loading}><RefreshCw size={16} /></IconButton>
               ) : null}
               {view === 'jobs' ? (
-                <>
-                  <button className="secondary-button compact-button" onClick={() => clearJobs('failed')} disabled={jobs.loading || !jobs.data?.summary.failed}>
-                    <Trash2 size={15} />清空已失败
-                  </button>
-                  <button className="secondary-button compact-button" onClick={() => clearJobs('completed')} disabled={jobs.loading || !jobs.data?.summary.completed}>
-                    <Trash2 size={15} />清空已完成
-                  </button>
-                  <IconButton label="刷新" onClick={() => loadJobs()} disabled={jobs.loading}><RefreshCw size={16} /></IconButton>
-                </>
+                <IconButton label="刷新" onClick={() => loadJobs()} disabled={jobs.loading}><RefreshCw size={16} /></IconButton>
               ) : null}
               {view === 'users' ? (
                 <IconButton label="刷新" onClick={loadUsers} disabled={users.loading}><RefreshCw size={16} /></IconButton>

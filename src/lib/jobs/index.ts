@@ -1,4 +1,4 @@
-import type { JobType } from './registry'
+import { isClearableStatus, type ClearableStatus, type JobType } from './registry'
 import { publicJobError } from './errors'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeNullableDbDateTime } from '@/lib/db/time'
@@ -323,7 +323,8 @@ export function failExhaustedQueuedJobs(maxAttempts = 3): ExhaustedQueuedJobsRes
   return { failed: failed.changes }
 }
 
-export function clearJobsByStatus(status: Extract<JobStatus, 'completed' | 'failed'>): number {
+export function clearJobsByStatus(status: ClearableStatus): number {
+  if (!isClearableStatus(status)) throw new Error('Invalid clear status')
 
   const result = db.prepare(`
     DELETE FROM jobs

@@ -36,7 +36,7 @@ export function statusLabel(status: string): string {
   if (status === 'queued') return '等待'
   if (status === 'running') return '进行中'
   if (status === 'completed') return '已完成'
-  if (status === 'warning') return '维护告警'
+  if (status === 'warning') return '告警'
   if (status === 'recovered') return '已恢复'
   if (status === 'skipped') return '已跳过'
   if (status === 'archived') return '已归档'

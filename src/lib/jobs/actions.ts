@@ -1,14 +1,14 @@
 import { getAccountByUserId } from '@/lib/db/accounts'
-import { jobTypes } from './registry'
+import { isClearableStatus, jobTypes } from './registry'
 import { db } from '@/lib/db'
 import { getJob, type JobRow } from './index'
 
-type Action = 'retry' | 'ignore' | 'archive'
+type Action = 'retry' | 'ignore' | 'archive' | 'clear'
 
 export function parseJobAction(input: unknown) {
   if (!input || typeof input !== 'object') return
   const { ids, action } = input as Record<string, unknown>
-  if (action !== 'retry' && action !== 'ignore' && action !== 'archive') return
+  if (action !== 'retry' && action !== 'ignore' && action !== 'archive' && action !== 'clear') return
   if (!Array.isArray(ids) || !ids.length || ids.length > 200 || !ids.every(id => Number.isSafeInteger(id) && id > 0)) return
   return { action: action as Action, ids: [...new Set<number>(ids)] }
 }
@@ -29,11 +29,13 @@ export function applyJobAction(input: { action: Action; ids: number[] }) {
     const changed: number[] = []
     for (const id of input.ids) {
       const job = getJob(id)
-      if (!job || !['failed','warning','skipped'].includes(job.status)) {
+      if (!job || !(input.action === 'clear' ? isClearableStatus(job.status) : ['failed','warning','skipped'].includes(job.status))) {
         skipped.push({ id, reason: '任务不存在或已处理' })
         continue
       }
-      if (input.action === 'retry') {
+      if (input.action === 'clear') {
+        db.prepare('DELETE FROM jobs WHERE id=? AND status=?').run(id, job.status)
+      } else if (input.action === 'retry') {
         const reason = retryBlocker(job)
         if (reason) {
           skipped.push({ id, reason })

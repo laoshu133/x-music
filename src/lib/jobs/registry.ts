@@ -7,3 +7,10 @@ export const jobRegistry = {
 } as const
 export type JobType = keyof typeof jobRegistry
 export const jobTypes = Object.keys(jobRegistry) as JobType[]
+
+export const clearableStatuses = ['completed', 'failed', 'warning', 'archived'] as const
+export type ClearableStatus = typeof clearableStatuses[number]
+
+export function isClearableStatus(status: unknown): status is ClearableStatus {
+  return clearableStatuses.some(value => value === status)
+}

@@ -4,7 +4,8 @@ import { applyJobAction, parseJobAction } from '@/lib/jobs/actions'
 import { publicJobError } from '@/lib/jobs/errors'
 import { listJobs, getJobDetail, getJobSummary } from '@/lib/jobs/status'
 import { clearJobsByStatus } from '@/lib/jobs'
-import type { JobRow, JobStatus } from '@/lib/jobs'
+import type { JobRow } from '@/lib/jobs'
+import { isClearableStatus } from '@/lib/jobs/registry'
 import { requireAdmin } from '@/lib/admin'
 
 export const runtime = 'nodejs'
@@ -57,11 +58,11 @@ export async function DELETE(request: Request): Promise<Response> {
 
   const url = new URL(request.url)
   const status = url.searchParams.get('status')
-  if (status !== 'failed' && status !== 'completed') {
+  if (!isClearableStatus(status)) {
     return Response.json({ error: 'Invalid clear status' }, { status: 400 })
   }
 
-  const deleted = clearJobsByStatus(status as Extract<JobStatus, 'completed' | 'failed'>)
+  const deleted = clearJobsByStatus(status)
   return Response.json({
     deleted,
     summary: getJobSummary(),

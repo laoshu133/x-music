@@ -34,3 +34,37 @@ test('bounded actions reject unknown inputs, deduplicate retries and close only 
   assert.deepEqual(applyJobAction({ action: 'ignore', ids: [jobs[2].id] }).changed, [jobs[2].id])
   assert.equal(getJob(jobs[2].id)?.status, 'ignored')
 })
+
+test('cleanup clears warning and archived reports without touching other states', async () => {
+  const { clearJobsByStatus } = await import('@/lib/jobs')
+  const { isClearableStatus } = await import('@/lib/jobs/registry')
+  const { readReport } = await import('@/lib/core/job-report')
+  const make = (status: string) => {
+    const { id } = createJob({ type: 'storage.cleanup', payload: {} })
+    db.prepare('UPDATE jobs SET status=? WHERE id=?').run(status, id)
+    db.prepare("INSERT INTO job_reports(job_id,result_json) VALUES (?, '{}')").run(id)
+    return id
+  }
+  const warning = make('warning')
+  const archived = make('archived')
+  const selected = make('archived')
+  const running = make('running')
+  const queued = make('queued')
+  const action = parseJobAction({ action: 'clear', ids: [running, queued, selected, selected] })!
+  const result = applyJobAction(action)
+  assert.deepEqual(result.changed, [selected])
+  assert.deepEqual(result.skipped.map(item => item.id), [running, queued])
+  assert.equal(readReport(selected), undefined)
+  assert.deepEqual(readReport(archived), {})
+  for (const status of ['running', 'queued', 'attention', '', null]) {
+    assert.equal(isClearableStatus(status), false)
+    assert.throws(() => clearJobsByStatus(status as never), /Invalid clear status/)
+  }
+  assert.equal(clearJobsByStatus('warning'), 1)
+  assert.equal(readReport(warning), undefined)
+  assert.equal(getJob(archived)?.status, 'archived')
+  assert.equal(clearJobsByStatus('archived'), 1)
+  assert.equal(readReport(archived), undefined)
+  assert.equal(getJob(running)?.status, 'running')
+  assert.equal(getJob(queued)?.status, 'queued')
+})
