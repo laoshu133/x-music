@@ -8,11 +8,7 @@ export const jobRegistry = {
 export type JobType = keyof typeof jobRegistry
 export const jobTypes = Object.keys(jobRegistry) as JobType[]
 
-export const jobStatusGroups = {
-  active: ['queued', 'running'],
-  history: ['completed', 'recovered', 'skipped', 'ignored', 'archived'],
-} as const
-export const clearableStatuses = [...jobStatusGroups.history, 'failed', 'warning'] as const
+export const clearableStatuses = ['completed', 'recovered', 'skipped', 'ignored', 'archived', 'failed', 'warning'] as const
 export type ClearableStatus = typeof clearableStatuses[number]
 
 export function isClearableStatus(status: unknown): status is ClearableStatus {

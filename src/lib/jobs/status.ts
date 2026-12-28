@@ -1,5 +1,4 @@
 import { authorizationAlerts } from '@/lib/core/job-alerts'
-import { jobStatusGroups } from './registry'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeNullableDbDateTime } from '@/lib/db/time'
 import type { JobRow, JobStatus } from '@/lib/jobs'
@@ -41,12 +40,8 @@ export function listJobs(input: {
   const params: Record<string, unknown> = {}
   if (input.status === 'attention') {
     clauses.push("(status='failed' OR (status='warning' AND type!='qq.auth.refresh'))")
-  } else if (input.status === 'active' || input.status === 'history') {
-    const statuses = jobStatusGroups[input.status]
-    clauses.push('status IN (' + statuses.map((status, i) => {
-      params['state' + i] = status
-      return '@state' + i
-    }).join(',') + ')')
+  } else if (input.status === 'active') {
+    clauses.push("status IN ('queued', 'running')")
   } else if (input.status) {
     clauses.push('status = @status')
     params.status = input.status

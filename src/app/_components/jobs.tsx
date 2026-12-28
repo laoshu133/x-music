@@ -2,14 +2,14 @@ import type { describeJob } from '@/lib/core/job-report'
 import { useState, useEffect, useRef } from 'react'
 import { Activity, AlertTriangle, Archive, CheckCircle2, ChevronDown, CircleMinus, ListFilter, RefreshCw, RotateCw, ShieldAlert, Trash2, X } from 'lucide-react'
 import { fetchJson, type JobsResult, type JobItem } from './api'
-import { clearableStatuses, isClearableStatus, jobStatusGroups, jobRegistry, type ClearableStatus, type JobType } from '@/lib/jobs/registry'
+import { clearableStatuses, isClearableStatus, jobRegistry, type ClearableStatus, type JobType } from '@/lib/jobs/registry'
 import { jobTypeLabel, formatDateTime } from './format'
 import { MetricCard, StatusBadge, statusLabel } from './shared'
 
 const actions = { retry: '重试', ignore: '忽略', archive: '归档', clear: '删除' }
 const actionIcons = { retry: RotateCw, ignore: CircleMinus, archive: Archive, clear: Trash2 }
 const actionable = (job: JobItem) => ['failed', 'warning', 'skipped'].includes(job.status)
-const filters = { attention: '待处理', active: '排队与执行', failed: '失败', warning: '告警', history: '历史记录', '': '全部状态' }
+const filters = { attention: '待处理', active: '执行中', failed: '失败', warning: '告警', '': '全部状态' }
 
 function groupJobs(items: JobItem[]) {
   const groups = new Map<string, JobItem[]>()
@@ -41,7 +41,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
   const count = (status: string) => Object.values(summary.byType ?? {}).reduce((n, row) => n + (row[status] ?? 0), 0)
   const allChecked = !!available.length && available.every(id => selected.includes(id))
   const total = filter === 'attention' ? summary.failed + summary.warnings - summary.authorizationAlerts.length
-    : filter === 'history' || filter === 'active' ? jobStatusGroups[filter].reduce((n, s) => n + count(s), 0)
+    : filter === 'active' ? summary.queued + summary.running
     : filter ? count(filter) : summary.total
   const choices = clearableStatuses.filter(count)
   const chosen = choices.filter(s => targets.includes(s))
@@ -150,7 +150,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
                 <button className="job-row" onClick={() => { setExpanded(group.length === 1 ? ids : []); setDetail(group) }}>
                   <span>#{first.id}</span>
                   <span>{jobTypeLabel(first.type)} {group.length > 1 && `× ${group.length}`}
-                    {!first.error && <small>{jobRegistry[first.type as JobType]?.group ?? '历史记录'}</small>}
+                    {!first.error && <small>{jobRegistry[first.type as JobType]?.group ?? '其他任务'}</small>}
                     {first.error && <small title={first.error}>{first.error}</small>}</span>
                   <span><StatusBadge status={first.status} /></span>
                   <span>{first.attempts}</span>

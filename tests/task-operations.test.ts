@@ -69,7 +69,7 @@ test('cleanup clears warning and archived reports without touching other states'
   assert.equal(getJob(queued)?.status, 'queued')
 })
 
-test('group filters and atomic cleanup cover every terminal state and protect active jobs', async () => {
+test('active filter and atomic cleanup cover every terminal state and protect active jobs', async () => {
   const { clearJobsByStatus } = await import('@/lib/jobs')
   const history = ['completed', 'skipped', 'ignored', 'recovered', 'archived'] as const
   const ids = new Map<string, number>()
@@ -78,11 +78,11 @@ test('group filters and atomic cleanup cover every terminal state and protect ac
     db.prepare('UPDATE jobs SET status=? WHERE id=?').run(status, id)
     ids.set(status, id)
   }
-  for (const [group, states] of [['history', history], ['active', ['queued', 'running']]] as const) {
-    const rows = listJobs({ status: group })
-    assert.deepEqual(new Set(rows.map(row => row.status)), new Set(states))
-    for (const state of states) assert.ok(rows.some(row => row.id === ids.get(state)))
-  }
+  const active = listJobs({ status: 'active' })
+  assert.deepEqual(new Set(active.map(row => row.status)), new Set(['queued', 'running']))
+  for (const state of ['queued', 'running']) assert.ok(active.some(row => row.id === ids.get(state)))
+  const all = listJobs()
+  for (const id of ids.values()) assert.ok(all.some(row => row.id === id))
   for (const invalid of [[], ['ignored', 'running'], ['recovered', 'queued'], ['failed', 'history']]) {
     assert.throws(() => clearJobsByStatus(invalid as never), /Invalid clear status/)
   }
