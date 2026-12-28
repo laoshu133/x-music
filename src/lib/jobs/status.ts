@@ -1,3 +1,4 @@
+import { authorizationAlerts } from '@/lib/core/job-alerts'
 import { db } from '@/lib/db'
 import { normalizeDbDateTime, normalizeNullableDbDateTime } from '@/lib/db/time'
 import type { JobRow, JobStatus } from '@/lib/jobs'
@@ -17,6 +18,8 @@ interface JobRecord {
 }
 
 export interface JobSummary {
+  recentCompleted: number
+  authorizationAlerts: ReturnType<typeof authorizationAlerts>
   recentFailed: number
   warnings: number
   total: number
@@ -35,7 +38,9 @@ export function listJobs(input: {
 } = {}): JobRow[] {
   const clauses: string[] = []
   const params: Record<string, unknown> = {}
-  if (input.status) {
+  if (input.status === 'attention') {
+    clauses.push("(status='failed' OR (status='warning' AND type!='qq.auth.refresh'))")
+  } else if (input.status) {
     clauses.push('status = @status')
     params.status = input.status
   }
@@ -86,9 +91,12 @@ export function getJobSummary(): JobSummary {
     GROUP BY type, status
   `).all() as Array<{ type: string; status: string; count: number; recent: number }>
 
+  const alerts = authorizationAlerts()
   const summary: JobSummary = {
+    recentCompleted: 0,
+    authorizationAlerts: alerts,
     recentFailed: 0,
-    warnings: 0,
+    warnings: alerts.length,
     total: 0,
     queued: 0,
     running: 0,
@@ -99,7 +107,8 @@ export function getJobSummary(): JobSummary {
 
   for (const row of rows) {
     if (row.status === 'failed') summary.recentFailed += row.recent
-    if (row.status === 'warning') summary.warnings += row.count
+    if (row.status === 'warning' && row.type !== 'qq.auth.refresh') summary.warnings += row.count
+    if (row.status === 'completed') summary.recentCompleted += row.recent
     summary.total += row.count
     if (row.status === 'queued') summary.queued += row.count
     if (row.status === 'running') summary.running += row.count

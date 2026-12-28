@@ -1,3 +1,4 @@
+import { ArchiveFailure, archiveFailure } from './archive-errors'
 import { createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
@@ -62,18 +63,21 @@ async function save(response: Response, file: string) {
   return parseFile(file, { skipCovers: true, duration: true })
 }
 
-function matches(metadata: IAudioMetadata, song: MusicInfo, existing: boolean) {
+function verifyMetadata(metadata: IAudioMetadata, song: MusicInfo, existing: boolean) {
   const { title, artist, album } = metadata.common
   const duration = (intervalToTicks(song.interval) ?? 0) / 1e7
   const measured = metadata.format.duration
-  if (!measured || (duration && Math.abs(measured - duration) > Math.max(3, duration * 0.02))) return false
+  if (!measured || !Number.isFinite(measured)) throw new ArchiveFailure('音频校验 · 缺少时长', false)
+  if (duration && Math.abs(measured - duration) > Math.max(3, duration * 0.02)) {
+    throw new ArchiveFailure(`时长不符 · 预期 ${duration} 秒，实际 ${Math.round(measured)} 秒`, false)
+  }
+  // New tags and paths both come from QQ. Never overwrite an ambiguous existing file.
+  if (!existing) return
   const normalize = (s?: string) => s?.normalize('NFKC').trim().toLowerCase()
-  if (existing && (!artist || !title)) return false
-  return (
-    (!title || normalize(title) === normalize(song.name)) &&
-    (!artist || normalize(artist) === normalize(song.singer)) &&
-    (!album || !song.albumName || normalize(album) === normalize(song.albumName))
-  )
+  if (!artist || !title || normalize(title) !== normalize(song.name) || normalize(artist) !== normalize(song.singer)
+    || (album && song.albumName && normalize(album) !== normalize(song.albumName))) {
+    throw new ArchiveFailure('已有文件 · 歌曲信息冲突，保留原文件', false)
+  }
 }
 
 async function verifyExisting(dav: Webdav, remote: RemoteFile, dir: string, song: MusicInfo) {
@@ -85,24 +89,31 @@ async function verifyExisting(dav: Webdav, remote: RemoteFile, dir: string, song
   }
   const file = path.join(dir, 'existing' + path.extname(remote.path))
   const metadata = await save(response, file)
-  if ((await stat(file)).size !== remote.size || !matches(metadata, song, true))
+  verifyMetadata(metadata, song, true)
+  if ((await stat(file)).size !== remote.size)
     throw new Error('Conflicting audio at destination')
   return metadata.format
 }
 
 async function download(song: MusicInfo, dir: string, previousBitrate: number) {
+  const fields: Record<string, string> = {}
+  let retryable = false
+  let delay = 0
   for (const quality of preferredQualities) {
     if (quality !== 'flac' && parseInt(quality, 10) * 1000 <= previousBitrate) continue
+    let stage = '音源取址'
     try {
       const resolved = await resolveMusicUrl(song, quality)
+      stage = '音频下载'
       const { ext, response } = await openMaster(resolved, AbortSignal.timeout(180_000))
       if (ext !== '.flac' && ext !== '.mp3') {
         await response.body?.cancel()
-        continue
+        throw new ArchiveFailure('格式不支持 · ' + ext, false)
       }
+      stage = '文件写入或音频解析'
       const file = path.join(dir, quality + ext)
       const metadata = await save(response, file)
-      if (!matches(metadata, song, false)) continue
+      verifyMetadata(metadata, song, false)
       const bitrate = metadata.format.bitrate ?? 0
       if (ext === '.flac' && metadata.format.codec === 'FLAC') return { file, quality: 'flac' as const }
       if (
@@ -114,10 +125,17 @@ async function download(song: MusicInfo, dir: string, previousBitrate: number) {
       ) {
         return { file, quality: bitrate >= 300000 ? ('320k' as const) : ('128k' as const) }
       }
-    } catch {
-      // Try a lower quality only for source and decode failures, never after a write.
+      throw new ArchiveFailure('音质校验 · 编码或码率不满足要求', false)
+    } catch (cause) {
+      const failure = archiveFailure(stage, cause)
+      fields[quality === 'flac' ? 'FLAC' : quality] = failure.message
+      retryable ||= failure.retryable
+      delay = Math.max(delay, failure.delaySeconds ?? 0)
     }
   }
+  if (previousBitrate) return
+  const reasons = [...new Set(Object.values(fields))]
+  throw new ArchiveFailure(reasons.length === 1 ? reasons[0] : '各档音质均不可用，请查看分档结果', retryable, fields, delay)
 }
 
 export async function archiveTrack(payload: ArchiveTrackJobPayload) {
@@ -131,19 +149,22 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
     song.songmid !== payload.songmid ||
     payload.source !== song.source
   )
-    throw new Error('Archive target changed')
+    throw new ArchiveFailure('账号或存储目标已变更', false)
   const assertTarget = () => {
     const current = getAccountByUserId(payload.userId)
     if (!connected(current) || storageTarget(current) !== target) throw new Error('Archive authorization changed')
   }
   const paths = mediaPaths(song)
   const dav = new Webdav(account.webdavDsn)
+  let stage = '创建转存临时目录'
   return withArchiveTemp(async (dir) => {
+    stage = '检查 WebDAV 文件'
     const flac = await dav.inspect(paths.flac)
     const mp3 = await dav.inspect(paths.mp3)
     if (flac && !mp3) return '已有 FLAC，无需转存'
     const ogg = !mp3 && !flac ? await dav.inspect(paths.ogg) : undefined
     const existing = mp3 ?? ogg
+    stage = '校验已有文件'
     const old = existing && (await verifyExisting(dav, existing, dir, song))
     if (mp3 && old && (!old.bitrate || !old.codec?.includes('Layer 3'))) throw new Error('Unknown existing MP3 quality')
     if (flac && mp3) {
@@ -151,6 +172,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
       if (best.codec !== 'FLAC' || flac.size <= mp3.size || (await dav.inspect(paths.flac))?.etag !== flac.etag)
         throw new Error('Conflicting FLAC')
       assertTarget()
+      stage = '移除旧文件'
       await dav.remove(mp3)
       return '已保留 FLAC，移除重复 MP3'
     }
@@ -159,6 +181,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
       if (existing) return mp3 ? '保留已有 MP3' : '保留已有 OGG'
       throw new Error('No usable archive audio')
     }
+    stage = '写入歌曲标签'
     const tagged = await createTaggingProvider().tagFile({
       rawPath: audio.file,
       source: song.source,
@@ -169,11 +192,14 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
       album: song.albumName,
       albumId: song.albumId,
     })
+    if (tagged.warnings?.some(warning => warning !== 'tag writing disabled')) throw new ArchiveFailure('歌曲标签未能写入，已暂停上传', false)
     const lossless = audio.quality === 'flac'
     if (existing && (await stat(tagged.finalPath)).size <= existing.size) return '新文件未超过原大小，保留原文件'
     assertTarget()
+    stage = '复查 WebDAV 目标'
     const latest = await dav.inspect(paths.flac)
     if (latest) throw new Error('Concurrent archive detected')
+    stage = '上传歌词或封面'
     for (const [local, remote] of [
       [tagged.lyricsPath, paths.lyrics],
       [tagged.coverPath, paths.directory + '/' + path.basename(tagged.coverPath ?? '')],
@@ -181,13 +207,15 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
       if (local && remote && !(await dav.inspect(remote))) await dav.publish(local, remote)
     }
     assertTarget()
+    stage = '上传并校验音频'
     await dav.publish(tagged.finalPath, lossless ? paths.flac : paths.mp3, lossless ? undefined : mp3)
     if (existing && lossless) {
       assertTarget()
+      stage = '移除旧文件'
       await dav.remove(existing)
     }
     return (existing ? '已升级为 ' : '已上传 ') + audio.quality.toUpperCase()
-  }).catch(() => {
-    throw new Error('Archive failed: check source, destination conflicts and WebDAV permissions')
+  }).catch(cause => {
+    throw archiveFailure(stage, cause)
   })
 }

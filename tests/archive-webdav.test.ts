@@ -199,3 +199,43 @@ test('cleanup skips active staging and unrelated directories', async () => {
     assert.deepEqual((await readdir(root)).sort(), [active, unrelated].map((d) => path.basename(d)).sort())
   })
 })
+
+test('new files use QQ labels even with different separators and album versions', async t => {
+  const { files } = mockDav(t, { best: '320k' })
+  const qq = { ...song, singer: 'Artist、Guest', albumName: 'Single (2026)' }
+  await archiveTrack({ ...input, musicInfo: qq })
+  const tags = NodeID3.read(files.get(mediaPaths(qq).mp3)!)
+  assert.equal(tags.artist, qq.singer)
+  assert.equal(tags.album, qq.albumName)
+})
+
+test('worker records every quality and stops retrying a deterministic duration mismatch', async t => {
+  const { processJob } = await import('@/worker/index')
+  const { createJob, getJob } = await import('@/lib/jobs')
+  const { describeJob } = await import('@/lib/core/job-report')
+  const { files } = mockDav(t, { best: 'flac' })
+  db.prepare("DELETE FROM jobs WHERE type='archive.track' AND user_id=?").run(user.id)
+  const job = createJob({ type:'archive.track', userId:user.id, payload:{
+    ...input, musicInfo:{ ...song, interval:'3:24' },
+  } })
+  await processJob('archive.track')
+  const result = getJob(job.id)!
+  assert.equal(result.status, 'failed')
+  assert.equal(result.attempts, 1)
+  const report = describeJob(result)
+  assert.match(String(report.fields.FLAC), /时长不符.*204 秒/)
+  assert.match(String(report.fields['320k']), /HTTP 404/)
+  assert.match(String(report.fields['128k']), /HTTP 404/)
+  assert.doesNotMatch(JSON.stringify(report), /https:|token=|key=/)
+  assert.equal(files.size, 0)
+})
+
+test('archive retry policy distinguishes rate limits, outages and permanent errors', async () => {
+  const { archiveFailure } = await import('@/lib/core/archive-errors')
+  for (const status of [403, 404, 412, 429, 503]) {
+    const failure = archiveFailure('上传音频', new Error('WebDAV MOVE failed: ' + status))
+    assert.equal(failure.retryable, status === 429 || status === 503)
+    assert.match(failure.message, new RegExp(String(status)))
+  }
+  assert.doesNotMatch(archiveFailure('检查文件', new Error('https://user:secret@example.org')).message, /secret/)
+})

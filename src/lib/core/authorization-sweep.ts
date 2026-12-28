@@ -11,7 +11,7 @@ export interface SweepAccount {
   userId: string
   scope: string
   username: string
-  result?: '已过期' | '续期未完成' | '已更新' | '无需更新' | '需手动授权' | '正在授权，已跳过' | '账号已变更，已跳过'
+  result?: '已过期' | '已冻结' | '续期未完成' | '已更新' | '无需更新' | '需手动授权' | '正在授权，已跳过' | '账号已变更，已跳过'
   checkedAt?: string
 }
 
@@ -25,8 +25,7 @@ export function scheduleAuthorizationSweep() {
       UNION ALL SELECT unixepoch(MAX(created_at))*1000 FROM jobs WHERE type='qq.auth.refresh'
     )`).pluck().get() as number | null
     const due = !latest || latest <= Date.now() - 86400000
-    if (due && !db.prepare(`SELECT 1 FROM qq_authorizations q JOIN users u ON u.id=q.user_id
-      WHERE u.status='active' AND q.qq_uin<>'' LIMIT 1`).get()) return
+    if (due && !participants().length) return
     // Jitter execution, not the daily scheduling anchor. Only a new row gets a new delay.
     const job = due ? createJob({
       type: 'qq.auth.refresh', payload: {}, dedupeKey: 'scheduled',
@@ -39,7 +38,7 @@ export function scheduleAuthorizationSweep() {
 }
 
 function participants(): SweepAccount[] {
-  return listAccounts().filter(a => a.status === 'active' && a.qqAuthState !== 'missing')
+  return listAccounts().filter(a => a.status === 'active' && a.qqAuthState === 'active')
     .map(a => ({ userId: a.userId, username: a.username, scope: accountScope(a) }))
 }
 
@@ -49,13 +48,13 @@ export async function sweepQQAuthorizations(accounts = participants()) {
   for (const row of accounts) {
     if (row.result) continue
     const account = getAccountByUserId(row.userId)
-    if (!account || account.status !== 'active' || account.qqAuthState === 'missing' || accountScope(account) !== row.scope) {
+    if (!account || account.status !== 'active' || account.qqAuthState !== 'active' || accountScope(account) !== row.scope) {
       row.result = '账号已变更，已跳过'
     } else if (db.prepare(`SELECT 1 FROM qq_auth_attempts WHERE user_id=?
       AND julianday(expires_at)>julianday('now')`).get(row.userId)) {
       row.result = '正在授权，已跳过'
     } else if (!canRenew(account.qqCookie)) {
-      row.result = account.qqAuthState === 'expired' ? '已过期' : '需手动授权'
+      row.result = '需手动授权'
     } else {
       if (requested) return { accounts, delay: randomInt(60, 601) }
       requested = true
@@ -65,17 +64,17 @@ export async function sweepQQAuthorizations(accounts = participants()) {
       } catch {
         const current = getAccountByUserId(row.userId)
         row.result = !current || accountScope(current) !== row.scope ? '账号已变更，已跳过'
-          : current.qqAuthState === 'expired' ? '已过期' : '续期未完成'
+          : current.qqAuthState === 'expired' ? '已冻结' : '续期未完成'
       }
     }
     row.checkedAt = new Date().toISOString()
   }
-  const expired = accounts.filter(a => a.result === '已过期').length
+  const expired = accounts.filter(a => a.result === '已过期' || a.result === '已冻结').length
   const failed = accounts.filter(a => a.result === '续期未完成').length
   if (expired || failed || healthySweepLogsEnabled()) {
     logServiceEvent('qq_auth_sweep_completed', { checked: accounts.length, expired, failed }, failed ? 'error' : 'info')
   }
-  const warning = expired || failed ? `QQ 授权已过期 ${expired} 个，续期未完成 ${failed} 个。请在首页重新授权。` : undefined
+  const warning = expired || failed ? `已冻结 ${expired} 个账号，续期未完成 ${failed} 个。` : undefined
   return { accounts, warning }
 }
 

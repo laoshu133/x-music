@@ -1,15 +1,8 @@
-import {
-  getAccountByUserId,
-  markAccountQQAuthExpired,
-  type AccountRecord,
-} from '@/lib/db/accounts'
+import { getAccountByUserId, type AccountRecord } from '@/lib/db/accounts'
 import { logServiceEvent } from '@/lib/request-log'
-import { parseQQAccessTokenExpiresAt } from './account'
+import { freezeAuthorization } from '@/lib/core/qq-authorization'
 import { QQMusicError } from './http'
 import { refreshAccountQQAuthorizationIfNeeded } from './auth-refresh'
-
-const expiredRecheckIntervalMs = Number(process.env.QQ_AUTH_EXPIRED_RECHECK_INTERVAL_MS ?? 6 * 60 * 60 * 1000)
-const lastExpiredRecheckByUser = new Map<string, number>()
 
 export class QQAuthExpiredError extends QQMusicError {
   constructor(message = 'QQ authorization has expired. Reauthorize QQ Music to continue.', payload?: unknown) {
@@ -30,54 +23,11 @@ export async function requireActiveQQAccount<T extends AccountRecord | undefined
   if (account.qqAuthState === 'missing' || !account.qqUin || !account.qqCookie) {
     throw new QQAuthExpiredError('QQ authorization is required. Bind QQ Music to continue.', { code: 'QQ_AUTH_REQUIRED' })
   }
-  const recheckingExpiredAccount = account.qqAuthState === 'expired'
-  if (account.qqAuthState === 'expired') {
-    if (!shouldRecheckExpiredAccount(account, options)) {
-      throw new QQAuthExpiredError(account.qqAuthError ?? undefined)
-    }
-    logServiceEvent('qq_auth_expired_recheck_attempt', {
-      qqUin: account.qqUin,
-      authError: account.qqAuthError,
-      accessTokenExpiresAt: parseQQAccessTokenExpiresAt(account.qqCookie),
-    })
-    lastExpiredRecheckByUser.set(account.userId, Date.now())
-  }
-
-  try {
-    const refreshed = await refreshAccountQQAuthorizationIfNeeded(account, {
-      force: Boolean(options.force || recheckingExpiredAccount),
-    })
-    if (refreshed.error) {
-      return handleRefreshFailure(account, refreshed.error, { allowExpire: recheckingExpiredAccount }) as T
-    }
-    if (recheckingExpiredAccount) lastExpiredRecheckByUser.delete(account.userId)
-    return (getAccountByUserId(refreshed.account.userId) ?? refreshed.account) as T
-  } catch (error) {
-    return handleRefreshFailure(account, error, { allowExpire: recheckingExpiredAccount }) as T
-  }
-}
-
-function handleRefreshFailure(
-  account: AccountRecord,
-  error: unknown,
-  options: { allowExpire: boolean },
-): AccountRecord {
-  const message = error instanceof Error ? error.message : String(error)
-  if (options.allowExpire) {
-    const current = getAccountByUserId(account.userId)
-    if (current?.qqCookie === account.qqCookie && isQQAuthExpiredError(error)) {
-      throw markQQAccountAuthorizationExpired(account, error)
-    }
-    throw new QQAuthExpiredError()
-  }
-
-  logServiceEvent('qq_auth_refresh_degraded', {
-    userId: account.userId,
-    error: message,
-    status: error instanceof QQMusicError ? error.status : undefined,
-    payload: summarizeQQAuthErrorPayload(error),
-  }, 'error')
-  return getAccountByUserId(account.userId) ?? account
+  if (account.qqAuthState === 'expired') throw new QQAuthExpiredError()
+  const refreshed = await refreshAccountQQAuthorizationIfNeeded(account, options)
+  const current = getAccountByUserId(account.userId) ?? refreshed.account
+  if (current.qqAuthState === 'expired') throw new QQAuthExpiredError()
+  return current as T
 }
 
 export function markQQAccountAuthorizationExpired(
@@ -85,8 +35,7 @@ export function markQQAccountAuthorizationExpired(
   error: unknown,
 ): QQAuthExpiredError {
   const message = error instanceof Error ? error.message : String(error)
-  lastExpiredRecheckByUser.set(account.userId, Date.now())
-  markAccountQQAuthExpired(account.userId, message)
+  freezeAuthorization(account)
   logServiceEvent('qq_auth_marked_expired', {
     userId: account.userId,
     error: message,
@@ -94,19 +43,6 @@ export function markQQAccountAuthorizationExpired(
     payload: summarizeQQAuthErrorPayload(error),
   }, 'error')
   return error instanceof QQAuthExpiredError ? error : new QQAuthExpiredError(message)
-}
-
-function shouldRecheckExpiredAccount(account: AccountRecord, options: { force?: boolean }): boolean {
-  if (options.force) return true
-  if (!account.qqmusicKey) return false
-  const lastAttemptAt = lastExpiredRecheckByUser.get(account.userId)
-  if (lastAttemptAt && Date.now() - lastAttemptAt < expiredRecheckIntervalMs) return false
-  const accessTokenExpiresAt = parseQQAccessTokenExpiresAt(account.qqCookie)
-  const expiresAtMs = accessTokenExpiresAt ? Date.parse(accessTokenExpiresAt) : NaN
-  if (Number.isFinite(expiresAtMs)) return true
-
-  const checkedAtMs = account.qqAuthCheckedAt ? Date.parse(account.qqAuthCheckedAt) : NaN
-  return !Number.isFinite(checkedAtMs) || Date.now() - checkedAtMs >= expiredRecheckIntervalMs
 }
 
 export function isQQAuthExpiredError(error: unknown): boolean {

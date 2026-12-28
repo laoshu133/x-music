@@ -190,7 +190,7 @@ export function completeJob(id: number): void {
       updated_at=CURRENT_TIMESTAMP WHERE id=?`).run(id)
     db.prepare(`UPDATE jobs AS prior SET status='recovered'
       WHERE prior.status IN ('failed','warning','skipped') AND prior.id < ?
-        AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=? AND prior.type=j.type AND prior.user_id IS j.user_id
+        AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=? AND j.type!='qq.auth.refresh' AND prior.type=j.type AND prior.user_id IS j.user_id
           AND prior.dedupe_key IS j.dedupe_key)`).run(id,id)
   })()
 }
@@ -215,14 +215,14 @@ export function failJob(id: number, error: unknown): void {
   })
 }
 
-export function requeueJob(id: number, error: unknown, maxAttempts?: number): void {
+export function requeueJob(id: number, error: unknown, maxAttempts?: number, delaySeconds?: number): void {
 
   const job = getJob(id)
   if (maxAttempts !== undefined && (job?.attempts ?? 0) >= maxAttempts) {
     failJob(id, error)
     return
   }
-  const nextRunAt = retryDelaySql(job?.attempts ?? 1)
+  const nextRunAt = delaySeconds ? '+' + delaySeconds + ' seconds' : retryDelaySql(job?.attempts ?? 1)
 
   db.prepare(`
     UPDATE jobs

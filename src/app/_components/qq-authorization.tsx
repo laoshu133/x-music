@@ -62,9 +62,9 @@ export function QQAuthorizationView({
       <div className="qq-auth-notice" role={expired || warning ? 'alert' : undefined}>
         <span className="qq-auth-symbol"><Icon size={22} /></span>
         <div>
-          <h3>{expired ? 'QQ 音乐授权已过期' : warning ? 'QQ 音乐授权即将到期' : '绑定 QQ 音乐'}</h3>
+          <h3>{expired ? 'QQ 音乐授权已冻结' : warning ? 'QQ 音乐授权即将到期' : '绑定 QQ 音乐'}</h3>
           <p>{expired
-            ? (deadline && Date.parse(qq.accessTokenExpiresAt!) <= Date.now() ? '已于 ' + deadline + ' 到期。' : '') + '请重新授权，恢复播放器和客户端连接。'
+            ? (deadline && Date.parse(qq.accessTokenExpiresAt!) <= Date.now() ? '已于 ' + deadline + ' 到期。' : '') + '播放和后台任务已暂停。请重新授权，或重新登录后尝试恢复。'
             : warning
             ? (warning === 'manual' ? '当前授权无法自动续期。' : '自动续期尚未成功。') + '请在 ' + deadline + ' 前重新授权，以免播放中断。'
             : '连接你的 QQ 音乐账号，使用收藏、歌单和每日推荐。'}</p>

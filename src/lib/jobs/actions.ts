@@ -1,3 +1,4 @@
+import { getAccountByUserId } from '@/lib/db/accounts'
 import { jobTypes } from './registry'
 import { db } from '@/lib/db'
 import { getJob, type JobRow } from './index'
@@ -15,6 +16,7 @@ export function parseJobAction(input: unknown) {
 function retryBlocker(job: JobRow): string | undefined {
   if (!job.payload || typeof job.payload !== 'object') return '缺少任务参数'
   if (!jobTypes.some(type => type === job.type)) return '已停用的任务类型'
+  if (job.userId && getAccountByUserId(job.userId)?.qqAuthState === 'expired') return 'QQ 授权已冻结，请先重新登录或授权'
   const active = db.prepare(`SELECT 1 FROM jobs j JOIN jobs original ON original.id=?
     WHERE j.type=original.type AND j.user_id IS original.user_id AND j.dedupe_key IS original.dedupe_key
     AND (j.status IN ('queued','running') OR (j.id>original.id AND j.status='completed')) LIMIT 1`).get(job.id)

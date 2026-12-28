@@ -404,7 +404,7 @@ function rowToAccount(row: AccountRow): AccountRecord {
     qqAuthState,
     qqRenewalFailed: Boolean(row.renewal_failed),
     qqAuthCheckedAt: normalizeOptionalDbDateTime(row.auth_checked_at),
-    qqAuthError: qqAuthState === 'expired' ? 'QQ 音乐授权已过期，请重新授权。' : undefined,
+    qqAuthError: qqAuthState === 'expired' ? 'QQ 音乐授权已冻结，请重新登录或授权。' : undefined,
     embyUsername: row.username,
     embyPassword: decryptSecret(row.player_password_encrypted),
     webdavDsn: row.source_webdav_dsn ?? undefined,

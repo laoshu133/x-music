@@ -1,3 +1,4 @@
+import { reactivateOnLogin } from '@/lib/core/qq-authorization'
 import { authenticateUser, markUserLogin } from '@/lib/db/users'
 import { readRequestIp } from '@/lib/request-ip'
 import { setCurrentAccount } from '@/lib/session'
@@ -14,6 +15,7 @@ export async function POST(request: Request): Promise<Response> {
   const user = await authenticateUser(body.username, body.password)
   if (!user) return Response.json({ error: '用户名或密码错误', code: 'INVALID_CREDENTIALS' }, { status: 401 })
   markUserLogin(user.id, readRequestIp(request))
+  await reactivateOnLogin(user.id)
   await setCurrentAccount(user.id)
   return Response.json(summarizeAccount(getAccountByUserId(user.id)!))
 }

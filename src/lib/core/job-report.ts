@@ -8,6 +8,8 @@ import type { SweepAccount } from './authorization-sweep'
 export interface JobReport {
   accounts?: SweepAccount[]
   fields?: Record<string, string | number>
+  coldFailures?: string[]
+  issues?: string[]
   warning?: string
   skip?: string
   delay?: number

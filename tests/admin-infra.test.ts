@@ -394,7 +394,7 @@ test('test compatibility QQ login creates a user-scoped Emby gateway account', (
   }
 })
 
-test('explicit QQ refresh rejection does not expire an otherwise active account', async () => {
+test('explicit QQ refresh rejection freezes the affected account', async () => {
   const originalFetch = globalThis.fetch
   try {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999905')
@@ -411,10 +411,8 @@ test('explicit QQ refresh rejection does not expire an otherwise active account'
 
     globalThis.fetch = (async () => Response.json({ code: -1000, message: '请登录' })) as typeof fetch
 
-    const result = await requireActiveQQAccount(account, { force: true })
-    assert.equal(result?.qqAuthState, 'active')
-    const updated = getAccountByQQ('999905')
-    assert.equal(updated?.qqAuthState, 'active')
+    await assert.rejects(requireActiveQQAccount(account, { force: true }))
+    assert.equal(getAccountByQQ('999905')?.qqAuthState, 'expired')
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('999905')
     clearQQLoginCookie()

@@ -1,8 +1,9 @@
-import { expiryMs, warningWindow } from './renewal'
+import { canRenew, expiryMs, warningWindow } from './renewal'
 import { db } from '@/lib/db'
 import { qqAuthorizationState } from '@/lib/core/account-scope'
 import {
   getAccountByUserId,
+  markAccountQQAuthExpired,
   updateAccountQQCookie,
   type AccountRecord,
 } from '@/lib/db/accounts'
@@ -30,13 +31,47 @@ export interface AccountQQAuthorizationRefreshResult {
 
 const refreshing = new Map<string, { cookie: string; pending: Promise<AccountQQAuthorizationRefreshResult> }>()
 
+// Only an explicit XMusic sign-in may probe a frozen binding. Rebinding QR/cookie
+// credentials has its own path and resets the state without using an old cookie.
+export async function reactivateOnLogin(userId: string) {
+  const account = getAccountByUserId(userId)
+  if (account?.status !== 'active' || account.qqAuthState !== 'expired' || !canRenew(account.qqCookie)) return
+  try {
+    await refreshAuthorization(account)
+  } catch {
+    logServiceEvent('qq_login_reactivation_failed', { userId }, 'error')
+  }
+}
+
+export function freezeAuthorization(account: AccountRecord) {
+  db.transaction(() => {
+    const current = getAccountByUserId(account.userId)
+    if (!current || current.qqCookie !== account.qqCookie || current.qqUin !== account.qqUin) return
+    markAccountQQAuthExpired(account.userId, 'QQ 授权失效，已暂停音乐服务')
+    db.prepare("UPDATE qq_authorizations SET music_active_at=NULL WHERE user_id=?").run(account.userId)
+    db.prepare(`UPDATE jobs SET status='skipped', error='QQ 授权已冻结',next_run_at=NULL,updated_at=CURRENT_TIMESTAMP
+      WHERE user_id=? AND status='queued' AND type IN ('archive.track','history.report','library.refresh')`).run(account.userId)
+  }).immediate()
+}
+
 export function refreshAccountQQAuthorization(account: AccountRecord) {
+  const current = getAccountByUserId(account.userId)
+  if (account.qqAuthState === 'expired' || current?.qqAuthState === 'expired') {
+    return Promise.reject(new QQMusicError('QQ 授权已冻结，请重新登录或授权。', 401, { code: 'QQ_AUTH_EXPIRED' }))
+  }
+  return refreshAuthorization(account)
+}
+
+function refreshAuthorization(account: AccountRecord) {
   const current = refreshing.get(account.userId)
   if (current?.cookie === account.qqCookie) return current.pending
   const pending = renew(account).catch(error => {
     db.transaction(() => {
       const current = getAccountByUserId(account.userId)
-      if (current?.qqCookie === account.qqCookie) saveRenewal(current, true)
+      if (current?.qqCookie !== account.qqCookie) return
+      // An explicit rejection is different from an unavailable network or an unchanged expiry.
+      if (error instanceof QQMusicError && error.status === 401) freezeAuthorization(current)
+      else saveRenewal(current, true)
     }).immediate()
     throw error
   }).finally(() => {
@@ -58,7 +93,8 @@ async function renew(
   }
   const refreshedAccount = db.transaction(() => {
     const current = getAccountByUserId(account.userId)
-    if (!current || current.qqCookie !== account.qqCookie || current.qqUin !== result.uin) {
+    if (!current || current.qqCookie !== account.qqCookie || current.qqUin !== result.uin ||
+        (current.qqAuthState === 'expired' && account.qqAuthState !== 'expired')) {
       throw new QQMusicError('QQ authorization changed during refresh', 409)
     }
     const state = qqAuthorizationState(result.uin, result.cookie, 'active')

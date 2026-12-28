@@ -94,7 +94,7 @@ test('daily sweep persists pauses, isolates accounts and records failures indepe
   assert.equal(result(c.username), '需手动授权')
   assert.match(result(d.username)!, /正在授权/)
   assert.match(result(e.username)!, /变更/)
-  assert.equal(result(f.username), '已过期')
+  assert.equal(result(f.username), undefined)
   consumeQQAuthAttempt(d.userId, 'qr')
   await refreshAccountQQAuthorization(getAccountByUserId(a.userId)!)
   assert.equal(read(a.userId).renewalWarning, undefined)

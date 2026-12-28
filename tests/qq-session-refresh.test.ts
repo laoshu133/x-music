@@ -1,3 +1,4 @@
+import { reactivateOnLogin } from '@/lib/core/qq-authorization'
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { db } from '@/lib/db'
@@ -471,7 +472,7 @@ test('requireActiveQQAccount does not call QQ homepage for active fresh accounts
   }
 })
 
-test('requireActiveQQAccount keeps active authorization when proactive refresh is rejected', async () => {
+test('requireActiveQQAccount freezes authorization on first rejected renewal', async () => {
   db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('123470')
   saveQQLoginCookie(`${modernCookie('123470')}; psrf_access_token_expiresAt=${Math.floor((Date.now() + 30 * 24 * 60 * 60 * 1000) / 1000)}`)
   db.prepare(`
@@ -488,16 +489,14 @@ test('requireActiveQQAccount keeps active authorization when proactive refresh i
   })) as typeof fetch
 
   try {
-    const result = await requireActiveQQAccount(account)
-
-    assert.equal(result?.qqAuthState, 'active')
-    assert.equal(getAccountByQQ('123470')?.qqAuthState, 'active')
+    await assert.rejects(requireActiveQQAccount(account))
+    assert.equal(getAccountByQQ('123470')?.qqAuthState, 'expired')
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('123470')
   }
 })
 
-test('requireActiveQQAccount rechecks misclassified expired accounts with valid token expiry', async () => {
+test('requireActiveQQAccount blocks frozen accounts until explicit login', async () => {
   const expiresLater = Math.floor((Date.now() + 30 * 24 * 60 * 60 * 1000) / 1000)
   db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('123467')
   saveQQLoginCookie(`${modernCookie('123467')}; psrf_access_token_expiresAt=${expiresLater}`)
@@ -519,9 +518,9 @@ test('requireActiveQQAccount rechecks misclassified expired accounts with valid 
   }) as typeof fetch
 
   try {
-    const result = await requireActiveQQAccount(account)
-
-    assert.equal(result?.qqAuthState, 'active')
+    await assert.rejects(requireActiveQQAccount(account))
+    assert.equal(refreshRequests, 0)
+    await reactivateOnLogin(account.userId)
     assert.equal(getAccountByQQ('123467')?.qqAuthState, 'active')
     assert.equal(getAccountByQQ('123467')?.qqmusicKey, 'recovered-key')
     assert.equal(refreshRequests, 1)
@@ -685,13 +684,15 @@ test('expired timestamps block both protocols, account and health agree, only ac
   assert.equal((await endpoint()).status, 428)
   assert.equal((await ping()).error.code, 50)
   assert.equal(requests, 0)
-  await assert.rejects(refreshAccountQQAuthorization(account), /过期/)
+  await reactivateOnLogin(account.userId)
+  assert.equal(getAccountByQQ('123491')?.qqAuthState, 'expired')
   assert.equal(requests, 1)
   globalThis.fetch = async () => refreshResponse('still-old', { expired_at: past })
-  await assert.rejects(refreshAccountQQAuthorization(account), /过期/)
+  await reactivateOnLogin(account.userId)
+  assert.equal(getAccountByQQ('123491')?.qqAuthState, 'expired')
   assert.equal(getAccountByQQ('123491')?.qqmusicKey, 'old-key')
   globalThis.fetch = async () => { requests++; return refreshResponse('renewed') }
-  await Promise.all([refreshAccountQQAuthorization(account), refreshAccountQQAuthorization(account)])
+  await Promise.all([reactivateOnLogin(account.userId), reactivateOnLogin(account.userId)])
   assert.equal(requests, 2)
   assert.equal((await (await summary()).json()).qq.authorized, true)
   assert.equal((await (await health()).json()).account.qqAuthState, 'active')

@@ -149,7 +149,7 @@ export default function MusicClient({ initialAccount }: { initialAccount: Accoun
     if (!body) throw new Error(`Request failed: ${response.status}`)
     return body
   })
-  const [jobFilter, setJobFilter] = useState('')
+  const [jobFilter, setJobFilter] = useState('attention')
   const [jobOffset, setJobOffset] = useState(0)
   const loadJobs = (status = jobFilter, offset = jobOffset) => {
     setJobFilter(status)

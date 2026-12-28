@@ -19,16 +19,15 @@ export function HealthPanel({
   const expired = health.account.qqAuthState === 'expired'
   const needsAuth = health.account.qqAuthState !== 'active'
   const cacheEntries = Object.entries(health.resourceCache.byType)
-  const recentFailed = health.jobs.recentFailed
-  const hasJobPressure = recentFailed > 0
+  const hasJobPressure = health.jobs.failed > 0
   const hasQueuedJobs = health.jobs.queued > 0
   const accountLabel = health.account.qqNickname ?? (health.account.qqUin ? `QQ ${health.account.qqUin}` : '未登录')
-  const pipelineTone = hasJobPressure ? 'bad' : hasQueuedJobs ? 'warn' : 'ok'
+  const pipelineTone = hasJobPressure ? 'bad' : hasQueuedJobs || health.jobs.warnings > 0 ? 'warn' : 'ok'
   return (
     <div className="ops-layout">
       <section className={health.ok && !needsAuth ? 'status-banner ok' : 'status-banner attention'}>
         <div>
-          <h3>{expired ? 'QQ 音乐授权已过期' : needsAuth ? '请绑定 QQ 音乐' : health.ok ? '运行正常' : '需要处理'}</h3>
+          <h3>{expired ? 'QQ 音乐授权已冻结' : needsAuth ? '请绑定 QQ 音乐' : health.ok ? '运行正常' : '需要处理'}</h3>
           <p>更新于 {formatDateTime(health.checkedAt)}</p>
         </div>
         <div className="toolbar">
@@ -44,7 +43,7 @@ export function HealthPanel({
         <MetricCard icon={UserRound} label="QQ 授权" value={qqAuthLabel(health.account.qqAuthState)} detail={health.account.accessTokenExpiresAt ? formatDateTime(health.account.accessTokenExpiresAt) + ' 到期' : accountLabel} tone={health.account.qqAuthState === 'active' ? 'ok' : 'bad'} />
         <MetricCard icon={KeyRound} label="音源" value={health.config.missing.length ? '未配置' : '可用'} detail={health.config.missing.length ? '请检查设置' : undefined} tone={health.config.missing.length ? 'bad' : 'ok'} />
         <MetricCard icon={MonitorPlay} label="WebDAV 存储" value={health.account.webdavConfigured ? '已配置' : '未配置'} detail={health.account.webdavConfigured ? '歌曲、歌词和封面' : '未开启自动转存'} tone="ok" />
-        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${health.jobs.queued} 等待 · 24 小时内 ${recentFailed} 失败`} tone={pipelineTone} />
+        <MetricCard icon={Workflow} label="任务" value={pipelineLabel(pipelineTone)} detail={`${health.jobs.queued} 等待 · ${health.jobs.failed} 失败 · ${health.jobs.warnings} 告警`} tone={pipelineTone} />
       </section>
 
       <section className="ops-grid">
@@ -152,7 +151,7 @@ function JobMetricRow({
 
 function qqAuthLabel(status: HealthStatus['account']['qqAuthState']): string {
   if (status === 'active') return '有效'
-  if (status === 'expired') return '已过期'
+  if (status === 'expired') return '已冻结'
   return '未绑定'
 }
 

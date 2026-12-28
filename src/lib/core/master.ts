@@ -24,7 +24,7 @@ export async function openMaster(source: ResolvedMusicUrl, signal?: AbortSignal)
   })
   if (response.status !== 200 || !response.body) {
     await response.body?.cancel()
-    throw new Error('Audio download failed')
+    throw new Error('Audio download failed: ' + response.status)
   }
   const reader = response.body.getReader()
   let offset = 0

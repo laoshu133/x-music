@@ -34,7 +34,8 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
   const [error, setError] = useState('')
   const { summary, items } = jobs
   const available = items.filter(actionable).map(job => job.id)
-  const total = filter ? Object.values(summary.byType ?? {}).reduce((n, row) => n + (row[filter] ?? 0), 0) : summary.total
+  const total = filter === 'attention' ? summary.failed + summary.warnings - summary.authorizationAlerts.length
+    : filter ? Object.values(summary.byType ?? {}).reduce((n, row) => n + (row[filter] ?? 0), 0) : summary.total
 
   async function submit(action: keyof typeof actions, ids: number[]) {
     if (busy || !ids.length || !window.confirm(`确定对 ${ids.length} 条记录执行「${actions[action]}」？`)) return
@@ -46,6 +47,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
       })
       const skipped = result.skipped.length ? `，跳过 ${result.skipped.length} 条（${result.skipped[0].reason}）` : ''
       await load(action === 'retry' ? '' : filter, 0)
+      setDetail([])
       onMessage(`${actions[action]}：已处理 ${result.changed.length} 条${skipped}`)
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
@@ -62,12 +64,13 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
     <div className="jobs-layout">
       <section className="metric-grid">
         <MetricCard icon={RefreshCw} label="等待" value={String(summary.queued)} detail={`${summary.running} 进行中`} tone={summary.queued ? 'warn' : 'ok'} />
-        <MetricCard icon={CheckCircle2} label="已完成" value={String(summary.completed)} detail={`共 ${summary.total} 条记录`} tone="ok" />
-        <MetricCard icon={Activity} label="近 24 小时失败" value={String(summary.recentFailed)} detail={`更早失败 ${summary.failed - summary.recentFailed} 条`} tone={summary.recentFailed ? 'bad' : 'ok'} />
-        <MetricCard icon={AlertTriangle} label="任务告警" value={String(summary.warnings)} detail={summary.warnings ? '部分任务未完整执行' : '暂无告警'} tone={summary.warnings ? 'warn' : 'ok'} />
+        <MetricCard icon={CheckCircle2} label="近 24 小时完成" value={String(summary.recentCompleted)} detail={`共 ${summary.total} 条记录`} tone="ok" />
+        <MetricCard icon={Activity} label="待处理失败" value={String(summary.failed)} detail={`近 24 小时新增 ${summary.recentFailed} 条`} tone={summary.failed ? 'bad' : 'ok'} />
+        <MetricCard icon={AlertTriangle} label="当前告警" value={String(summary.warnings)} detail={summary.warnings ? '请查看待处理事项' : '暂无告警'} tone={summary.warnings ? 'warn' : 'ok'} />
       </section>
       <div className="toolbar job-tools">
         <select aria-label="按任务状态筛选" value={filter} disabled={busy} onChange={e => load(e.target.value, 0)}>
+          <option value="attention">待处理</option>
           <option value="">全部状态</option>
           {filters.map(status => <option key={status} value={status}>{statusLabel(status)}</option>)}
         </select>
@@ -76,6 +79,10 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
         {controls(selected)}
       </div>
       {error && !job && <p role="alert">{error}</p>}
+      {(!filter || filter === 'attention') && summary.authorizationAlerts.map(({ username, frozen }) =>
+        <div className="status" key={username}><strong>{username}</strong> · {frozen
+          ? 'QQ 授权已冻结，播放与后台任务已暂停。请重新登录或授权。'
+          : 'QQ 授权临近到期，尚未续期。请在首页重新授权。'}</div>)}
       <section className="jobs-table">
         <div className="job-row header">
           <span>编号</span><span>任务与说明</span><span>状态</span><span>尝试</span><span>更新时间</span>
@@ -100,7 +107,7 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
             </div>
           )
         })}
-        {!items.length && <p>暂无任务记录</p>}
+        {!items.length && <p>{filter === 'attention' ? '暂无其他待处理任务' : '暂无任务记录'}</p>}
       </section>
       <div className="toolbar job-tools">
         <span>共 {total} 条 · 第 {offset / 100 + 1} 页</span>
@@ -170,7 +177,7 @@ function ExecutionReport({ id, update }: { id: number; update: React.Dispatch<Re
     {report.current?.length === 0 && <p>目前没有过期或续期失败的账号。</p>}
     {rows?.map((row, i) => <div className="job-account" key={i}>
       <b>{row.username}</b>
-      <span className={['已过期', '续期未完成', '需手动授权'].includes(row.result ?? '') ? 'attention' : ''}>{row.result ?? '等待检查'}</span>
+      <span className={['已冻结', '已过期', '续期未完成', '需手动授权'].includes(row.result ?? '') ? 'attention' : ''}>{row.result ?? '等待检查'}</span>
       {'checkedAt' in row && row.checkedAt && <small>{formatDateTime(row.checkedAt)}</small>}
     </div>)}
     {['queued', 'running'].includes(item.status) && reload}

@@ -1,3 +1,5 @@
+import { ArchiveFailure } from '@/lib/core/archive-errors'
+import { preloadIssues, reconcilePreloads } from '@/lib/core/job-alerts'
 import { fileURLToPath } from 'node:url'
 import { db } from '@/lib/db'
 import { getAccountByUserId } from '@/lib/db/accounts'
@@ -27,11 +29,15 @@ function schedule(type: JobType, interval: number) {
 function maintain() {
   clearStaleRunningJobs({ olderThanSeconds, maxAttempts })
   failExhaustedQueuedJobs(maxAttempts)
+  reconcilePreloads()
   scheduleAuthorizationSweep()
   schedule('storage.cleanup', Number(process.env.WORKER_CLEANUP_INTERVAL_MS ?? 86400000))
 }
 
 async function execute(job: JobRow): Promise<JobReport> {
+  if (job.userId && getAccountByUserId(job.userId)?.qqAuthState === 'expired') {
+    return { skip: 'QQ 授权已冻结，已暂停账号任务' }
+  }
   switch (job.type) {
     case 'qq.auth.refresh':
       return sweepQQAuthorizations(readReport(job.id)?.accounts)
@@ -49,13 +55,15 @@ async function execute(job: JobRow): Promise<JobReport> {
       const [history, resources] = await Promise.all([activatePlayHistory(account), preloadMusicResources(account)])
       const counts = history.result
       const failed = resources?.failed.join('、')
+      const { cold, issues } = preloadIssues(account, resources?.failed ?? [])
       return {
         fields: {
           '最近播放': counts ? `新增 ${counts.pulled} 条，重复 ${counts.skipped - counts.invalid} 条，无效 ${counts.invalid} 条` : '拉取失败，保留本地历史',
           '已预载': resources?.loaded.join('、') || '无',
           '预载失败': failed || '无',
         },
-        warning: [history.warning, failed && failed + '预载失败'].filter(Boolean).join('。'),
+        coldFailures: cold, issues,
+        warning: [history.warning, issues.length && issues.join('、') + '预载失败'].filter(Boolean).join('。'),
       }
     }
     case 'storage.cleanup': {
@@ -84,7 +92,17 @@ export async function processJob(type: JobType) {
   try {
     commitReport(job, await execute(job))
   } catch (error) {
-    if (owns()) requeueJob(job.id, error, maxAttempts)
+    db.transaction(() => {
+      if (!owns()) return
+      if (error instanceof ArchiveFailure) {
+        const retry = error.retryable && job.attempts < maxAttempts
+        const fields = { ...error.fields, '处理方式': retry ? '等待自动重试' :
+          error.retryable ? '已达到重试上限' : '已停止自动重试，请检查原因后再试' }
+        db.prepare('INSERT OR REPLACE INTO job_reports(job_id,result_json) VALUES (?,?)')
+          .run(job.id, JSON.stringify({ fields }))
+        requeueJob(job.id, error, retry ? maxAttempts : 1, error.delaySeconds)
+      } else requeueJob(job.id, error, maxAttempts)
+    }).immediate()
   } finally {
     clearInterval(heartbeat)
   }
