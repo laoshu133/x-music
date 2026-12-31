@@ -69,6 +69,8 @@ function mockDav(t: TestContext, options: { best?: string; onDownload?: (url: UR
       return Response.json({ data: { url: 'https://cdn.example/' + quality } })
     }
     if (host === 'cdn.example') {
+      calls.push((init.method ?? 'GET') + ' CDN')
+      if (init.method === 'HEAD') return new Response(null, {status:200})
       const status = options.onDownload?.(new URL(url))
       if (status) return new Response(null, { status })
       const q = new URL(url).pathname.slice(1)
@@ -120,17 +122,17 @@ function mockDav(t: TestContext, options: { best?: string; onDownload?: (url: UR
   return { files, calls, qualities }
 }
 
-test('dedupe by target and semantic path, drop private metadata and reject changed destination', async (t) => {
+test('serialize by target and semantic path, drop private metadata and reject changed destination', async (t) => {
   const { calls } = mockDav(t)
   enqueueTrackArchive({
     ...input,
     musicInfo: { ...song, raw: { cookie: 'secret' }, img: 'https://cdn.example/?token=secret' },
   })
-  enqueueTrackArchive({ ...input, preferredQuality: '128k' })
+  enqueueTrackArchive(input)
   const rows = db.prepare("SELECT payload_json FROM jobs WHERE type='archive.track'").all() as {
     payload_json: string
   }[]
-  assert.equal(rows.length, 1)
+  assert.equal(rows.length, 2)
   assert.doesNotMatch(rows[0].payload_json, /secret|storage.example/)
   await assert.rejects(archiveTrack({ ...JSON.parse(rows[0].payload_json), target: 'changed' }))
   assert.equal(calls.length, 0)
@@ -228,7 +230,8 @@ test('worker records every quality and stops retrying a deterministic duration m
   assert.match(String(report.fields.FLAC), /时长不符.*204 秒/)
   assert.match(String(report.fields['320k']), /HTTP 404/)
   assert.match(String(report.fields['128k']), /HTTP 404/)
-  assert.doesNotMatch(JSON.stringify(report), /https:|token=|key=/)
+  assert.doesNotMatch(JSON.stringify(report.fields), /https:|token=|key=/)
+  assert.equal(report.sources[0].url, 'https://cdn.example/128k')
   assert.equal(files.size, 0)
 })
 
@@ -250,11 +253,11 @@ function queuePlayback(quality: '128k' | '320k' | 'flac', token = 'SECRET') {
 }
 
 function latestArchive() {
-  return db.prepare("SELECT status,archive_source,payload_json FROM jobs WHERE type='archive.track' ORDER BY id DESC LIMIT 1")
-    .get() as {status:string, archive_source:string|null, payload_json:string}
+  return db.prepare("SELECT id,status,payload_json FROM jobs WHERE type='archive.track' ORDER BY id DESC LIMIT 1")
+    .get() as {status:string, id:number, payload_json:string}
 }
 
-test('playback reuses one encrypted URL per quality, upgrades progressively and skips duplicates', async t => {
+test('playback retains task details, uses each link and skips equal or lower audio', async t => {
   const {processJob} = await import('@/worker/index')
   const options = {best:'128k', onDownload(u: URL) { downloads.push(u.searchParams.get('token')) }}
   const downloads: (string|null)[] = []
@@ -263,11 +266,10 @@ test('playback reuses one encrypted URL per quality, upgrades progressively and 
     options.best = quality
     queuePlayback(quality)
     const queued = latestArchive()
-    assert.ok(queued.archive_source)
-    assert.doesNotMatch(JSON.stringify(queued),/cdn.example|SECRET|PRIVATE/)
+    assert.equal(JSON.parse(queued.payload_json).playback.ekey,'PRIVATE')
     await processJob('archive.track')
     assert.equal(latestArchive().status,'completed')
-    assert.equal(latestArchive().archive_source,null)
+    assert.equal(JSON.parse(latestArchive().payload_json).playback.ekey,'PRIVATE')
     assert.equal(files.size,1)
   }
   assert.ok(files.has(paths.flac))
@@ -275,27 +277,39 @@ test('playback reuses one encrypted URL per quality, upgrades progressively and 
   assert.deepEqual(qualities,[])
 })
 
-test('queued tasks prefer higher quality and fresh links, running uploads defer upgrades', async t => {
+test('same song jobs stay distinct, run in order and never overlap', async t => {
   const {processJob} = await import('@/worker/index')
+  const {claimJobById, claimNextJob, getJob} = await import('@/lib/jobs')
+  const {describeJob} = await import('@/lib/core/job-report')
   const downloads: string[] = []
-  const options = {best:'320k', onDownload(u: URL) {
+  const options = {best:'128k', onDownload(u: URL) {
     downloads.push(u.search)
-    if (downloads.length === 1) queuePlayback('flac')
+    if (downloads.length === 1) {
+      queuePlayback('320k','third')
+      assert.equal(claimNextJob({type:'archive.track'}),null)
+    }
   }}
   const {files,qualities} = mockDav(t,options)
-  queuePlayback('128k')
-  queuePlayback('320k')
-  queuePlayback('320k','fresh')
-  assert.equal(queuePlayback('128k'),false)
+  queuePlayback('128k','first')
+  const first = latestArchive()
+  queuePlayback('flac','second')
+  const second = latestArchive()
+  assert.notEqual(first.id,second.id)
+  assert.equal(claimJobById({id:second.id}),null)
   await processJob('archive.track')
   assert.ok(files.has(paths.mp3))
-  assert.equal(latestArchive().status,'queued')
+  assert.equal(getJob(first.id)?.status,'completed')
+  assert.equal(getJob(second.id)?.status,'queued')
+  const report = describeJob(getJob(first.id)!)
+  assert.equal(report.sources[0].url,'https://cdn.example/128k?token=first')
+  assert.equal(report.sources[0].ekey,'PRIVATE')
   options.best = 'flac'
   await processJob('archive.track')
-  assert.deepEqual(downloads,['?token=fresh','?token=SECRET'])
+  await processJob('archive.track')
+  assert.deepEqual(downloads,['?token=first','?token=second'])
   assert.deepEqual(qualities,[])
   assert.deepEqual([...files.keys()],[paths.flac])
-  assert.equal(latestArchive().archive_source,null)
+  assert.equal(latestArchive().status,'completed')
 })
 
 for (const status of [401,403,410]) {
@@ -306,7 +320,7 @@ for (const status of [401,403,410]) {
     await processJob('archive.track')
     assert.deepEqual(qualities,['flac'])
     assert.ok(files.has(paths.flac))
-    assert.equal(latestArchive().archive_source,null)
+    assert.equal(JSON.parse(latestArchive().payload_json).playback.ekey,'PRIVATE')
   })
 }
 
@@ -323,7 +337,7 @@ test('temporary CDN failures retry the original URL, expired fallback runs at mo
   await processJob('archive.track')
   assert.deepEqual(qualities,['flac','320k','128k'])
   assert.equal(latestArchive().status,'failed')
-  assert.equal(latestArchive().archive_source,null)
+  assert.equal(JSON.parse(latestArchive().payload_json).playback.ekey,'PRIVATE')
 })
 
 test('explicit expiry goes straight to highest quality and retains descending fallback', async t => {
@@ -337,7 +351,7 @@ test('explicit expiry goes straight to highest quality and retains descending fa
   assert.ok(files.has(paths.mp3))
 })
 
-test('pending links are cleared on cancellation and are never reused after a target change', async () => {
+test('pending links remain in task details after cancellation and are never reused after a target change', async () => {
   const {rememberPlayback,playbackSource} = await import('@/lib/core/playback-source')
   const source = {source:'tx' as const, songmid:song.songmid,quality:'320k' as const,url:'https://cdn.example/320k'}
   const context = {client:'test'}
@@ -349,5 +363,40 @@ test('pending links are cleared on cancellation and are never reused after a tar
   assert.equal(playbackSource(account,song.songmid,context),source)
   queuePlayback('320k')
   db.prepare("UPDATE jobs SET status='skipped' WHERE type='archive.track' AND status='queued'").run()
-  assert.equal(latestArchive().archive_source,null)
+  assert.equal(JSON.parse(latestArchive().payload_json).playback.ekey,'PRIVATE')
+})
+
+test('expired low-quality link resolves FLAC before comparing an existing 320k file', async t => {
+  const {processJob} = await import('@/worker/index')
+  const {files, qualities, calls} = mockDav(t, {best:'flac'})
+  files.set(paths.mp3, mp3(true))
+  enqueueTrackArchive({...input, reason:'playback_completed'}, {
+    source:'tx', songmid:song.songmid, quality:'128k', expiresAt:new Date(0), url:'https://cdn.example/expired',
+  })
+  await processJob('archive.track')
+  assert.equal(calls[0], 'HEAD CDN')
+  assert.deepEqual(qualities, ['flac'])
+  assert.deepEqual([...files.keys()], [paths.flac])
+  assert.equal(JSON.parse(latestArchive().payload_json).replacement.quality, 'flac')
+})
+
+test('valid lower-quality link skips audio GET when the destination already has a better file', async t => {
+  const {processJob} = await import('@/worker/index')
+  const {files, qualities, calls} = mockDav(t, {best:'128k'})
+  files.set(paths.mp3,mp3(true))
+  queuePlayback('128k')
+  await processJob('archive.track')
+  assert.equal(calls[0], 'HEAD CDN')
+  assert.ok(!calls.includes('GET CDN'))
+  assert.deepEqual(qualities, [])
+  assert.equal(latestArchive().status, 'completed')
+})
+
+test('a higher quality may replace a larger file after validation', async t => {
+  const {files} = mockDav(t, {best:'flac'})
+  const previous = NodeID3.update({composer: 'a'.repeat(120000)}, mp3()) as Buffer
+  files.set(paths.mp3, previous)
+  await archiveTrack(input)
+  assert.deepEqual([...files.keys()], [paths.flac])
+  assert.ok(files.get(paths.flac)!.length < previous.length)
 })

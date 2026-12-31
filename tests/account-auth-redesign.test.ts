@@ -40,7 +40,7 @@ test('new account architecture isolates QQ and user-owned sync state', () => {
       enqueueTrackArchive({userId, source:'tx', songmid:song.songmid, musicInfo:song, reason:'manual'})
     }
     const jobs = db.prepare("SELECT user_id FROM jobs WHERE type = 'archive.track'").all()
-    assert.deepEqual(jobs.map(row => row.user_id), [first.user.id])
+    assert.deepEqual(jobs.map(row => row.user_id), [first.user.id, first.user.id])
     for (const table of ['track_files','sync_events','user_track_sync_requests','user_favorites','subsonic_playlists']) {
       assert.equal(db.prepare("SELECT 1 FROM sqlite_master WHERE name=?").get(table), undefined)
     }

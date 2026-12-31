@@ -114,7 +114,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
   status TEXT NOT NULL,
   dedupe_key TEXT,
-  archive_source TEXT,
   payload_json TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   error TEXT,
@@ -123,12 +122,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CHECK ((scope = 'global' AND user_id IS NULL) OR (scope = 'user' AND user_id IS NOT NULL))
 );
-
-CREATE TRIGGER IF NOT EXISTS clear_archive_source AFTER UPDATE OF status ON jobs
-WHEN NEW.archive_source IS NOT NULL AND NEW.status NOT IN ('queued','running')
-BEGIN
-  UPDATE jobs SET archive_source=NULL WHERE id=NEW.id;
-END;
 
 CREATE TABLE IF NOT EXISTS job_reports (
   job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
@@ -175,8 +168,11 @@ CREATE TABLE IF NOT EXISTS resource_cache (
 CREATE INDEX IF NOT EXISTS idx_resource_cache_source_type
   ON resource_cache(source, resource_type, updated_at);
 
-CREATE UNIQUE INDEX IF NOT EXISTS jobs_pending ON jobs(type, IFNULL(user_id,''), dedupe_key)
-  WHERE status IN ('queued','running') AND dedupe_key IS NOT NULL;
+DROP INDEX IF EXISTS jobs_pending;
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_pending_unique ON jobs(type, IFNULL(user_id,''), dedupe_key)
+  WHERE type!='archive.track' AND status IN ('queued','running') AND dedupe_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS jobs_archive_queue ON jobs(user_id, dedupe_key, id)
+  WHERE type='archive.track' AND status IN ('queued','running');
 CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(type,status,next_run_at,attempts,created_at);
 CREATE INDEX IF NOT EXISTS idx_play_binding ON play_events(user_id,binding,track_id,played_at);
 

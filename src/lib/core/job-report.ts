@@ -1,3 +1,4 @@
+import type { ArchiveTrackJobPayload } from './archive'
 import { db } from '@/lib/db'
 import { listAccounts } from '@/lib/db/accounts'
 import { normalizeDbDateTime } from '@/lib/db/time'
@@ -43,12 +44,13 @@ const descriptions: Record<string, string> = {
   'library.refresh': '合并最近 100 条播放记录，预载收藏、歌单和推荐。',
   'storage.cleanup': '清理过期缓存、转存临时目录和会话，保留 WebDAV 文件。',
   'history.report': '将本次播放同步到 QQ 音乐，跳过已同步记录。',
-  'archive.track': '检查 WebDAV 中的已有文件，按可用音质转存或升级。',
+  'archive.track': '先确认音频地址，再检查 WebDAV。已有同等或更高音质时跳过转存。',
 }
 
 export function describeJob(job: JobRow) {
   const report = readReport(job.id)
   const fields: Record<string, string | number> = {}
+  const sources: {label:string; quality:string; url:string; ekey?:string}[] = []
   const payload = (job.payload ?? {}) as {eventId?: number; reason?: string; preferredQuality?: string; musicInfo?: {name?: string; singer?: string}}
   let playedAt: string | undefined
   if (job.userId) {
@@ -65,10 +67,15 @@ export function describeJob(job: JobRow) {
     }
   }
   if (job.type === 'archive.track') {
+    const { playback, replacement } = payload as Partial<ArchiveTrackJobPayload>
+    for (const [label, audio] of [['播放音源', playback], ['重新取址', replacement]] as const) {
+      if (audio) sources.push({ label, quality: audio.quality, url: audio.url, ekey: audio.ekey })
+    }
     const song = [payload.musicInfo?.name, payload.musicInfo?.singer].filter(s => typeof s === 'string').join(' · ')
     if (song) fields['歌曲'] = publicJobError(song)
-    if (payload.preferredQuality && ['flac', '320k', '128k'].includes(payload.preferredQuality)) {
-      fields['播放源音质'] = payload.preferredQuality.toUpperCase()
+    const quality = playback?.quality ?? payload.preferredQuality
+    if (quality && ['flac', '320k', '128k'].includes(quality)) {
+      fields['播放源音质'] = quality.toUpperCase()
     }
     if (payload.reason) fields['触发方式'] = payload.reason === 'manual' ? '手动转存' : '播放达标'
   }
@@ -78,7 +85,7 @@ export function describeJob(job: JobRow) {
     .filter(a => a.status === 'active' && (a.qqAuthState === 'expired' || a.qqRenewalFailed))
     .map(a => ({username: a.username, result: a.qqAuthState === 'expired' ? '已过期' : '续期未完成'})) : undefined
   return {
-    description: descriptions[job.type] ?? '已停用的历史任务',
+    sources, description: descriptions[job.type] ?? '已停用的历史任务',
     fields: { ...fields, ...report?.fields }, playedAt, accounts, current,
     historical, waiting: Boolean(report?.delay && job.status === 'queued' && !job.error),
   }

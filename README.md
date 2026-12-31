@@ -91,7 +91,7 @@ The standalone output of `npm run build` excludes local environment files and th
 
 Set a writable directory such as `https://user:password@host/dav/music` in your account settings. URL-encode special characters in credentials. Both web and worker containers need access. WebDAV is the only external storage option.
 
-The worker and both players use `artist/album/artist - title.ext`, matching lyrics and album artwork. The worker reuses the original playback URL. Subsequent higher-quality plays can upgrade the file. Manual jobs and expired links (401/403/410) try FLAC, 320 kbps MP3, then 128 kbps MP3. A verified larger FLAC can replace an MP3. Conflicting files are protected. No library scan or upload index is required.
+The worker and both players use `artist/album/artist - title.ext`, matching lyrics and album artwork. Each qualifying play queues an independent job. Jobs for the same song or path run in order. The worker checks the playback URL first and requests the highest available quality if it is invalid. It then skips equal or higher quality files and verifies upgrades before removing older files. Playback URLs and media keys remain in plaintext in task details until the task is deleted. Restrict administrator and backup access. Conflicting files are protected. No library scan or upload index is required.
 
 Leave the field empty to disable automatic transfers and fallback playback. Existing files remain in place.
 

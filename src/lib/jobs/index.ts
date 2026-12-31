@@ -126,6 +126,14 @@ export function getJob<TPayload = unknown>(id: number): JobRow<TPayload> | null 
   return record ? parseJobRecord<TPayload>(record) : null
 }
 
+// Serialize a song and its destination, including during backoff. Claiming is a single SQLite write.
+const archiveTurn = `(jobs.type!='archive.track' OR NOT EXISTS (
+  SELECT 1 FROM jobs prior WHERE prior.type='archive.track' AND prior.user_id IS jobs.user_id
+    AND prior.status IN ('queued','running') AND (prior.id < jobs.id OR prior.status='running')
+    AND (prior.dedupe_key=jobs.dedupe_key OR
+      json_extract(prior.payload_json,'$.songmid')=json_extract(jobs.payload_json,'$.songmid'))
+))`
+
 export function claimNextJob<TPayload = unknown>(
   options: ClaimJobOptions,
 ): JobRow<TPayload> | null {
@@ -144,6 +152,7 @@ export function claimNextJob<TPayload = unknown>(
       WHERE type = @type
         AND status = 'queued'
         AND attempts < @maxAttempts
+        AND ${archiveTurn}
         AND (next_run_at IS NULL OR next_run_at <= CURRENT_TIMESTAMP)
       ORDER BY created_at ASC, id ASC
       LIMIT 1
@@ -172,6 +181,7 @@ export function claimJobById<TPayload = unknown>(
     WHERE id = @id
       AND status = 'queued'
       AND attempts < @maxAttempts
+      AND ${archiveTurn}
       AND (@type IS NULL OR type = @type)
     RETURNING *
   `).get({

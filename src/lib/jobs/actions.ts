@@ -44,7 +44,7 @@ export function applyJobAction(input: { action: Action; ids: number[] }) {
         // Copy only the stored payload. A successful run closes earlier failures for this subject.
         db.prepare(`INSERT INTO jobs(type,scope,user_id,status,payload_json,dedupe_key)
           SELECT type,scope,user_id,'queued',
-            CASE WHEN type='archive.track' THEN json_set(json_remove(payload_json,'$.preferredQuality'),'$.reason','manual')
+            CASE WHEN type='archive.track' THEN json_set(json_remove(payload_json,'$.preferredQuality','$.playback','$.replacement'),'$.reason','manual')
             ELSE payload_json END,dedupe_key FROM jobs WHERE id=?`).run(id)
       } else {
         db.prepare('UPDATE jobs SET status=? WHERE id=?').run(input.action === 'archive' ? 'archived' : 'ignored', id)

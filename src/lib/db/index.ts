@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import Database from 'better-sqlite3'
+import { decryptSecret } from '@/lib/security'
 import { appConfig } from '@/lib/config'
 
 const schemaVersion = 3
@@ -60,8 +61,15 @@ export const db = withDatabaseInitLock(() => {
         OR key IN ('qq.syncFavorites','qq.enabled','qq.syncPlaylists','qq.syncPlayHistory');
     `)
     const jobColumns = database.pragma('table_info(jobs)') as {name: string}[]
-    if (jobColumns.length && !jobColumns.some(c => c.name === 'archive_source')) {
-      database.exec('ALTER TABLE jobs ADD COLUMN archive_source TEXT')
+    if (jobColumns.some(c => c.name === 'archive_source')) {
+      const rows = database.prepare('SELECT id, archive_source FROM jobs WHERE archive_source IS NOT NULL').all() as
+        {id: number; archive_source: string}[]
+      const migrate = database.prepare("UPDATE jobs SET payload_json=json_set(payload_json,'$.playback',json(?)) WHERE id=?")
+      for (const row of rows) {
+        const { resolved } = JSON.parse(decryptSecret(row.archive_source))
+        migrate.run(JSON.stringify(resolved), row.id)
+      }
+      database.exec('DROP TRIGGER IF EXISTS clear_archive_source; ALTER TABLE jobs DROP COLUMN archive_source')
     }
     const renewalColumns = database.pragma('table_info(qq_renewals)') as {name: string}[]
     if (renewalColumns.length && !renewalColumns.some(c => c.name === 'key_refresh_at')) {

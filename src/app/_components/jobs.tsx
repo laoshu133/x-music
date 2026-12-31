@@ -248,6 +248,13 @@ function ExecutionReport({ id, update }: { id: number; update: React.Dispatch<Re
       <div><dt>创建时间</dt><dd>{formatDateTime(item.createdAt)}</dd></div>
       {item.nextRunAt && <div><dt>{report.waiting ? '下一账号' : '下次执行'}</dt><dd>{formatDateTime(item.nextRunAt)}</dd></div>}
     </dl>
+    {report.sources.map(source => <details key={source.label}>
+      <summary>{source.label} · {source.quality.toUpperCase()}</summary>
+      <dl>
+        <div><dt>音频地址</dt><dd>{source.url}</dd></div>
+        {source.ekey && <div><dt>解密信息</dt><dd>{source.ekey}</dd></div>}
+      </dl>
+    </details>)}
     {report.historical && <p>此任务未保存执行明细。</p>}
     {accounts && <strong>执行时记录 · 已检查 {accounts.filter(a => a.result).length} / {accounts.length} 个账号</strong>}
     {report.current && <strong>当前待处理账号 · 仅供排查，非执行时记录</strong>}
