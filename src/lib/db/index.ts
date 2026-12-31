@@ -59,6 +59,10 @@ export const db = withDatabaseInitLock(() => {
       DELETE FROM app_settings WHERE key LIKE 'subsonic.comment.%'
         OR key IN ('qq.syncFavorites','qq.enabled','qq.syncPlaylists','qq.syncPlayHistory');
     `)
+    const renewalColumns = database.pragma('table_info(qq_renewals)') as {name: string}[]
+    if (renewalColumns.length && !renewalColumns.some(c => c.name === 'key_refresh_at')) {
+      database.exec('ALTER TABLE qq_renewals ADD COLUMN key_refresh_at INTEGER; DROP TRIGGER IF EXISTS qq_renewal_changed')
+    }
     database.exec(fs.readFileSync(schemaPath, 'utf8'))
     // Retire legacy update jobs without losing their history or retrying them on restart.
     database.prepare(`UPDATE jobs SET status='archived', next_run_at=NULL

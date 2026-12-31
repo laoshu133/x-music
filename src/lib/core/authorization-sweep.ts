@@ -4,7 +4,7 @@ import { getAccountByUserId, listAccounts } from '@/lib/db/accounts'
 import { createJob } from '@/lib/jobs'
 import { logServiceEvent } from '@/lib/request-log'
 import { accountScope } from './account-scope'
-import { refreshAccountQQAuthorization } from './qq-authorization'
+import { refreshAccountQQAuthorization, renewalFailureDetail, shouldRefreshAccountQQAuthorization } from './qq-authorization'
 import { canRenew } from './renewal'
 
 export interface SweepAccount {
@@ -13,6 +13,7 @@ export interface SweepAccount {
   username: string
   result?: '已过期' | '已冻结' | '续期未完成' | '已更新' | '无需更新' | '需手动授权' | '正在授权，已跳过' | '账号已变更，已跳过'
   checkedAt?: string
+  detail?: string
 }
 
 export function scheduleAuthorizationSweep() {
@@ -55,16 +56,21 @@ export async function sweepQQAuthorizations(accounts = participants()) {
       row.result = '正在授权，已跳过'
     } else if (!canRenew(account.qqCookie)) {
       row.result = '需手动授权'
+    } else if (!shouldRefreshAccountQQAuthorization(account)) {
+      row.result = '无需更新'
+      row.detail = '尚未到续期时间'
     } else {
       if (requested) return { accounts, delay: randomInt(60, 601) }
       requested = true
       try {
         const updated = await refreshAccountQQAuthorization(account)
         row.result = updated.account.qqRenewalFailed ? '续期未完成' : updated.result.changed ? '已更新' : '无需更新'
-      } catch {
+        if (updated.account.qqRenewalFailed) row.detail = '授权到期时间未延长'
+      } catch (error) {
         const current = getAccountByUserId(row.userId)
-        row.result = !current || accountScope(current) !== row.scope ? '账号已变更，已跳过'
+        row.result = !current || current.qqCookie !== account.qqCookie || accountScope(current) !== row.scope ? '账号已变更，已跳过'
           : current.qqAuthState === 'expired' ? '已冻结' : '续期未完成'
+        if (row.result !== '账号已变更，已跳过') row.detail = renewalFailureDetail(error)
       }
     }
     row.checkedAt = new Date().toISOString()

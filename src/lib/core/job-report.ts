@@ -39,7 +39,7 @@ export function commitReport(job: JobRow, report: JobReport) {
 }
 
 const descriptions: Record<string, string> = {
-  'qq.auth.refresh': '每日任务入队后随机等待 1–30 分钟，之后各账号间随机间隔 1–10 分钟。',
+  'qq.auth.refresh': '每天检查授权，仅在需要时续期。不同账号的续期请求间隔 1–10 分钟。',
   'library.refresh': '合并最近 100 条播放记录，预载收藏、歌单和推荐。',
   'storage.cleanup': '清理过期缓存、转存临时目录和会话，保留 WebDAV 文件。',
   'history.report': '将本次播放同步到 QQ 音乐，跳过已同步记录。',
@@ -69,7 +69,7 @@ export function describeJob(job: JobRow) {
     if (song) fields['歌曲'] = publicJobError(song)
     if (payload.reason) fields['触发方式'] = payload.reason === 'manual' ? '手动转存' : '播放达标'
   }
-  const accounts = report?.accounts?.map(({username, result, checkedAt}) => ({username, result, checkedAt}))
+  const accounts = report?.accounts?.map(({username, result, checkedAt, detail}) => ({username, result, checkedAt, detail}))
   const historical = !report && !['queued','running','failed','skipped'].includes(job.status)
   const current = historical && job.type === 'qq.auth.refresh' ? listAccounts()
     .filter(a => a.status === 'active' && (a.qqAuthState === 'expired' || a.qqRenewalFailed))

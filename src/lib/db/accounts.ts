@@ -21,6 +21,7 @@ export interface AccountRecord {
   qqmusicKey?: string
   qqAuthState: 'missing' | 'active' | 'expired'
   qqRenewalFailed?: boolean
+  qqKeyRefreshAt?: number
   qqAuthCheckedAt?: string
   qqAuthError?: string
   embyUsername: string
@@ -64,6 +65,7 @@ interface AccountRow {
   qqmusic_key: string | null
   auth_state: string | null
   renewal_failed: number | null
+  key_refresh_at: number | null
   auth_checked_at: string | null
   auth_error: string | null
   player_password_encrypted: string
@@ -130,7 +132,7 @@ const accountSelect = `
     q.encrypted_uin,
     q.qqmusic_key,
     q.auth_state,
-    r.failed AS renewal_failed,
+    r.failed AS renewal_failed, r.key_refresh_at,
     q.auth_checked_at,
     q.auth_error,
     e.player_password_encrypted,
@@ -403,6 +405,7 @@ function rowToAccount(row: AccountRow): AccountRecord {
     qqmusicKey: row.qqmusic_key ?? undefined,
     qqAuthState,
     qqRenewalFailed: Boolean(row.renewal_failed),
+    qqKeyRefreshAt: row.key_refresh_at ?? undefined,
     qqAuthCheckedAt: normalizeOptionalDbDateTime(row.auth_checked_at),
     qqAuthError: qqAuthState === 'expired' ? 'QQ 音乐授权已冻结，请重新登录或授权。' : undefined,
     embyUsername: row.username,

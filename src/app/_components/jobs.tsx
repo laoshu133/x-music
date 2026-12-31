@@ -254,7 +254,10 @@ function ExecutionReport({ id, update }: { id: number; update: React.Dispatch<Re
     {report.current?.length === 0 && <p>目前没有过期或续期失败的账号。</p>}
     {rows?.map((row, i) => <div className="job-account" key={i}>
       <b>{row.username}</b>
-      <span className={['已冻结', '已过期', '续期未完成', '需手动授权'].includes(row.result ?? '') ? 'attention' : ''}>{row.result ?? '等待检查'}</span>
+      <span className={['已冻结', '已过期', '续期未完成', '需手动授权'].includes(row.result ?? '') ? 'attention' : ''}>
+        {row.result ?? '等待检查'}
+        {'detail' in row && row.detail && <small><br />{row.detail}</small>}
+      </span>
       {'checkedAt' in row && row.checkedAt && <small>{formatDateTime(row.checkedAt)}</small>}
     </div>)}
     {['queued', 'running'].includes(item.status) && reload}

@@ -14,7 +14,7 @@ import { refreshQQMusickey, type QQMusickeyRefreshResult } from '@/lib/qq/sessio
 
 const defaultRefreshWindowMs = Number(process.env.QQ_AUTH_AUTO_REFRESH_WINDOW_MS ?? 7 * 24 * 60 * 60 * 1000)
 const defaultRefreshMinIntervalMs = Number(process.env.QQ_AUTH_AUTO_REFRESH_MIN_INTERVAL_MS ?? 6 * 60 * 60 * 1000)
-const defaultRefreshMaxAgeMs = Number(process.env.QQ_AUTH_AUTO_REFRESH_MAX_AGE_MS ?? 24 * 60 * 60 * 1000)
+const defaultRefreshMaxAgeMs = Number(process.env.QQ_AUTH_AUTO_REFRESH_MAX_AGE_MS ?? 48 * 60 * 60 * 1000)
 const lastRefreshAttemptByUser = new Map<string, number>()
 
 export interface QQAuthorizationRefreshResult {
@@ -72,6 +72,7 @@ function refreshAuthorization(account: AccountRecord) {
       // An explicit rejection is different from an unavailable network or an unchanged expiry.
       if (error instanceof QQMusicError && error.status === 401) freezeAuthorization(current)
       else saveRenewal(current, true)
+      logServiceEvent('qq_renewal_error', { userId: current.userId, detail: renewalFailureDetail(error) }, 'error')
     }).immediate()
     throw error
   }).finally(() => {
@@ -100,12 +101,15 @@ async function renew(
     const state = qqAuthorizationState(result.uin, result.cookie, 'active')
     if (state !== 'active' || (current.qqAuthState === 'expired' &&
       (result.upstreamCode !== 0 || !(result.keyRefreshed || (result.accessTokenExpiresAt && result.tokenRefreshed))))) {
-      throw new QQMusicError('QQ 音乐授权已过期，请在首页重新授权。', 401, { code: 'QQ_AUTH_EXPIRED' })
+      // Reject an unusable replacement without revoking credentials that still work.
+      throw new QQMusicError('QQ 续期未返回有效的新凭据', 502, {
+        reason: '未返回有效密钥', upstreamRequestCode: result.upstreamCode,
+      })
     }
     const updated = updateAccountQQCookie(account.userId, result.cookie)!
     const before = expiryMs(account.qqCookie)
     const after = expiryMs(updated.qqCookie)
-    saveRenewal(updated, after - Date.now() <= warningWindow && after <= before)
+    saveRenewal(updated, after - Date.now() <= warningWindow && after <= before, result)
     return getAccountByUserId(account.userId)!
   }).immediate()
   return {
@@ -114,8 +118,40 @@ async function renew(
   }
 }
 
-function saveRenewal(account: AccountRecord, failed: boolean) {
-  db.prepare('UPDATE qq_renewals SET failed=? WHERE user_id=?').run(Number(failed), account.userId)
+export function renewalFailureDetail(error: unknown): string {
+  if (!(error instanceof QQMusicError)) {
+    return error instanceof Error && error.name === 'TimeoutError' ? '续期请求超时' : '续期请求未完成'
+  }
+  const payload = error.payload as Record<string, unknown> | undefined
+  const detail = [error.status === 401 ? '授权失效' : '续期失败']
+  if (error.status && !payload?.reason) detail.push('状态码 ' + error.status)
+  if (typeof payload?.reason === 'string' && ['账号不匹配', 'QQ 明确拒绝授权', '未返回有效密钥', 'QQ 续期接口异常'].includes(payload.reason)) {
+    detail.push(payload.reason)
+  }
+  if (Number.isSafeInteger(payload?.upstreamCode)) detail.push('总码 ' + payload?.upstreamCode)
+  if (Number.isSafeInteger(payload?.upstreamRequestCode)) detail.push('业务码 ' + payload?.upstreamRequestCode)
+  return detail.join(' · ')
+}
+
+function saveRenewal(account: AccountRecord, failed: boolean, result?: QQMusickeyRefreshResult) {
+  if (!result) {
+    db.prepare('UPDATE qq_renewals SET failed=1 WHERE user_id=?').run(account.userId)
+    return
+  }
+  const now = Date.parse(result.refreshedAt)
+  const deadlines: number[] = []
+  const { needRefreshKeyIn, keyExpiresIn } = result
+  if (needRefreshKeyIn && Number.isSafeInteger(needRefreshKeyIn) && needRefreshKeyIn > 0) {
+    deadlines.push(now + needRefreshKeyIn * 1000)
+  }
+  // Allow one daily sweep before expiry, or half a lifetime for short-lived keys.
+  if (keyExpiresIn && Number.isSafeInteger(keyExpiresIn) && keyExpiresIn > 0) {
+    const ttl = keyExpiresIn * 1000
+    deadlines.push(now + ttl - Math.min(86400000, ttl / 2))
+  }
+  const due = Math.min(...deadlines)
+  db.prepare('UPDATE qq_renewals SET failed=?, key_refresh_at=? WHERE user_id=?')
+    .run(Number(failed), Number.isFinite(due) && due < 8.64e15 ? due : null, account.userId)
 }
 
 export async function refreshAccountQQAuthorizationIfNeeded(
@@ -158,9 +194,7 @@ export async function refreshAccountQQAuthorizationIfNeeded(
     logServiceEvent('qq_auth_refresh_failed', {
       userId: account.userId,
       reason: decision.reason,
-      error: error instanceof Error ? error.message : String(error),
-      status: error instanceof QQMusicError ? error.status : undefined,
-      payload: summarizeRefreshErrorPayload(error),
+      detail: renewalFailureDetail(error),
     }, 'error')
     return {
       account,
@@ -191,6 +225,7 @@ export interface QQAuthorizationRefreshDecision {
     | 'missing-musickey'
     | 'near-access-token-expiry'
     | 'session-age'
+    | 'key-refresh-due'
     | 'outside-refresh-window'
     | 'recently-attempted'
     | 'fresh-session'
@@ -231,6 +266,11 @@ export function getAccountQQAuthorizationRefreshDecision(
   const expiresAt = parseQQAccessTokenExpiresAt(account.qqCookie)
   const expiresAtMs = expiresAt ? Date.parse(expiresAt) : NaN
   const refreshWindowMs = options.refreshWindowMs ?? defaultRefreshWindowMs
+  if (account.qqKeyRefreshAt && !(expiresAtMs - now <= refreshWindowMs)) {
+    const due = now >= account.qqKeyRefreshAt
+    return { shouldRefresh: due, reason: due ? 'key-refresh-due' : 'fresh-session',
+      nextAllowedAt: new Date(account.qqKeyRefreshAt).toISOString() }
+  }
   const age = getAccountQQAuthorizationAge(account, now)
   const maxAgeMs = options.maxAgeMs ?? defaultRefreshMaxAgeMs
   if (Number.isFinite(expiresAtMs)) {
@@ -302,8 +342,10 @@ function getAccountQQAuthorizationAge(account: AccountRecord, now: number): {
   musickeyCreatedAt?: string
 } | undefined {
   const musickeyCreatedAt = parseQQMusickeyCreatedAt(account.qqCookie)
+  if (musickeyCreatedAt) {
+    return { basis: 'musickey-created-at', ageMs: Math.max(0, now - Date.parse(musickeyCreatedAt)), musickeyCreatedAt }
+  }
   const candidates: Array<{ basis: NonNullable<QQAuthorizationRefreshDecision['ageBasis']>; value?: string }> = [
-    { basis: 'musickey-created-at', value: musickeyCreatedAt },
     { basis: 'last-login-at', value: account.lastLoginAt },
     { basis: 'updated-at', value: account.updatedAt },
   ]
@@ -324,14 +366,4 @@ function getAccountQQAuthorizationAge(account: AccountRecord, now: number): {
   }
 
   return undefined
-}
-
-function summarizeRefreshErrorPayload(error: unknown): unknown {
-  if (!(error instanceof QQMusicError) || !error.payload || typeof error.payload !== 'object') return undefined
-  const payload = error.payload as Record<string, unknown>
-  return {
-    code: payload.code,
-    actionable: payload.actionable,
-    traceid: payload.traceid,
-  }
 }

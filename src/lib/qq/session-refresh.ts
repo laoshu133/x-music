@@ -9,7 +9,11 @@ import { QQMusicError, qqPost } from './http'
 
 type RefreshMusickeyResponse = {
   code?: number
+  message?: string
+  msg?: string
   QQRefreshKey?: {
+    message?: string
+    msg?: string
     code?: number
     data?: {
       musickey?: string
@@ -51,7 +55,7 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
   const login = requireQQLoginState(input)
   const musickey = login.qqmusicKey
   if (!musickey) {
-    throw new QQMusicError('QQ Music key is required to refresh authorization', 401, {
+    throw new QQMusicError('QQ Music key is required to refresh authorization', 409, {
       actionable: '重新完成 QQ 授权登录，或导入包含 qm_keyst/qqmusic_key 的 Cookie。',
     })
   }
@@ -62,8 +66,8 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
   const openid = cookies.get('psrf_qqopenid')
   const unionid = cookies.get('psrf_qqunionid')
   if (!accessToken || !refreshToken || !openid) {
-    throw new QQMusicError('QQ Music refresh credentials are incomplete', 401, {
-      code: 'QQ_AUTH_EXPIRED',
+    throw new QQMusicError('QQ Music refresh credentials are incomplete', 409, {
+      code: 'QQ_REFRESH_INCOMPLETE',
       actionable: '重新完成 QQ 授权登录，以取得 access token、refresh token 和 openid。',
       hasAccessToken: Boolean(accessToken),
       hasRefreshToken: Boolean(refreshToken),
@@ -150,12 +154,16 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
       || refreshData?.refresh_key,
     )
   if (!accountMatches || data.code !== 0 || (data.QQRefreshKey?.code !== 0 && !noRefreshNeeded) || (!nextMusickey && !noRefreshNeeded)) {
-    throw new QQMusicError('QQ Music key refresh failed', 401, {
-      code: upstreamCode,
-      actionable: 'QQ 音乐没有返回新的 musickey，请重新完成 QQ 授权登录。',
-      upstreamCode: data.code,
-      response: data,
-      traceid: data.QQRefreshKey?.traceid,
+    // An unknown business code or a partial response does not prove revocation.
+    const messages = [data.message, data.msg, data.QQRefreshKey?.message, data.QQRefreshKey?.msg,
+      refreshData?.errMsg, refreshData?.errtip]
+    const rejected = accountMatches && (data.code === 401 || upstreamCode === 401 || messages.some(isLoginRejection))
+    throw new QQMusicError('QQ Music key refresh failed', rejected ? 401 : 502, {
+      code: rejected ? 'QQ_AUTH_EXPIRED' : 'QQ_REFRESH_FAILED',
+      reason: !accountMatches ? '账号不匹配' : rejected ? 'QQ 明确拒绝授权'
+        : data.code === 0 && (upstreamCode === 0 || upstreamCode === 1000) ? '未返回有效密钥' : 'QQ 续期接口异常',
+      upstreamCode: Number.isSafeInteger(data.code) ? data.code : undefined,
+      upstreamRequestCode: Number.isSafeInteger(data.QQRefreshKey?.code) ? data.QQRefreshKey?.code : undefined,
     })
   }
 
@@ -196,6 +204,13 @@ export async function refreshQQMusickey(input: { cookie?: string } = {}): Promis
     keyExpiresIn: refreshData?.keyExpiresIn,
     needRefreshKeyIn: refreshData?.needRefreshKeyIn,
   }
+}
+
+function isLoginRejection(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const text = value.trim()
+  return /^请(?:重新|先)?登录[。！!]?$/.test(text)
+    || /^(?:登录态|登录凭证|授权|凭证|令牌|access_token|refresh_token)(?:已)?(?:失效|过期|被撤销)(?:[，,。！!].*)?$/i.test(text)
 }
 
 function normalizeAccessTokenExpiry(value: number | undefined, nowSeconds: number): number | undefined {

@@ -47,7 +47,8 @@ CREATE TABLE IF NOT EXISTS qq_authorizations (
 
 CREATE TABLE IF NOT EXISTS qq_renewals (
   user_id TEXT PRIMARY KEY REFERENCES qq_authorizations(user_id) ON DELETE CASCADE,
-  failed INTEGER NOT NULL DEFAULT 0
+  failed INTEGER NOT NULL DEFAULT 0,
+  key_refresh_at INTEGER
 );
 DROP INDEX IF EXISTS idx_qq_renewals_due;
 INSERT OR IGNORE INTO qq_renewals(user_id) SELECT user_id FROM qq_authorizations;
@@ -55,7 +56,7 @@ CREATE TRIGGER IF NOT EXISTS qq_renewal_added AFTER INSERT ON qq_authorizations 
   INSERT INTO qq_renewals(user_id) VALUES (NEW.user_id);
 END;
 CREATE TRIGGER IF NOT EXISTS qq_renewal_changed AFTER UPDATE OF encrypted_cookie,auth_state ON qq_authorizations BEGIN
-  UPDATE qq_renewals SET failed=0 WHERE user_id=NEW.user_id;
+  UPDATE qq_renewals SET failed=0, key_refresh_at=NULL WHERE user_id=NEW.user_id;
 END;
 
 CREATE TABLE IF NOT EXISTS qq_auth_attempts (

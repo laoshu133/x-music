@@ -171,7 +171,7 @@ test('refreshQQMusickey rejects an ambiguous success response without session da
 
   await assert.rejects(
     () => refreshQQMusickey({ cookie: modernCookie('123456') }),
-    (error: unknown) => error instanceof QQMusicError && error.status === 401,
+    (error: unknown) => error instanceof QQMusicError && error.status === 502,
   )
 })
 
@@ -472,7 +472,7 @@ test('requireActiveQQAccount does not call QQ homepage for active fresh accounts
   }
 })
 
-test('requireActiveQQAccount freezes authorization on first rejected renewal', async () => {
+test('requireActiveQQAccount preserves valid authorization on an unknown renewal code', async () => {
   db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('123470')
   saveQQLoginCookie(`${modernCookie('123470')}; psrf_access_token_expiresAt=${Math.floor((Date.now() + 30 * 24 * 60 * 60 * 1000) / 1000)}`)
   db.prepare(`
@@ -489,8 +489,8 @@ test('requireActiveQQAccount freezes authorization on first rejected renewal', a
   })) as typeof fetch
 
   try {
-    await assert.rejects(requireActiveQQAccount(account))
-    assert.equal(getAccountByQQ('123470')?.qqAuthState, 'expired')
+    assert.equal((await requireActiveQQAccount(account))?.qqAuthState, 'active')
+    assert.equal(getAccountByQQ('123470')?.qqRenewalFailed, true)
   } finally {
     db.prepare('DELETE FROM accounts WHERE qq_uin = ?').run('123470')
   }
