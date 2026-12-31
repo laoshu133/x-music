@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Readable } from 'node:stream'
@@ -11,29 +10,15 @@ import {
   resolveMusicUrl,
 } from '@/lib/music-url/resolve'
 import { highestAvailableQuality } from '@/lib/quality'
-import type { MusicInfo, MusicQuality } from '@/lib/types'
+import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
 import { contentType, Webdav } from '@/lib/webdav/webdav'
 import { decodedRange, openMaster } from './master'
 import { startPlayback } from './play-events'
-import { intervalToTicks } from './shared'
-import { mediaAccount, mediaPaths, storageTarget } from './storage'
+import { rememberPlayback } from './playback-source'
+export { isWebdavFallback } from './playback-source'
+import { mediaAccount, mediaPaths } from './storage'
 
 type PlaybackContext = { client?: string; sessionId?: string }
-const fallback = new Map<string, number>()
-function key(account: AccountRecord, songmid: string, context: PlaybackContext) {
-  const scope = context.sessionId ? ['session', context.sessionId] : ['client', context.client ?? '']
-  return createHash('sha256')
-    .update(JSON.stringify([storageTarget(account), songmid, ...scope]))
-    .digest('hex')
-}
-export function isWebdavFallback(account: AccountRecord, songmid: string, context: PlaybackContext = {}) {
-  const now = Date.now()
-  const session = key(account, songmid, context)
-  if ((fallback.get(session) ?? 0) > now) return true
-  // Clients may attach a session only to the progress report.
-  return !!context.sessionId && (fallback.get(key(account, songmid, { client: context.client })) ?? 0) > now
-}
-
 async function mp3(request: Request, input: Response, rate: number) {
   const headers = { 'content-type': 'audio/mpeg', 'accept-ranges': 'none', 'cache-control': 'no-store' }
   if (request.method === 'HEAD') {
@@ -93,20 +78,13 @@ export async function streamTrack(
 ) {
   const account = mediaAccount(identity)
   const rate = options.mp3Rate
-  const id = key(account, song.songmid, options)
   const head = request.method === 'HEAD'
   const range = request.headers.get('range')
-  const finish = (response: Response, quality: MusicQuality, remote = false) => {
+  const finish = (response: Response, source: ResolvedMusicUrl | null) => {
     if (!head && !options.download && (response.ok || response.status === 302)) {
-      if (remote) {
-        const now = Date.now()
-        for (const [k, expires] of fallback) if (expires <= now) fallback.delete(k)
-        const durationMs = (intervalToTicks(song.interval) ?? 300 * 1e7) / 10000
-        fallback.set(id, now + Math.min(6 * 3600_000, durationMs + 300_000))
-      } else {
-        fallback.delete(id)
-        if (options.recordStart !== false && (!range || /^bytes=0-/.test(range)))
-          startPlayback(account, song, quality, options)
+      rememberPlayback(account, song, options, source)
+      if (source && options.recordStart !== false && (!range || /^bytes=0-/.test(range))) {
+        startPlayback(account, song, source.quality, options)
       }
     }
     return response
@@ -135,7 +113,7 @@ export async function streamTrack(
               'x-x-music-stream-mode': 'redirect',
             },
           }),
-          resolved.quality,
+          resolved,
         )
       }
       const { response } = await openMaster(resolved, request.signal)
@@ -143,7 +121,7 @@ export async function streamTrack(
         rate && convert(response.headers.get('content-type')!)
           ? await mp3(request, response, rate)
           : await decodedRange(response, request),
-        resolved.quality,
+        resolved,
       )
     } catch (error) {
       if (error instanceof MusicUrlConfigError || error instanceof MusicUrlEndpointGoneError) break
@@ -157,14 +135,13 @@ export async function streamTrack(
         ? [paths.mp3, paths.flac, paths.ogg] : [paths.flac, paths.mp3, paths.ogg]
       for (const file of files) {
         request.signal.throwIfAborted()
-        const quality = file === paths.flac ? 'flac' : '320k'
         const transcode = rate && (file !== paths.mp3 || rate < 320)
         const input = transcode
           ? new Request('http://internal/audio', { method: head ? 'HEAD' : 'GET', signal: request.signal })
           : request
         const response = await dav.read(file, input)
         if (!response) continue
-        return finish(transcode && response.ok ? await mp3(request, response, rate!) : response, quality, true)
+        return finish(transcode && response.ok ? await mp3(request, response, rate!) : response, null)
       }
     } catch {
       // Storage errors can contain credentials or signed URLs.

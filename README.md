@@ -13,7 +13,7 @@ See the [protocol adapter design and compatibility checklist](docs/protocol-adap
 - Emby-compatible music gateway for existing clients. XMusic exposes authentication, user views, a virtual music library, merged songs/albums/playlists/genres, favorites, most-played and recently-played lists, artwork routes, lyrics/subtitle routes, and QQ virtual audio playback from the service root.
 - The library combines QQ favorites and local listening history. A keyword search includes live QQ results. Daily recommendations and personalized picks lead the playlist list.
 - Playback resolves LX Music first. Ordinary audio redirects to the CDN. Encrypted media uses the audio processing pipeline. If resolution fails, XMusic tries the exact WebDAV path.
-- With WebDAV configured, reported progress above 50% or a qualifying completion queues a single archive job. Favorites, downloads and imported history never trigger an upload.
+- With WebDAV configured, reported progress above 50% or a qualifying completion queues an archive job when a matching LX playback source is available. Favorites, downloads and imported history never trigger an upload.
 - SQLite stores accounts, scoped snapshots, track metadata, play history and background jobs. Playlist and song favorite changes go directly to QQ Music.
 - Management UI and APIs for login, connection information, runtime configuration, user administration, job status, health checks, and cache/job visibility.
 
@@ -91,7 +91,7 @@ The standalone output of `npm run build` excludes local environment files and th
 
 Set a writable directory such as `https://user:password@host/dav/music` in your account settings. URL-encode special characters in credentials. Both web and worker containers need access. WebDAV is the only external storage option.
 
-The worker and both players use `artist/album/artist - title.ext`, matching lyrics and album artwork. The worker tries FLAC, 320 kbps MP3, then 128 kbps MP3. A verified larger FLAC can replace an MP3. Conflicting files are protected. No library scan or upload index is required.
+The worker and both players use `artist/album/artist - title.ext`, matching lyrics and album artwork. The worker reuses the original playback URL. Subsequent higher-quality plays can upgrade the file. Manual jobs and expired links (401/403/410) try FLAC, 320 kbps MP3, then 128 kbps MP3. A verified larger FLAC can replace an MP3. Conflicting files are protected. No library scan or upload index is required.
 
 Leave the field empty to disable automatic transfers and fallback playback. Existing files remain in place.
 

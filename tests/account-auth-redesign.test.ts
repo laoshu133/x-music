@@ -37,7 +37,7 @@ test('new account architecture isolates QQ and user-owned sync state', () => {
     const song = { source: 'tx', songmid: 'shared-track', name: 'Shared Track', singer: 'Tester' }
     const track = ensureTrack(song)
     for (const userId of [first.user.id, second.user.id, first.user.id]) {
-      enqueueTrackArchive({userId, source:'tx', songmid:song.songmid, musicInfo:song, reason:'playback_completed'})
+      enqueueTrackArchive({userId, source:'tx', songmid:song.songmid, musicInfo:song, reason:'manual'})
     }
     const jobs = db.prepare("SELECT user_id FROM jobs WHERE type = 'archive.track'").all()
     assert.deepEqual(jobs.map(row => row.user_id), [first.user.id])

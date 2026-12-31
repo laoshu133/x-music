@@ -7,7 +7,8 @@ import { addEvent, currentBinding, matchingEvent, readSession, saveSession, type
 import { createJob } from '@/lib/jobs'
 import { logServiceEvent } from '@/lib/request-log'
 import type { MusicInfo, MusicQuality } from '@/lib/types'
-import { isWebdavFallback } from './playback'
+import { storageTarget } from './storage'
+import { playbackSource, releasePlayback } from './playback-source'
 import { intervalToTicks } from './shared'
 import { connected } from './account-scope'
 
@@ -36,13 +37,14 @@ export function reportPlayback(account: AccountRecord, input: Playback) {
   const session = createHash('sha256').update(sessionId ? 'session:' + sessionId : 'client:' + input.client).digest('hex')
   const details = { userId, songmid: song.songmid, session: session.slice(0, 16), state }
   if (!connected(account)) return false
-  const fallback = isWebdavFallback(account, song.songmid, input)
+  const source = playbackSource(account, song.songmid, input, playedAt)
+  const fallback = source === null
   if (input.failed) {
     logServiceEvent('playback_failed', { ...details, reason: 'client_report', positionMs, quality,
       webdavFallback: fallback, device: createHash('sha256').update(input.client).digest('hex').slice(0, 16) }, 'error')
   }
   try {
-    return db.transaction(() => {
+    const recorded = db.transaction(() => {
       if (currentBinding(userId) !== binding) {
         logServiceEvent('playback_ignored', { ...details, reason: 'binding_changed' })
         return false
@@ -69,11 +71,10 @@ export function reportPlayback(account: AccountRecord, input: Playback) {
       let eventId = previous?.event_id ?? null
       const inserted = qualified && !eventId
       if (inserted) {
-        eventId = addEvent(userId, binding, track.id, quality, playedAt ?? new Date(now).toISOString(), 'local')
+        eventId = addEvent(userId, binding, track.id, source?.quality ?? quality, playedAt ?? new Date(now).toISOString(), 'local')
         createJob({ type: 'history.report', userId, payload: { eventId }, dedupeKey: String(eventId) })
-        if (account.webdavDsn && !fallback) {
-          enqueueTrackArchive({ userId, source: song.source, songmid: song.songmid, musicInfo: song,
-            reason: 'playback_completed', playlistId: input.playlistId })
+        if (source && enqueueTrackArchive({ userId, source: song.source, songmid: song.songmid, musicInfo: song,
+            reason: 'playback_completed', playlistId: input.playlistId }, source, storageTarget(account))) {
           db.prepare('UPDATE play_events SET archive_requested=1 WHERE id=?').run(eventId)
         }
       }
@@ -83,6 +84,8 @@ export function reportPlayback(account: AccountRecord, input: Playback) {
           !duration ? 'unknown_duration' : 'below_threshold' })
       return inserted
     }).immediate()
+    if (source && (recorded || input.failed)) releasePlayback(account, song.songmid, input, source)
+    return recorded
   } catch (error) {
     logServiceEvent('playback_failed', { ...details, reason: 'transaction_failed' }, 'error')
     throw error

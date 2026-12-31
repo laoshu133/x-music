@@ -21,9 +21,14 @@ const mediaId = songVirtualId(song)
 const jobs = (id: string, type: string) => db.prepare('SELECT payload_json FROM jobs WHERE user_id=? AND type=?')
   .all(id, type) as { payload_json: string }[]
 
-test('ampcast playbackReport v1 preserves high water mark, resets on next listen and accepts legacy submission', async () => {
+test('ampcast playbackReport v1 preserves high water mark, resets on next listen and accepts legacy submission', async t => {
   const { handleSubsonic } = await import('@/lib/subsonic')
   const account = await fixture(123710)
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=test'
+  t.mock.method(globalThis, 'fetch', async () => Response.json({data:{url:'https://cdn.example/music.mp3?token=SECRET'}}))
+  const p = new URLSearchParams({u:account.embyUsername,p:account.embyPassword,c:'ampcast',id:mediaId,format:'mp3'})
+  const stream = await handleSubsonic(new Request('https://example.org/rest/stream.view?' + p))
+  assert.equal(stream.status, 302)
   async function call(method: string, args: Record<string,string>) {
     const params = new URLSearchParams({ u: account.embyUsername, p: account.embyPassword, c: 'ampcast', f: 'json', ...args })
     const response = await handleSubsonic(new Request('https://example.org/rest/' + method + '.view?' + params))
@@ -47,7 +52,10 @@ test('ampcast playbackReport v1 preserves high water mark, resets on next listen
   await call('scrobble', { id: mediaId, submission: 'true' })
   assert.equal(playHistory(account)[0].playCount, 1)
   assert.equal(jobs(account.userId,'history.report').length, 1)
-  assert.equal(jobs(account.userId,'archive.track').length, 1)
+  const archives = jobs(account.userId,'archive.track')
+  assert.equal(archives.length, 1)
+  assert.equal(JSON.parse(archives[0].payload_json).preferredQuality, '320k')
+  assert.doesNotMatch(archives[0].payload_json, /SECRET|cdn.example/)
   await report('starting','0')
   await report('stopped','1')
   assert.equal(playHistory(account)[0].playCount, 1)
@@ -73,7 +81,7 @@ test('Emby progress and stopped share a session, a bare stop does not imply comp
   await send('Stopped','b',900000000)
   assert.equal(playHistory(account)[0].playCount, 1)
   assert.equal(jobs(account.userId,'history.report').length, 1)
-  assert.equal(jobs(account.userId,'archive.track').length, 1)
+  assert.equal(jobs(account.userId,'archive.track').length, 0)
 })
 
 test('QQ retry, binding check, second precision merge and unbounded local history', async t => {
@@ -109,7 +117,7 @@ test('QQ retry, binding check, second precision merge and unbounded local histor
   assert.equal(recentPlays(account, 500).length, 2)
   assert.equal(playHistory(account).find(item => item.songmid === song.songmid)?.playCount, 1)
   assert.equal(jobs(userId, 'history.report').length, 1)
-  assert.equal(jobs(userId, 'archive.track').length, 1)
+  assert.equal(jobs(userId, 'archive.track').length, 0)
   for (let i=1; i<=201; i++) reportPlayback(account, { ...input, playedAt: new Date(Date.parse(playedAt)+i*60000).toISOString() })
   assert.equal(recentPlays(account, 500).find(item => item.song.songmid === song.songmid)?.playCount, 202)
   const rebound = bindQQAuthorization(userId, 'uin=o123714; qm_keyst=new')

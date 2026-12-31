@@ -6,11 +6,11 @@ import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { parseFile, type IAudioMetadata } from 'music-metadata'
 import { getAccountByUserId } from '@/lib/db/accounts'
-import { createJob } from '@/lib/jobs'
+import { queueArchive, type readArchiveSource } from './archive-source'
 import { resolveMusicUrl } from '@/lib/music-url/resolve'
 import { preferredQualities } from '@/lib/quality'
 import { createTaggingProvider } from '@/lib/tagging/provider'
-import type { MusicInfo, MusicQuality } from '@/lib/types'
+import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
 import { Webdav, type RemoteFile } from '@/lib/webdav/webdav'
 import { connected } from './account-scope'
 import { openMaster } from './master'
@@ -28,22 +28,19 @@ export interface ArchiveTrackJobPayload {
   target: string
 }
 
-export function enqueueTrackArchive(input: Omit<ArchiveTrackJobPayload, 'target'>) {
+export function enqueueTrackArchive(input: Omit<ArchiveTrackJobPayload, 'target'>, resolved?: ResolvedMusicUrl, expectedTarget?: string) {
   const account = getAccountByUserId(input.userId)
   if (!connected(account) || !account.webdavDsn) return
   const { source, songmid, name, singer, albumName, albumId, interval } = input.musicInfo
   if (!songmid || input.songmid !== songmid || source !== input.source || !safePathSegment(name, '')) return
   const musicInfo = { source, songmid, name, singer, albumName, albumId, interval }
   const target = storageTarget(account)
+  if (expectedTarget && target !== expectedTarget) return false
   const dedupeKey = createHash('sha256')
     .update(JSON.stringify([target, mediaPaths(musicInfo).base]))
     .digest('hex')
-  createJob({
-    type: 'archive.track',
-    userId: input.userId,
-    dedupeKey,
-    payload: { userId: input.userId, source, songmid, musicInfo, reason: input.reason, target },
-  })
+  return queueArchive({ userId: input.userId, source, songmid, musicInfo, reason: input.reason, target,
+    preferredQuality: resolved?.quality }, dedupeKey, resolved)
 }
 
 async function save(response: Response, file: string) {
@@ -95,37 +92,60 @@ async function verifyExisting(dav: Webdav, remote: RemoteFile, dir: string, song
   return metadata.format
 }
 
-async function download(song: MusicInfo, dir: string, previousBitrate: number) {
+type PlaybackSource = ReturnType<typeof readArchiveSource>
+
+async function downloadOne(song: MusicInfo, dir: string, previousBitrate: number, resolved: ResolvedMusicUrl) {
+  const { ext, response } = await openMaster(resolved, AbortSignal.timeout(180_000))
+  if (ext !== '.flac' && ext !== '.mp3') {
+    await response.body?.cancel()
+    throw new ArchiveFailure('格式不支持 · ' + ext, false)
+  }
+  const file = path.join(dir, resolved.quality + ext)
+  const metadata = await save(response, file).catch(error => {
+    throw archiveFailure('文件写入或音频解析', error)
+  })
+  verifyMetadata(metadata, song, false)
+  const bitrate = metadata.format.bitrate ?? 0
+  if (ext === '.flac' && metadata.format.codec === 'FLAC') return { file, quality: 'flac' as const }
+  if (ext === '.mp3' && metadata.format.codec?.includes('Layer 3') &&
+      bitrate > previousBitrate && bitrate >= 120000 && (resolved.quality === '128k' || bitrate >= 300000)) {
+    return { file, quality: bitrate >= 300000 ? ('320k' as const) : ('128k' as const) }
+  }
+  throw new ArchiveFailure('音质校验 · 编码或码率不满足要求', false)
+}
+
+async function download(song: MusicInfo, dir: string, previousBitrate: number, playback?: PlaybackSource) {
+  const improves = (quality: MusicQuality) => quality === 'flac' ||
+    (quality === '320k' ? previousBitrate < 300000 : !previousBitrate)
+  if (playback) {
+    if (!improves(playback.resolved.quality)) return
+    const expiresAt = playback.resolved.expiresAt
+    if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) {
+      if (playback.refreshed) throw new ArchiveFailure('重新获取的音频地址已过期', false)
+    } else {
+      try {
+        return await downloadOne(song, dir, previousBitrate, playback.resolved)
+      } catch (cause) {
+        if (playback.refreshed || !(cause instanceof Error) || !/^Audio download failed: (401|403|410)$/.test(cause.message)) {
+          throw archiveFailure('音频下载', cause)
+        }
+      }
+    }
+    playback.markRefreshed()
+  }
+
+  // Manual jobs and expired links use the same highest-first search.
   const fields: Record<string, string> = {}
   let retryable = false
   let delay = 0
-  for (const quality of preferredQualities) {
-    if (quality !== 'flac' && parseInt(quality, 10) * 1000 <= previousBitrate) continue
+  for (const quality of preferredQualities.filter(improves)) {
     let stage = '音源取址'
     try {
       const resolved = await resolveMusicUrl(song, quality)
       stage = '音频下载'
-      const { ext, response } = await openMaster(resolved, AbortSignal.timeout(180_000))
-      if (ext !== '.flac' && ext !== '.mp3') {
-        await response.body?.cancel()
-        throw new ArchiveFailure('格式不支持 · ' + ext, false)
-      }
-      stage = '文件写入或音频解析'
-      const file = path.join(dir, quality + ext)
-      const metadata = await save(response, file)
-      verifyMetadata(metadata, song, false)
-      const bitrate = metadata.format.bitrate ?? 0
-      if (ext === '.flac' && metadata.format.codec === 'FLAC') return { file, quality: 'flac' as const }
-      if (
-        ext === '.mp3' &&
-        metadata.format.codec?.includes('Layer 3') &&
-        bitrate > previousBitrate &&
-        bitrate >= 120000 &&
-        (quality === '128k' || bitrate >= 300000)
-      ) {
-        return { file, quality: bitrate >= 300000 ? ('320k' as const) : ('128k' as const) }
-      }
-      throw new ArchiveFailure('音质校验 · 编码或码率不满足要求', false)
+      const audio = await downloadOne(song, dir, previousBitrate, resolved)
+      playback?.markRefreshed(resolved)
+      return audio
     } catch (cause) {
       const failure = archiveFailure(stage, cause)
       fields[quality === 'flac' ? 'FLAC' : quality] = failure.message
@@ -133,12 +153,12 @@ async function download(song: MusicInfo, dir: string, previousBitrate: number) {
       delay = Math.max(delay, failure.delaySeconds ?? 0)
     }
   }
-  if (previousBitrate) return
+  if (previousBitrate && !playback) return
   const reasons = [...new Set(Object.values(fields))]
-  throw new ArchiveFailure(reasons.length === 1 ? reasons[0] : '各档音质均不可用，请查看分档结果', retryable, fields, delay)
+  throw new ArchiveFailure(reasons.length === 1 ? reasons[0] : '各档音质均不可用，请查看分档结果', retryable && !playback, fields, delay)
 }
 
-export async function archiveTrack(payload: ArchiveTrackJobPayload) {
+export async function archiveTrack(payload: ArchiveTrackJobPayload, playback?: PlaybackSource) {
   const account = mediaAccount(getAccountByUserId(payload.userId))
   const song = payload.musicInfo
   const target = storageTarget(account)
@@ -164,6 +184,8 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
     if (flac && !mp3) return '已有 FLAC，无需转存'
     const ogg = !mp3 && !flac ? await dav.inspect(paths.ogg) : undefined
     const existing = mp3 ?? ogg
+    if (!flac && existing && playback && (playback.resolved.quality === '128k' ||
+      (ogg && playback.resolved.quality !== 'flac'))) return mp3 ? '保留已有 MP3' : '保留已有 OGG'
     stage = '校验已有文件'
     const old = existing && (await verifyExisting(dav, existing, dir, song))
     if (mp3 && old && (!old.bitrate || !old.codec?.includes('Layer 3'))) throw new Error('Unknown existing MP3 quality')
@@ -176,7 +198,7 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload) {
       await dav.remove(mp3)
       return '已保留 FLAC，移除重复 MP3'
     }
-    const audio = await download(song, dir, ogg ? Infinity : old?.bitrate ?? 0)
+    const audio = await download(song, dir, ogg ? Infinity : old?.bitrate ?? 0, playback)
     if (!audio) {
       if (existing) return mp3 ? '保留已有 MP3' : '保留已有 OGG'
       throw new Error('No usable archive audio')

@@ -114,6 +114,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   user_id TEXT REFERENCES users(id) ON DELETE CASCADE,
   status TEXT NOT NULL,
   dedupe_key TEXT,
+  archive_source TEXT,
   payload_json TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   error TEXT,
@@ -122,6 +123,12 @@ CREATE TABLE IF NOT EXISTS jobs (
   updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CHECK ((scope = 'global' AND user_id IS NULL) OR (scope = 'user' AND user_id IS NOT NULL))
 );
+
+CREATE TRIGGER IF NOT EXISTS clear_archive_source AFTER UPDATE OF status ON jobs
+WHEN NEW.archive_source IS NOT NULL AND NEW.status NOT IN ('queued','running')
+BEGIN
+  UPDATE jobs SET archive_source=NULL WHERE id=NEW.id;
+END;
 
 CREATE TABLE IF NOT EXISTS job_reports (
   job_id INTEGER PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,

@@ -49,7 +49,7 @@ const descriptions: Record<string, string> = {
 export function describeJob(job: JobRow) {
   const report = readReport(job.id)
   const fields: Record<string, string | number> = {}
-  const payload = (job.payload ?? {}) as {eventId?: number; reason?: string; musicInfo?: {name?: string; singer?: string}}
+  const payload = (job.payload ?? {}) as {eventId?: number; reason?: string; preferredQuality?: string; musicInfo?: {name?: string; singer?: string}}
   let playedAt: string | undefined
   if (job.userId) {
     const username = db.prepare('SELECT username FROM users WHERE id=?').pluck().get(job.userId)
@@ -67,6 +67,9 @@ export function describeJob(job: JobRow) {
   if (job.type === 'archive.track') {
     const song = [payload.musicInfo?.name, payload.musicInfo?.singer].filter(s => typeof s === 'string').join(' · ')
     if (song) fields['歌曲'] = publicJobError(song)
+    if (payload.preferredQuality && ['flac', '320k', '128k'].includes(payload.preferredQuality)) {
+      fields['播放源音质'] = payload.preferredQuality.toUpperCase()
+    }
     if (payload.reason) fields['触发方式'] = payload.reason === 'manual' ? '手动转存' : '播放达标'
   }
   const accounts = report?.accounts?.map(({username, result, checkedAt, detail}) => ({username, result, checkedAt, detail}))

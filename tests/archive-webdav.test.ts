@@ -56,7 +56,7 @@ function flac() {
   ])
 }
 
-function mockDav(t: TestContext, options: { best?: string; corrupt?: 'stage' | 'final'; conflict?: boolean } = {}) {
+function mockDav(t: TestContext, options: { best?: string; onDownload?: (url: URL) => number | void; corrupt?: 'stage' | 'final'; conflict?: boolean } = {}) {
   const files = new Map<string, Buffer>()
   const calls: string[] = []
   const qualities: string[] = []
@@ -69,6 +69,8 @@ function mockDav(t: TestContext, options: { best?: string; corrupt?: 'stage' | '
       return Response.json({ data: { url: 'https://cdn.example/' + quality } })
     }
     if (host === 'cdn.example') {
+      const status = options.onDownload?.(new URL(url))
+      if (status) return new Response(null, { status })
       const q = new URL(url).pathname.slice(1)
       if (q !== options.best) return new Response(null, { status: 404 })
       return new Response(new Uint8Array(q === 'flac' ? flac() : mp3(q === '320k')))
@@ -238,4 +240,114 @@ test('archive retry policy distinguishes rate limits, outages and permanent erro
     assert.match(failure.message, new RegExp(String(status)))
   }
   assert.doesNotMatch(archiveFailure('检查文件', new Error('https://user:secret@example.org')).message, /secret/)
+})
+
+function queuePlayback(quality: '128k' | '320k' | 'flac', token = 'SECRET') {
+  return enqueueTrackArchive({...input, reason:'playback_completed'}, {
+    source:'tx', songmid:song.songmid, quality, url:'https://cdn.example/' + quality + '?token=' + token,
+    ekey:'PRIVATE',
+  })
+}
+
+function latestArchive() {
+  return db.prepare("SELECT status,archive_source,payload_json FROM jobs WHERE type='archive.track' ORDER BY id DESC LIMIT 1")
+    .get() as {status:string, archive_source:string|null, payload_json:string}
+}
+
+test('playback reuses one encrypted URL per quality, upgrades progressively and skips duplicates', async t => {
+  const {processJob} = await import('@/worker/index')
+  const options = {best:'128k', onDownload(u: URL) { downloads.push(u.searchParams.get('token')) }}
+  const downloads: (string|null)[] = []
+  const {files,qualities} = mockDav(t, options)
+  for (const quality of ['128k','320k','320k','flac','128k'] as const) {
+    options.best = quality
+    queuePlayback(quality)
+    const queued = latestArchive()
+    assert.ok(queued.archive_source)
+    assert.doesNotMatch(JSON.stringify(queued),/cdn.example|SECRET|PRIVATE/)
+    await processJob('archive.track')
+    assert.equal(latestArchive().status,'completed')
+    assert.equal(latestArchive().archive_source,null)
+    assert.equal(files.size,1)
+  }
+  assert.ok(files.has(paths.flac))
+  assert.deepEqual(downloads,['SECRET','SECRET','SECRET'])
+  assert.deepEqual(qualities,[])
+})
+
+test('queued tasks prefer higher quality and fresh links, running uploads defer upgrades', async t => {
+  const {processJob} = await import('@/worker/index')
+  const downloads: string[] = []
+  const options = {best:'320k', onDownload(u: URL) {
+    downloads.push(u.search)
+    if (downloads.length === 1) queuePlayback('flac')
+  }}
+  const {files,qualities} = mockDav(t,options)
+  queuePlayback('128k')
+  queuePlayback('320k')
+  queuePlayback('320k','fresh')
+  assert.equal(queuePlayback('128k'),false)
+  await processJob('archive.track')
+  assert.ok(files.has(paths.mp3))
+  assert.equal(latestArchive().status,'queued')
+  options.best = 'flac'
+  await processJob('archive.track')
+  assert.deepEqual(downloads,['?token=fresh','?token=SECRET'])
+  assert.deepEqual(qualities,[])
+  assert.deepEqual([...files.keys()],[paths.flac])
+  assert.equal(latestArchive().archive_source,null)
+})
+
+for (const status of [401,403,410]) {
+  test('expired playback URL retries from FLAC on HTTP ' + status, async t => {
+    const {processJob} = await import('@/worker/index')
+    const {files,qualities} = mockDav(t,{best:'flac',onDownload:u=>u.search ? status : undefined})
+    queuePlayback('128k')
+    await processJob('archive.track')
+    assert.deepEqual(qualities,['flac'])
+    assert.ok(files.has(paths.flac))
+    assert.equal(latestArchive().archive_source,null)
+  })
+}
+
+test('temporary CDN failures retry the original URL, expired fallback runs at most once', async t => {
+  const {processJob} = await import('@/worker/index')
+  let status = 503
+  const {qualities} = mockDav(t,{onDownload:()=>status})
+  queuePlayback('128k')
+  await processJob('archive.track')
+  assert.equal(latestArchive().status,'queued')
+  assert.deepEqual(qualities,[])
+  status = 403
+  db.prepare("UPDATE jobs SET next_run_at=NULL WHERE type='archive.track' AND status='queued'").run()
+  await processJob('archive.track')
+  assert.deepEqual(qualities,['flac','320k','128k'])
+  assert.equal(latestArchive().status,'failed')
+  assert.equal(latestArchive().archive_source,null)
+})
+
+test('explicit expiry goes straight to highest quality and retains descending fallback', async t => {
+  const {processJob} = await import('@/worker/index')
+  const {files,qualities} = mockDav(t,{best:'320k',onDownload:u=>{assert.equal(u.search,'')}})
+  enqueueTrackArchive({...input, reason:'playback_completed'}, {
+    source:'tx', songmid:song.songmid, quality:'128k', expiresAt:new Date(0), url:'https://cdn.example/old?token=expired',
+  })
+  await processJob('archive.track')
+  assert.deepEqual(qualities,['flac','320k'])
+  assert.ok(files.has(paths.mp3))
+})
+
+test('pending links are cleared on cancellation and are never reused after a target change', async () => {
+  const {rememberPlayback,playbackSource} = await import('@/lib/core/playback-source')
+  const source = {source:'tx' as const, songmid:song.songmid,quality:'320k' as const,url:'https://cdn.example/320k'}
+  const context = {client:'test'}
+  rememberPlayback(account,song,context,source)
+  for (const changed of [{userId:'other'},{qqUin:'other'},{webdavDsn:'https://different.example/'}]) {
+    assert.equal(playbackSource({...account,...changed},song.songmid,context),undefined)
+  }
+  assert.equal(playbackSource(account,song.songmid,context,'2020-01-01T00:00:00Z'),undefined)
+  assert.equal(playbackSource(account,song.songmid,context),source)
+  queuePlayback('320k')
+  db.prepare("UPDATE jobs SET status='skipped' WHERE type='archive.track' AND status='queued'").run()
+  assert.equal(latestArchive().archive_source,null)
 })

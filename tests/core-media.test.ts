@@ -105,6 +105,8 @@ test('WebDAV fallback isolates accounts, forwards only range and records history
   assert.equal(jobs(), 0)
   assert.equal(reportPlayback(account, { ...event, client: 'other' }), true)
   assert.equal(plays(), 2)
+  assert.equal(jobs(), 0)
+  assert.equal(reportPlayback(account, { ...event, client: '' }), true)
   assert.equal(jobs(), 1)
 })
 

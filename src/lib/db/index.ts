@@ -59,6 +59,10 @@ export const db = withDatabaseInitLock(() => {
       DELETE FROM app_settings WHERE key LIKE 'subsonic.comment.%'
         OR key IN ('qq.syncFavorites','qq.enabled','qq.syncPlaylists','qq.syncPlayHistory');
     `)
+    const jobColumns = database.pragma('table_info(jobs)') as {name: string}[]
+    if (jobColumns.length && !jobColumns.some(c => c.name === 'archive_source')) {
+      database.exec('ALTER TABLE jobs ADD COLUMN archive_source TEXT')
+    }
     const renewalColumns = database.pragma('table_info(qq_renewals)') as {name: string}[]
     if (renewalColumns.length && !renewalColumns.some(c => c.name === 'key_refresh_at')) {
       database.exec('ALTER TABLE qq_renewals ADD COLUMN key_refresh_at INTEGER; DROP TRIGGER IF EXISTS qq_renewal_changed')

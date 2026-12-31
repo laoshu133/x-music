@@ -1,3 +1,4 @@
+import { readArchiveSource, resumeArchiveUpgrade } from '@/lib/core/archive-source'
 import { ArchiveFailure } from '@/lib/core/archive-errors'
 import { preloadIssues, reconcilePreloads } from '@/lib/core/job-alerts'
 import { fileURLToPath } from 'node:url'
@@ -45,7 +46,7 @@ async function execute(job: JobRow): Promise<JobReport> {
       return { fields: { '同步结果': await reportQQPlay(job.payload as { eventId: number }, job.userId!) } }
     case 'archive.track':
       if (!job.userId || job.userId !== (job.payload as { userId: string }).userId) throw new Error('Archive account mismatch')
-      return { fields: { '转存结果': await archiveTrack(job.payload as Parameters<typeof archiveTrack>[0]) } }
+      return { fields: { '转存结果': await archiveTrack(job.payload as Parameters<typeof archiveTrack>[0], readArchiveSource(job)) } }
     case 'library.refresh': {
       const account = getAccountByUserId(job.userId!)
       if (account?.status !== 'active' || account.qqAuthState !== 'active' ||
@@ -90,10 +91,13 @@ export async function processJob(type: JobType) {
   }, Math.max(1000, olderThanSeconds * 300))
   const owns = () => db.prepare("SELECT 1 FROM jobs WHERE id=? AND status='running' AND attempts=?").get(job.id, job.attempts)
   try {
-    commitReport(job, await execute(job))
+    const report = await execute(job)
+    db.transaction(() => {
+      if (owns() && !resumeArchiveUpgrade(job)) commitReport(job, report)
+    }).immediate()
   } catch (error) {
     db.transaction(() => {
-      if (!owns()) return
+      if (!owns() || resumeArchiveUpgrade(job)) return
       if (error instanceof ArchiveFailure) {
         const retry = error.retryable && job.attempts < maxAttempts
         const fields = { ...error.fields, '处理方式': retry ? '等待自动重试' :
