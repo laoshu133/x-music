@@ -78,6 +78,7 @@ function mockDav(t: TestContext, options: { best?: string; onDownload?: (url: UR
       if (q !== options.best) return new Response(null, { status: 404 })
       return new Response(new Uint8Array(q === 'flac' ? flac() : mp3(q === '320k')))
     }
+    if (init.method === 'PROPFIND') return new Response(null, {status:405})
     if (host !== 'storage.example') return new Response(null, { status: 404 })
     const p = name(String(url))
     const headers = new Headers(init.headers)
@@ -390,7 +391,7 @@ test('existing MP3 skips even an expired MP3 link', async t => {
     source:'tx', songmid:song.songmid, quality:'128k', expiresAt:new Date(0), url:'https://cdn.example/expired',
   })
   await processJob('archive.track')
-  assert.equal(calls[0], 'HEAD ' + paths.flac)
+  assert.ok(calls.includes('HEAD ' + paths.flac))
   assert.deepEqual(qualities, [])
   assert.deepEqual([...files.keys()], [paths.mp3])
   assert.ok(!calls.some(c => c.includes('CDN')))
@@ -402,7 +403,7 @@ test('valid lower-quality link skips audio GET when the destination already has 
   files.set(paths.mp3,mp3(true))
   queuePlayback('128k')
   await processJob('archive.track')
-  assert.equal(calls[0], 'HEAD ' + paths.flac)
+  assert.ok(calls.includes('HEAD ' + paths.flac))
   assert.ok(!calls.includes('GET CDN'))
   assert.deepEqual(qualities, [])
   assert.equal(latestArchive().status, 'completed')
@@ -428,4 +429,65 @@ test('an incomplete body gets one fresh download even at the same quality', asyn
   assert.deepEqual(qualities, ['flac'])
   assert.deepEqual(calls.filter(c => c.includes('CDN')), ['GET CDN', 'GET CDN'])
   assert.ok(files.has(paths.flac))
+})
+
+test('one WebDAV directory query covers all assets and a fallback job never resolves audio', async t => {
+  let count = 0
+  const xml = (file: string) => '<d:response><d:href>/music/' + file + '</d:href><d:propstat><d:prop><d:getcontentlength>512</d:getcontentlength><d:getetag>&quot;tag&quot;</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>'
+  t.mock.method(globalThis,'fetch',async (_: URL, init: RequestInit) => {
+    count++
+    assert.equal(init.method,'PROPFIND')
+    assert.equal(new Headers(init.headers).get('depth'),'1')
+    const body = [paths.directory+'/',paths.flac,paths.lyrics,paths.covers[0]].map(f =>
+      f.endsWith('/') ? xml(encodeURI(f)).replace('200 OK','404 Not Found') : xml(encodeURI(f))).join('')
+    return new Response('<d:multistatus xmlns:d="DAV:">'+body+'</d:multistatus>',{status:207})
+  })
+  const payload = {...input,musicInfo:{...song,albumId:'fixture'}}
+  const result = await archiveTrack(payload)
+  assert.equal(result.fields?.['歌词'],'已存在')
+  assert.equal(result.fields?.['封面'],'已存在')
+  assert.equal(count,1)
+  const fallback = await archiveTrack({...payload,reason:'webdav_assets'})
+  assert.match(String(fallback.fields?.['音频']),/仅补全/)
+  assert.equal(count,2)
+})
+
+test('an asset failure produces a warning without blocking audio or repeating its download', async t => {
+  const {files,calls} = mockDav(t,{best:'flac'})
+  const original = globalThis.fetch
+  t.mock.method(globalThis,'fetch', async (url: URL, init:RequestInit = {}) => {
+    if (init.method === 'HEAD' && String(url).endsWith('.lrc')) return new Response(null,{status:500})
+    return original(url,init)
+  })
+  const result = await archiveTrack(input)
+  assert.match(result.warning!,/歌词.*HEAD.*500/)
+  assert.ok(files.has(paths.flac))
+  await archiveTrack({...input,reason:'webdav_assets'})
+  assert.equal(calls.filter(c=>c==='GET CDN').length,1)
+  assert.equal(calls.filter(c=>c==='GET '+paths.flac).length,1)
+})
+
+test('WebDAV PUT failure on lyrics leaves the audio completed and the job in warning', async t => {
+  const { processJob } = await import('@/worker/index')
+  const { getCachedTextResource } = await import('@/lib/cache/resources')
+  const { qqDesktopLyricsRequest } = await import('@/lib/qq/lyrics')
+  const {files, calls} = mockDav(t,{best:'flac'})
+  const original = globalThis.fetch
+  t.mock.method(globalThis,'fetch', async (url: URL, init:RequestInit = {}) => {
+    if (new URL(url).hostname === 'u.y.qq.com') return new Response('fixture')
+    if (init.method === 'PUT' && new Headers(init.headers).get('content-type')?.startsWith('text/plain')) {
+      await new Response(init.body).arrayBuffer()
+      return new Response(null,{status:500})
+    }
+    return original(url,init)
+  })
+  await getCachedTextResource({source:'tx', resourceType:'lyrics', ...qqDesktopLyricsRequest(91564)})
+  enqueueTrackArchive({...input,musicInfo:{...song,raw:{songId:91564}}})
+  await processJob('archive.track')
+  const job = latestArchive()
+  assert.equal(job.status,'warning')
+  assert.ok(files.has(paths.flac))
+  assert.equal(calls.filter(c => c==='GET CDN').length,1)
+  const {readReport} = await import('@/lib/core/job-report')
+  assert.match(String(readReport(job.id)?.fields?.['歌词']),/PUT.*500/)
 })

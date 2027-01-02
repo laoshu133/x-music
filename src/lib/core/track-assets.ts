@@ -1,3 +1,4 @@
+import { sharedMedia } from './media-loader'
 import { getCachedResource } from '@/lib/cache/resources'
 import { qqArtworkHeaders, qqArtworkUrl } from '@/lib/qq/artwork'
 import { getQQLyrics, readQQSongId } from '@/lib/qq/lyrics'
@@ -7,12 +8,14 @@ import type { MusicInfo } from '@/lib/types'
 export function sourceCover(song: MusicInfo, timeoutMs = 10000) {
   const url = song.img || qqArtworkUrl(song.albumId)
   if (!url) return
-  return getCachedResource({ source: 'tx', resourceType: 'image', url, headers: qqArtworkHeaders, timeoutMs })
+  return sharedMedia('cover', [url], () => getCachedResource({ source: 'tx', resourceType: 'image', url, headers: qqArtworkHeaders, timeoutMs })).promise
     .catch(() => undefined)
 }
 
 export async function sourceLyrics(song: Pick<MusicInfo, 'songmid' | 'raw'>, timeoutMs = 10000) {
-  const value = await getQQLyrics(song.songmid, { songId: readQQSongId(song), timeoutMs }).catch(() => undefined)
+  const songId = readQQSongId(song)
+  const value = await sharedMedia('lyrics', ['tx', song.songmid, songId],
+    () => getQQLyrics(song.songmid, { songId, timeoutMs })).promise.catch(() => undefined)
   return value?.trim() ? normalizeLrc(value) : undefined
 }
 

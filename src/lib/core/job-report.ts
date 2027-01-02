@@ -77,7 +77,7 @@ export function describeJob(job: JobRow) {
     if (quality && ['flac', '320k', '128k'].includes(quality)) {
       fields['播放源音质'] = quality.toUpperCase()
     }
-    if (payload.reason) fields['触发方式'] = payload.reason === 'manual' ? '手动转存' : '播放达标'
+    if (payload.reason) fields['触发方式'] = payload.reason === 'manual' ? '手动转存' : payload.reason === 'webdav_assets' ? 'WebDAV 回退补全' : '播放达标'
   }
   const accounts = report?.accounts?.map(({username, result, checkedAt, detail}) => ({username, result, checkedAt, detail}))
   const historical = !report && !['queued','running','failed','skipped'].includes(job.status)

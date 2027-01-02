@@ -206,7 +206,7 @@ export const resolveMusicUrl = async (
   throw new MusicUrlResolveError('Unable to resolve a playable music URL', attempts)
 }
 
-const getConfiguredLxScriptUrl = (): string | undefined => {
+export const getConfiguredLxScriptUrl = (): string | undefined => {
   return getEffectiveSettings().lx.sourceScriptUrl
     || process.env.LX_MUSIC_SOURCE_SCRIPT?.trim()
     || appConfig.lxMusicSourceScript

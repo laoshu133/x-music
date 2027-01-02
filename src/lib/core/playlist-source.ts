@@ -64,10 +64,15 @@ export function currentSnapshot(account: AccountRecord, id: string) {
 }
 
 export function readDetail(account: AccountRecord, id: string, priority: Priority = 'foreground', fresh = false) {
-  return readResource<Snapshot>(account, detailKey(id), async request => {
+  return readResource<Snapshot>(account, detailKey(id), async (request, preview) => {
     if (id === 'daily' || id === 'guess') {
-      const songs = await request(() => recommendationSongs(account, id, 30))
-      return { songs: songs.filter(song => !isRecentlyUnplayableSong(song)) }
+      const playable = (songs: MusicInfo[]) => songs.filter(song => !isRecentlyUnplayableSong(song))
+      const first = priority === 'background' && id === 'guess' ? (batch: MusicInfo[]) => {
+        const songs = playable(batch)
+        if (songs.length) preview({ songs })
+      } : undefined
+      const songs = await request(() => recommendationSongs(account, id, 30, undefined, first))
+      return { songs: playable(songs) }
     }
     const detail = await request(() => getQQPlaylistDetail(id, account.qqCookie))
     return { songs: detail.list, image: detail.info.img }

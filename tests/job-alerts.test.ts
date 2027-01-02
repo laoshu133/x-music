@@ -66,3 +66,21 @@ test('preload alerts require repeated optional failures and recover only from ma
   assert.deepEqual(preloadIssues(a,['猜你喜欢']).cold,[])
   assert.equal(db.prepare('SELECT COUNT(*) FROM job_reports WHERE job_id=?').pluck().get(warning.id),1)
 })
+
+test('repeat authorization alerts show one timeline and recover after login', async () => {
+  const { authorizationAlerts, reconcileAuthorizations } = await import('@/lib/core/job-alerts')
+  const a = await make('87005')
+  freezeAuthorization(a)
+  const ids = []
+  for (const checkedAt of ['2027-01-01T00:00:00Z','2027-01-02T00:00:00Z']) {
+    const job = createJob({type:'qq.auth.refresh',status:'running',payload:{}})
+    ids.push(job.id)
+    commitReport(job,{warning:'failed',accounts:[{userId:a.userId,username:a.username,scope:accountScope(a),result:'已冻结',checkedAt}]})
+  }
+  const alerts = authorizationAlerts().filter(r => r.username === a.username)
+  assert.equal(alerts.length,1)
+  assert.equal(alerts[0].count,2)
+  bindQQAuthorization(a.userId,'uin=87005; qm_keyst=new')
+  reconcileAuthorizations()
+  assert.ok(ids.every(id => getJob(id)?.status==='recovered'))
+})

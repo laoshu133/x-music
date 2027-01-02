@@ -1,3 +1,4 @@
+import { invalidateAudio } from './media-loader'
 import { createHash } from 'node:crypto'
 import { enqueueTrackArchive } from '@/lib/archive/track'
 import { ensureTrack, getTrack } from '@/lib/cache/store'
@@ -40,6 +41,7 @@ export function reportPlayback(account: AccountRecord, input: Playback) {
   const source = playbackSource(account, song.songmid, input, playedAt)
   const fallback = source === null
   if (input.failed) {
+    if (source) invalidateAudio(source)
     logServiceEvent('playback_failed', { ...details, reason: 'client_report', positionMs, quality,
       webdavFallback: fallback, device: createHash('sha256').update(input.client).digest('hex').slice(0, 16) }, 'error')
   }
@@ -73,8 +75,8 @@ export function reportPlayback(account: AccountRecord, input: Playback) {
       if (inserted) {
         eventId = addEvent(userId, binding, track.id, source?.quality ?? quality, playedAt ?? new Date(now).toISOString(), 'local')
         createJob({ type: 'history.report', userId, payload: { eventId }, dedupeKey: String(eventId) })
-        if (source && enqueueTrackArchive({ userId, source: song.source, songmid: song.songmid, musicInfo: song,
-            reason: 'playback_completed', playlistId: input.playlistId }, source, storageTarget(account))) {
+        if (account.webdavDsn && source !== undefined && enqueueTrackArchive({ userId, source: song.source, songmid: song.songmid, musicInfo: song,
+            reason: fallback ? 'webdav_assets' : 'playback_completed', playlistId: input.playlistId }, source ?? undefined, storageTarget(account))) {
           db.prepare('UPDATE play_events SET archive_requested=1 WHERE id=?').run(eventId)
         }
       }

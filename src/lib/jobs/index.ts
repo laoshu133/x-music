@@ -201,7 +201,9 @@ export function completeJob(id: number): void {
     db.prepare(`UPDATE jobs AS prior SET status='recovered'
       WHERE prior.status IN ('failed','warning','skipped') AND prior.id < ?
         AND EXISTS (SELECT 1 FROM jobs j WHERE j.id=? AND j.type!='qq.auth.refresh' AND prior.type=j.type AND prior.user_id IS j.user_id
-          AND prior.dedupe_key IS j.dedupe_key)`).run(id,id)
+          AND prior.dedupe_key IS j.dedupe_key
+          AND (j.type!='archive.track' OR json_extract(j.payload_json,'$.reason') IS NOT 'webdav_assets'
+            OR json_extract(prior.payload_json,'$.reason')='webdav_assets'))`).run(id,id)
   })()
 }
 

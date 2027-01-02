@@ -33,10 +33,47 @@ export function preloadIssues(account: AccountRecord, failed: string[]) {
   return { cold, issues }
 }
 
+type SweepFailure = { scope: string; result: string; checkedAt?: string }
+function failedCheck(item: SweepFailure) {
+  return ['已冻结', '已过期', '续期未完成'].includes(item.result)
+}
+
+function sweepHistory() {
+  const rows = db.prepare(`SELECT j.id, j.status, r.result_json FROM jobs j JOIN job_reports r ON r.job_id=j.id
+    WHERE j.type='qq.auth.refresh' AND j.status IN ('warning','completed','recovered') ORDER BY j.id DESC LIMIT 90`)
+    .all() as {id:number; status:string; result_json:string}[]
+  return rows.map(row => ({ ...row, accounts: (JSON.parse(row.result_json).accounts ?? []) as SweepFailure[] }))
+}
+
 export function authorizationAlerts() {
+  const history = sweepHistory()
   return listAccounts().filter(a => a.status === 'active' && (a.qqAuthState === 'expired'
     || (a.qqAuthState === 'active' && renewalWarning(a.qqCookie, !!a.qqRenewalFailed) === 'pending')))
-    .map(a => ({ username: a.username, frozen: a.qqAuthState === 'expired' }))
+    .map(a => {
+      const scope = accountScope(a)
+      const times: string[] = []
+      for (const row of history) {
+        const check = row.accounts.find(item => item.scope === scope)
+        if (!check) continue
+        if (!failedCheck(check) || row.status === 'recovered') break
+        if (check.checkedAt) times.push(check.checkedAt)
+      }
+      return { username: a.username, frozen: a.qqAuthState === 'expired',
+        count: times.length, first: times.at(-1), last: times[0] }
+    })
+}
+
+export function reconcileAuthorizations() {
+  const history = sweepHistory().filter(row => row.status === 'warning')
+  if (!history.length) return
+  const active = new Map(listAccounts().map(account => [accountScope(account), account]))
+  for (const row of history) {
+    const issues = row.accounts.filter(failedCheck)
+    if (issues.length && issues.every(item => {
+      const a = active.get(item.scope)
+      return !a || (a.qqAuthState === 'active' && !a.qqRenewalFailed)
+    })) db.prepare("UPDATE jobs SET status='recovered' WHERE id=? AND status='warning'").run(row.id)
+  }
 }
 
 // Successful foreground reads may repair a background preload in another process.

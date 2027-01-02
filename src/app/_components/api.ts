@@ -86,7 +86,7 @@ export interface HealthStatus {
 export interface JobsResult {
   summary: Omit<HealthStatus['jobs'], 'byStatus'> & {
     recentCompleted: number
-    authorizationAlerts: { username: string; frozen: boolean }[]
+    authorizationAlerts: { username: string; frozen: boolean; count: number; first?: string; last?: string }[]
   }
   items: JobItem[]
 }

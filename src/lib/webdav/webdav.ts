@@ -1,3 +1,4 @@
+import { directoryFiles } from './directory'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { randomUUID, createHash } from 'node:crypto'
@@ -53,7 +54,9 @@ export class Webdav {
     headers.set('accept-encoding', 'identity')
     const timeout = AbortSignal.timeout(init.signal ? 3600_000 : 120_000)
     const signal = init.signal ? AbortSignal.any([timeout, init.signal]) : timeout
-    return fetch(this.url(path), { ...init, method, headers, signal, redirect: 'error', cache: 'no-store' })
+    const url = this.url(path)
+    if (method === 'PROPFIND') url.pathname += '/'
+    return fetch(url, { ...init, method, headers, signal, redirect: 'error', cache: 'no-store' })
   }
 
   async read(path: string, request?: Request) {
@@ -82,6 +85,17 @@ export class Webdav {
       status: response.status,
       headers,
     })
+  }
+
+  async directory(path: string) {
+    const base = this.url(path)
+    base.pathname += '/'
+    const response = await this.request(path, 'PROPFIND', {
+      headers: { depth: '1', 'content-type': 'application/xml' },
+      body: '<propfind xmlns="DAV:"><prop><getcontentlength/><getetag/></prop></propfind>',
+      signal: AbortSignal.timeout(5000),
+    })
+    return directoryFiles(response, base, path)
   }
 
   async inspect(path: string): Promise<RemoteFile | undefined> {

@@ -15,6 +15,7 @@ See the [protocol adapter design and compatibility checklist](docs/protocol-adap
 - Playback resolves LX Music first. Ordinary audio redirects to the CDN. Encrypted media uses the audio processing pipeline. If resolution fails, XMusic tries the exact WebDAV path.
 - With WebDAV configured, reported progress above 50% or a qualifying completion queues an archive job when a matching LX playback source is available. Favorites, downloads and imported history never trigger an upload.
 - Jobs check WebDAV first. All MP3 bitrates share one tier. Only a FLAC upgrade or missing audio needs a download. A failed playback URL gets one fresh attempt at the highest advertised quality. Missing artwork and LRC files are filled independently.
+- After authentication, Emby and Subsonic share public media requests in the same process. Successful LX URLs can be reused for up to five seconds. Personal libraries, sessions and storage remain scoped to the account.
 - SQLite stores accounts, scoped snapshots, track metadata, play history and background jobs. Playlist and song favorite changes go directly to QQ Music.
 - Management UI and APIs for login, connection information, runtime configuration, user administration, job status, health checks, and cache/job visibility.
 
@@ -92,7 +93,7 @@ The standalone output of `npm run build` excludes local environment files and th
 
 Set a writable directory such as `https://user:password@host/dav/music` in your account settings. URL-encode special characters in credentials. Both web and worker containers need access. WebDAV is the only external storage option.
 
-The worker and both players use `artist/album/artist - title.ext`, matching lyrics and album artwork. Each qualifying play queues an independent job. Jobs for the same song or path run in order. The worker checks the playback URL first and requests the highest available quality if it is invalid. It then skips equal or higher quality files and verifies upgrades before removing older files. Playback URLs and media keys remain in plaintext in task details until the task is deleted. Restrict administrator and backup access. Conflicting files are protected. No library scan or upload index is required.
+The worker and both players use `artist/album/artist - title.ext`, matching lyrics and album artwork. Each qualifying play queues an independent job. Jobs for the same song or path run in order. The worker checks the album directory with PROPFIND and falls back to HEAD. A WebDAV playback queues only missing lyrics and artwork. A sidecar upload failure raises a warning while audio can still succeed. Upgrades are verified before older files are removed. Playback URLs and media keys remain in plaintext in task details until the task is deleted. Restrict administrator and backup access. Conflicting files are protected. No library scan or upload index is required.
 
 Leave the field empty to disable automatic transfers and fallback playback. Existing files remain in place.
 

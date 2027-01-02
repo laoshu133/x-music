@@ -338,6 +338,7 @@ function extractSongs(data: QQRecommendationsResponse): QQSong[] {
 }
 
 export async function getQQRecommendations(input: {
+  firstBatch?: (songs: MusicInfo[]) => void
   deadline?: number
   cookie?: string
   limit?: number
@@ -392,6 +393,7 @@ export async function getQQRecommendations(input: {
       stopReason = 'no-new-songs'
       break
     }
+    if (batch === 0 && list.length < limit) input.firstBatch?.([...list])
     if (list.length >= limit) stopReason = 'target-reached'
   }
 
@@ -419,7 +421,7 @@ export async function getQQRecommendations(input: {
 
 export async function getQQRecommendationsForAccount(
   account: AccountRecord,
-  input: { limit?: number; deadline?: number } = {},
+  input: { limit?: number; deadline?: number; firstBatch?: (songs: MusicInfo[]) => void } = {},
 ): Promise<RecommendationResult> {
   const recentFailure = qqRadioAuthFailures.get(account.userId)
   if (recentFailure?.cookie === account.qqCookie
@@ -429,7 +431,7 @@ export async function getQQRecommendationsForAccount(
   if (recentFailure) qqRadioAuthFailures.delete(account.userId)
 
   try {
-    const result = await getQQRecommendations({ cookie: account.qqCookie, limit: input.limit, deadline: input.deadline })
+    const result = await getQQRecommendations({ cookie: account.qqCookie, ...input })
     qqRadioAuthFailures.delete(account.userId)
     return result
   } catch (error) {
@@ -457,8 +459,7 @@ export async function getQQRecommendationsForAccount(
   try {
     const result = await getQQRecommendations({
       cookie: refreshed.account.qqCookie,
-      deadline: input.deadline,
-      limit: input.limit,
+      ...input,
     })
     qqRadioAuthFailures.delete(account.userId)
     return result

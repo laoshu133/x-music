@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto'
+import { loadAudio, invalidateAudio } from './media-loader'
+import { logServiceEvent } from '@/lib/request-log'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Readable } from 'node:stream'
@@ -7,7 +10,6 @@ import {
   MusicUrlConfigError,
   MusicUrlEndpointGoneError,
   qualityFallbacks,
-  resolveMusicUrl,
 } from '@/lib/music-url/resolve'
 import { highestAvailableQuality } from '@/lib/quality'
 import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
@@ -81,7 +83,12 @@ export async function streamTrack(
   const rate = options.mp3Rate
   const head = request.method === 'HEAD'
   const range = request.headers.get('range')
+  const started = Date.now()
+  const details = { requestId: randomUUID(), songmid: song.songmid, preferred, method: request.method, range: !!range }
+  let reason = 'unavailable'
   const finish = (response: Response, source: ResolvedMusicUrl | null) => {
+    if (!source) logServiceEvent('playback_fallback', { ...details, reason, status: response.status,
+      format: response.headers.get('content-type'), durationMs: Date.now() - started })
     if (!head && !options.download && (response.ok || response.status === 302)) {
       rememberPlayback(account, song, options, source)
       if (!range || /^bytes=0-/.test(range)) prefetchAssets(song)
@@ -95,15 +102,22 @@ export async function streamTrack(
   for (const alternate of ['320k', 'flac'] as const) if (!candidates.includes(alternate)) candidates.push(alternate)
   for (const quality of candidates) {
     request.signal.throwIfAborted()
+    let stage = 'resolve'
+    let resolved: ResolvedMusicUrl | undefined
     try {
-      const resolved = await resolveMusicUrl(song, quality)
+      const load = loadAudio(song, quality)
+      resolved = await load.promise
+      request.signal.throwIfAborted()
+      logServiceEvent('playback_resolved', { ...details, quality, reuse: load.state, upstream: resolved.upstreamSource,
+        durationMs: Date.now() - started })
+      stage = 'open'
       const url = new URL(resolved.url)
-      if (!/^https?:$/.test(url.protocol) || url.username || url.password) continue
       const mime = contentType(url.pathname)
       const actual =
         mime === 'application/octet-stream' ? (resolved.quality === 'flac' ? 'audio/flac' : 'audio/mpeg') : mime
+      const resolvedRate = resolved.quality === '128k' ? 128 : 320
       const convert = (type: string) =>
-        rate && (type !== 'audio/mpeg' || (resolved.quality === '128k' ? 128 : 320) > rate)
+        rate && (type !== 'audio/mpeg' || resolvedRate > rate)
       if (!isEncryptedQQAudioFileName(resolved.url) && !convert(actual)) {
         return finish(
           new Response(null, {
@@ -119,6 +133,7 @@ export async function streamTrack(
         )
       }
       const { response } = await openMaster(resolved, request.signal)
+      stage = rate && convert(response.headers.get('content-type')!) ? 'transcode' : 'range'
       return finish(
         rate && convert(response.headers.get('content-type')!)
           ? await mp3(request, response, rate)
@@ -126,6 +141,13 @@ export async function streamTrack(
         resolved,
       )
     } catch (error) {
+      request.signal.throwIfAborted()
+      if (resolved && stage === 'open') invalidateAudio(resolved)
+      reason = stage
+      const message = error instanceof Error ? error.message : ''
+      logServiceEvent('playback_source_failed', { ...details, quality, stage,
+        status: /^Audio download failed: (\d{3})$/.exec(message)?.[1],
+        reason: message === 'Unrecognized audio format' ? 'format' : error instanceof Error && error.name === 'TimeoutError' ? 'timeout' : 'failed' })
       if (error instanceof MusicUrlConfigError || error instanceof MusicUrlEndpointGoneError) break
     }
   }
@@ -146,10 +168,11 @@ export async function streamTrack(
         return finish(transcode && response.ok ? await mp3(request, response, rate!) : response, null)
       }
     } catch {
-      // Storage errors can contain credentials or signed URLs.
+      reason = 'webdav'
     }
   }
   request.signal.throwIfAborted()
+  logServiceEvent('playback_fallback', { ...details, reason, status: 502, durationMs: Date.now() - started })
   return new Response(head ? null : 'Audio unavailable', { status: 502 })
 }
 

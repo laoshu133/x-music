@@ -1,5 +1,5 @@
 import { ArchiveFailure } from '@/lib/core/archive-errors'
-import { preloadIssues, reconcilePreloads } from '@/lib/core/job-alerts'
+import { preloadIssues, reconcilePreloads, reconcileAuthorizations } from '@/lib/core/job-alerts'
 import { fileURLToPath } from 'node:url'
 import { db } from '@/lib/db'
 import { getAccountByUserId } from '@/lib/db/accounts'
@@ -30,6 +30,7 @@ function maintain() {
   clearStaleRunningJobs({ olderThanSeconds, maxAttempts })
   failExhaustedQueuedJobs(maxAttempts)
   reconcilePreloads()
+  reconcileAuthorizations()
   scheduleAuthorizationSweep()
   schedule('storage.cleanup', Number(process.env.WORKER_CLEANUP_INTERVAL_MS ?? 86400000))
 }
@@ -45,7 +46,7 @@ async function execute(job: JobRow): Promise<JobReport> {
       return { fields: { '同步结果': await reportQQPlay(job.payload as { eventId: number }, job.userId!) } }
     case 'archive.track':
       if (!job.userId || job.userId !== (job.payload as { userId: string }).userId) throw new Error('Archive account mismatch')
-      return { fields: { '转存结果': await archiveTrack(job.payload as Parameters<typeof archiveTrack>[0], job) } }
+      return archiveTrack(job.payload as Parameters<typeof archiveTrack>[0], job)
     case 'library.refresh': {
       const account = getAccountByUserId(job.userId!)
       if (account?.status !== 'active' || account.qqAuthState !== 'active' ||

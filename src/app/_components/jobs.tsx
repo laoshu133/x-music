@@ -105,11 +105,12 @@ export function JobsPanel({ jobs, filter, offset, load, onMessage }: {
         <MetricCard icon={Activity} label="待处理失败" value={String(summary.failed)} detail={`近 24 小时新增 ${summary.recentFailed} 条`} tone={summary.failed ? 'bad' : 'ok'} />
         <MetricCard icon={AlertTriangle} label="当前告警" value={String(summary.warnings)} detail={summary.warnings ? '请查看待处理事项' : '暂无告警'} tone={summary.warnings ? 'warn' : 'ok'} />
       </section>
-      {(!filter || filter === 'attention') && summary.authorizationAlerts.map(({ username, frozen }) =>
+      {(!filter || filter === 'attention') && summary.authorizationAlerts.map(({ username, frozen, count, first, last }) =>
         <aside className="job-notice" key={username}>
           <ShieldAlert size={18} aria-hidden="true" />
           <div><strong>{username} 的 QQ 授权{frozen ? '已冻结' : '即将到期'}</strong>
             <span>{frozen ? '播放和后台任务已暂停，请该用户重新登录或授权。' : '自动续期尚未成功，请该用户在首页重新授权。'}</span>
+            {count > 0 && first && last && <span>连续异常 {count} 次 · 首次 {formatDateTime(first)} · 最近 {formatDateTime(last)}</span>}
           </div>
         </aside>)}
       {error && !job && <p role="alert">{error}</p>}

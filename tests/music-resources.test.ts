@@ -254,3 +254,71 @@ test('Emby favorite changes require QQ verification and update Subsonic without 
   assert.deepEqual(await sonic(), [])
   assert.deepEqual(calls, ['AddSonglist', 'IsSongFanByMid', 'DelSonglist', 'DelSonglist', 'IsSongFanByMid'])
 })
+
+test('authenticated Emby and Subsonic clients share one public resolution across accounts', async t => {
+  const old = process.env.LX_MUSIC_SOURCE_SCRIPT
+  process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=test'
+  t.after(() => { if (old) process.env.LX_MUSIC_SOURCE_SCRIPT = old; else delete process.env.LX_MUSIC_SOURCE_SCRIPT })
+  const track = {source:'tx' as const, name:'Shared', singer:'Artist', songmid:'sharedFixture',types:[{type:'320k'}]}
+  rememberVirtualSong(track)
+  const id = songVirtualId(track)
+  const token = createLocalAccessToken(account)
+  const emby = () => dispatchPlayerRequest(new Request('https://local/Audio/' + id + '/stream', {
+    method:'HEAD', headers:{'x-emby-token': token},
+  }))
+  const sub = (p = other.playerPassword) => dispatchPlayerRequest(new Request('https://local/rest/stream.view?' +
+    new URLSearchParams({ u: other.user.username, p, f:'json', c:'fixture', id, format:'mp3', maxBitRate:'320' }),
+    {headers:{range:'bytes=0-'}}))
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    calls++
+    await setImmediate()
+    return Response.json({data:{url:'https://cdn.example/shared.mp3'}})
+  })
+  const results = await Promise.all([emby(), sub()])
+  assert.deepEqual(results.map(r => r.status),[302,302])
+  assert.equal((await sub()).status, 302)
+  assert.equal((await sub('incorrect')).headers.get('location'),null)
+  assert.equal(calls, 1)
+  const {reportPlayback} = await import('@/lib/core/play-events')
+  reportPlayback(second,{client:JSON.stringify(['fixture','']),song:track,quality:'320k',state:'stopped',failed:true})
+  await emby()
+  assert.equal(calls, 2)
+})
+
+test('public flights expire, reject without caching failures and ignore stale invalidations', async t => {
+  const {sharedMedia, invalidateAudio} = await import('@/lib/core/media-loader')
+  const key = ['media-fixture']
+  const value = {url:'https://cdn.example/song',source:'tx' as const,songmid:'fixture',quality:'flac' as const}
+  let time = Date.now()
+  t.mock.method(Date, 'now', () => time)
+  await assert.rejects(sharedMedia('audio', key, async () => { throw Error('offline') }).promise)
+  const load = () => sharedMedia('audio', key, async () => ({...value}), () => 5000)
+  const cold = load()
+  assert.equal(cold.state,'miss')
+  assert.equal(load().state,'joined')
+  const previous = await cold.promise
+  assert.equal(load().state,'hit')
+  time += 5001
+  const next = load()
+  assert.equal(next.state,'miss')
+  await next.promise
+  invalidateAudio(previous)
+  assert.equal(load().state,'hit')
+})
+
+test('cold recommendations expose the first batch and fence late background writes', async () => {
+  const key = 'recommendation:preview'
+  const gate = deferred<number[]>()
+  const pending = readResource<number[]>(account, key, async (_, preview) => {
+    preview([1])
+    return gate.promise
+  }, {priority:'background'})
+  await setImmediate()
+  assert.deepEqual(await readResource(account, key, async () => [99]), [1])
+  assert.equal(peekResource(second,key),undefined)
+  invalidateResource(account,key)
+  gate.resolve([1,2])
+  await pending
+  assert.equal(peekResource(account,key),undefined)
+})

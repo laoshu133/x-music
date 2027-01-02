@@ -1,3 +1,5 @@
+import { logServiceEvent } from '@/lib/request-log'
+import type { JobReport } from './job-report'
 import { ArchiveFailure, archiveFailure } from './archive-errors'
 import { createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
@@ -8,7 +10,7 @@ import { parseFile, type IAudioMetadata } from 'music-metadata'
 import { getAccountByUserId } from '@/lib/db/accounts'
 import { createJob, type JobRow } from '@/lib/jobs'
 import { db } from '@/lib/db'
-import { resolveMusicUrl } from '@/lib/music-url/resolve'
+import { loadAudio } from './media-loader'
 import { highestAvailableQuality, isMusicQuality } from '@/lib/quality'
 import { createTaggingProvider } from '@/lib/tagging/provider'
 import type { MusicInfo, ResolvedMusicUrl } from '@/lib/types'
@@ -27,7 +29,7 @@ export interface ArchiveTrackJobPayload {
   musicInfo: MusicInfo
   playback?: ResolvedMusicUrl
   replacement?: ResolvedMusicUrl | null
-  reason: 'playback_completed' | 'manual'
+  reason: 'playback_completed' | 'manual' | 'webdav_assets'
   playlistId?: string
   target: string
 }
@@ -51,7 +53,7 @@ export function enqueueTrackArchive(input: Omit<ArchiveTrackJobPayload, 'target'
     .update(JSON.stringify([target, mediaPaths(musicInfo).base]))
     .digest('hex')
   if (resolved && (resolved.songmid !== songmid || resolved.source !== source)) return false
-  if (!resolved && input.reason !== 'manual') return false
+  if (!resolved && input.reason === 'playback_completed') return false
   const payload: ArchiveTrackJobPayload = {
     userId: input.userId, source, songmid, musicInfo, reason: input.reason, target, playback: resolved,
   }
@@ -155,7 +157,7 @@ async function chooseAudio(payload: ArchiveTrackJobPayload, job: JobRow | undefi
   recordReplacement(job, null)
   let stage = '音源取址'
   try {
-    const resolved = await resolveMusicUrl(song, best)
+    const resolved = await loadAudio(song, best, true).promise
     recordReplacement(job, resolved)
     if (lossy && resolved.quality !== 'flac') return
     stage = '音频下载'
@@ -167,12 +169,13 @@ async function chooseAudio(payload: ArchiveTrackJobPayload, job: JobRow | undefi
 }
 
 // Independent resources. Missing artwork or instrumental tracks do not block audio.
-async function archiveAssets(dav: Webdav, song: MusicInfo, dir: string, assertTarget: () => void) {
+async function archiveAssets(dav: Webdav, song: MusicInfo, dir: string, assertTarget: () => void,
+  inspect: (path: string) => Promise<RemoteFile | undefined>, fields: Record<string, string>) {
   if (/^(0|false|no|off)$/i.test(process.env.TAGGING_FETCH_ONLINE_METADATA ?? '')) return {}
   const timeout = Number(process.env.TAGGING_FETCH_TIMEOUT_MS) || 5000
   const paths = mediaPaths(song)
   const lyrics = async () => {
-    if (await dav.inspect(paths.lyrics)) return
+    if (await inspect(paths.lyrics)) { fields['歌词'] = '已存在'; return }
     const text = await sourceLyrics(song, timeout)
     if (!text) return
     const local = path.join(dir, 'track.lrc')
@@ -183,7 +186,7 @@ async function archiveAssets(dav: Webdav, song: MusicInfo, dir: string, assertTa
   }
   const cover = async () => {
     if (!song.img && !song.albumId) return
-    for (const file of paths.covers) if (await dav.inspect(file)) return
+    for (const file of paths.covers) if (await inspect(file)) { fields['封面'] = '已存在'; return }
     const image = await sourceCover(song, timeout)
     const mime = image?.contentType
     if (!image?.sizeBytes || (mime !== 'image/jpeg' && mime !== 'image/png')) return
@@ -198,12 +201,21 @@ async function archiveAssets(dav: Webdav, song: MusicInfo, dir: string, assertTa
     return { data: await readFile(image.filePath), mime }
   }
   const [lrc, image] = await Promise.allSettled([lyrics(), cover()])
-  if (lrc.status === 'rejected') throw lrc.reason
-  if (image.status === 'rejected') throw image.reason
-  return { lyrics: lrc.value, cover: image.value }
+  const warnings: string[] = []
+  for (const [label, item] of [['歌词', lrc], ['封面', image]] as const) {
+    if (item.status === 'rejected') {
+      fields[label] = archiveFailure('转存', item.reason).message
+      warnings.push(label + fields[label])
+    } else fields[label] ??= item.value ? '已上传' : '未获取到'
+  }
+  return {
+    lyrics: lrc.status === 'fulfilled' ? lrc.value : undefined,
+    cover: image.status === 'fulfilled' ? image.value : undefined,
+    warning: warnings.join('。') || undefined,
+  }
 }
 
-export async function archiveTrack(payload: ArchiveTrackJobPayload, job?: JobRow) {
+export async function archiveTrack(payload: ArchiveTrackJobPayload, job?: JobRow): Promise<JobReport> {
   const account = mediaAccount(getAccountByUserId(payload.userId))
   const song = payload.musicInfo
   const target = storageTarget(account)
@@ -220,13 +232,26 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload, job?: JobRow
     if (!connected(current) || storageTarget(current) !== target) throw new Error('Archive authorization changed')
   }
   const dav = new Webdav(account.webdavDsn)
+  const fields: Record<string, string> = {}
+  const report = (result: string, warning?: string) => {
+    fields['音频'] = result
+    logServiceEvent('archive_result', { jobId: job?.id, songmid: song.songmid, fields, warning: !!warning })
+    return { fields, warning }
+  }
   let stage = '创建转存临时目录'
   return withArchiveTemp(async (dir) => {
     const paths = mediaPaths(song)
     stage = '检查 WebDAV 文件'
     assertTarget()
-    const [flac, mp3, ogg] = await Promise.all([dav.inspect(paths.flac), dav.inspect(paths.mp3), dav.inspect(paths.ogg)])
+    const listing = await dav.directory(paths.directory).catch(() => undefined)
+    const inspect = async (file: string) => listing ? listing.get(file) : dav.inspect(file)
+    fields['文件检查'] = listing ? '目录查询' : '逐文件检查'
+    const assets = await archiveAssets(dav, song, dir, assertTarget, inspect, fields)
+    assertTarget()
+    if (payload.reason === 'webdav_assets') return report('WebDAV 回退，仅补全资源', assets.warning)
+    const [flac, mp3, ogg] = await Promise.all([inspect(paths.flac), inspect(paths.mp3), inspect(paths.ogg)])
     const older = [mp3, ogg].filter((file): file is RemoteFile => !!file)
+    stage = '音频下载'
     const audio = flac ? undefined : await chooseAudio(payload, job, dir, older.length > 0)
     // Only inspect the old audio contents when a deletion is actually planned.
     stage = '校验待清理文件'
@@ -238,8 +263,6 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload, job?: JobRow
       for (const file of older) await verifyExisting(dav, file, dir, song)
     }
     assertTarget()
-    stage = '补全歌词和封面'
-    const assets = await archiveAssets(dav, song, dir, assertTarget)
     let result = flac ? '已有 FLAC，无需转存' : mp3 ? '保留已有 MP3' : '保留已有 OGG'
     let retained = flac
     if (audio) {
@@ -265,10 +288,10 @@ export async function archiveTrack(payload: ArchiveTrackJobPayload, job?: JobRow
       }
       if (older.length) result += '，已清理旧音频'
     }
-    if (assets.lyrics) result += '，已补歌词'
-    if (assets.cover) result += '，已补封面'
-    return result
+    return report(result, assets.warning)
   }).catch(cause => {
-    throw archiveFailure(stage, cause)
+    const failure = archiveFailure(stage, cause)
+    report(failure.message, failure.message)
+    throw new ArchiveFailure(failure.message, failure.retryable, { ...fields, ...failure.fields }, failure.delaySeconds)
   })
 }

@@ -64,7 +64,7 @@ function freshness(name: string) {
 const qqDay = (ms: number) => Math.floor((ms + 8 * 3600_000) / 86400_000)
 
 export type RequestSlot = <T>(load: () => Promise<T>) => Promise<T>
-export async function readResource<T>(account: AccountRecord, name: string, load: (request: RequestSlot) => Promise<T>,
+export async function readResource<T>(account: AccountRecord, name: string, load: (request: RequestSlot, preview: (value: T) => void) => Promise<T>,
   { priority = 'foreground' as Priority, persistent = true, ttl = freshness(name), fresh = false } = {}): Promise<T> {
   const scope = playlistScope(account)
   const key = scope + ':' + name
@@ -86,11 +86,19 @@ export async function readResource<T>(account: AccountRecord, name: string, load
     const expected = persistent ? (hit?.updatedAt ?? beginSnapshot(account.userId, scope, name)) : undefined
     const current: Flight = { expected, priority: stale ? 'background' : priority, promise: Promise.resolve() }
     flights.set(key, current)
-    current.promise = Promise.resolve().then(() => load(fn => schedule(fn, () => current.priority))).then(value => {
+    const preview = (value: T) => {
+      if (hit || current.expected === undefined || flights.get(key) !== current || playlistScope(account) !== scope) return
+      const saved = saveSnapshot(account.userId, scope, name, value, current.expected)
+      if (saved) {
+        current.expected = saved.updatedAt
+        retain(hot, key, saved)
+      }
+    }
+    current.promise = Promise.resolve().then(() => load(fn => schedule(fn, () => current.priority), preview)).then(value => {
       // A mutation detaches the old promise. Its completion cannot publish or evict a newer read.
       if (flights.get(key) === current && playlistScope(account) === scope) {
         const snapshot = expected === undefined ? { value, updatedAt: Date.now() }
-          : saveSnapshot(account.userId, scope, name, value, expected)
+          : saveSnapshot(account.userId, scope, name, value, current.expected!)
         if (snapshot) retain(hot, key, snapshot)
         failures.delete(key)
       }

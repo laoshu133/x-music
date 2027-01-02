@@ -13,7 +13,7 @@ export function archiveFailure(stage: string, cause: unknown) {
   if (http) {
     const status = Number(http[1])
     const retryable = status >= 500 || [408, 423, 429].includes(status)
-    return new ArchiveFailure(stage + ' · HTTP ' + status, retryable, {}, status === 429 ? 900 : undefined)
+    return new ArchiveFailure(stage + (message.startsWith('WebDAV ') ? ' ' + message.split(' ')[1] : '') + ' · HTTP ' + status, retryable, {}, status === 429 ? 900 : undefined)
   }
   if (/^(Archive target changed|Archive authorization changed|Concurrent archive|Conflicting|Unknown existing|Unverifiable|Existing audio changed|Unsafe WebDAV|WebDAV destination changed|Missing WebDAV)/.test(message)) {
     return new ArchiveFailure(stage + ' · 目标或已有文件校验未通过，已停止操作', false)

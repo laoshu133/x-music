@@ -62,7 +62,7 @@ test('WebDAV lyrics and covers use shared paths after provider misses', async (t
   assert.equal(head.headers.get('content-length'), '5')
 })
 
-test('WebDAV fallback isolates accounts, forwards only range and records history without archiving', async (t) => {
+test('WebDAV fallback isolates accounts, forwards only range and records history without archiving audio', async (t) => {
   delete process.env.LX_MUSIC_SOURCE_SCRIPT
   const fetch = t.mock.method(globalThis, 'fetch', async (url: URL, init: RequestInit) => {
     assert.equal(decodeURIComponent(String(url)), 'https://storage.example/music/Test/Album/Test - Fixture.flac')
@@ -90,7 +90,8 @@ test('WebDAV fallback isolates accounts, forwards only range and records history
   assert.equal(reportPlayback(account, event), true)
   assert.equal(plays(), 1)
   assert.equal(db.prepare("SELECT id FROM jobs WHERE type='history.report'").all().length, 1)
-  assert.equal(jobs(), 0)
+  assert.equal(jobs(), 1)
+  assert.equal(db.prepare("SELECT json_extract(payload_json,'$.reason') FROM jobs WHERE user_id=? AND type='archive.track'").pluck().get(user.id), 'webdav_assets')
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=test'
   fetch.mock.mockImplementation(async () => Response.json({ data: { url: 'https://cdn.example/music.flac' } }))
   const item = '/Audio/' + songVirtualId(song) + '/stream'
@@ -102,15 +103,16 @@ test('WebDAV fallback isolates accounts, forwards only range and records history
   assert.equal(direct?.headers.get('location'), 'https://cdn.example/music.flac')
   assert.equal(isWebdavFallback(account, song.songmid), false)
   assert.equal(plays(), 1)
-  assert.equal(jobs(), 0)
+  assert.equal(jobs(), 1)
   assert.equal(reportPlayback(account, { ...event, client: 'other' }), true)
   assert.equal(plays(), 2)
-  assert.equal(jobs(), 0)
-  assert.equal(reportPlayback(account, { ...event, client: '' }), true)
   assert.equal(jobs(), 1)
+  assert.equal(reportPlayback(account, { ...event, client: '' }), true)
+  assert.equal(jobs(), 2)
 })
 
 test('encrypted filename with plaintext container respects HEAD, suffix range and invalid range', async (t) => {
+  const song = {source:'tx' as const, name:'Encrypted', singer:'Test', songmid:'encryptedFixture'}
   process.env.LX_MUSIC_SOURCE_SCRIPT = 'https://api.example/music/url?key=test'
   t.mock.method(globalThis, 'fetch', async (url: URL) =>
     String(url).includes('api.example')
