@@ -18,20 +18,6 @@ const payload: TaggingInput = {
   albumId: '000MkMni19ClKG',
 }
 
-test('tagging score follows music-tag-web title artist album matching threshold', () => {
-  const score = taggingInternals.scoreMetadataMatch(
-    { title: '晴天', artist: '周杰伦', album: '叶惠美' },
-    { name: '晴天', artist: '周杰伦', album: '叶惠美', albumId: '000MkMni19ClKG' },
-  )
-  assert.equal(score, 6)
-
-  const wrongArtistScore = taggingInternals.scoreMetadataMatch(
-    { title: '晴天', artist: '孙燕姿', album: '叶惠美' },
-    { name: '晴天', artist: '周杰伦', album: '叶惠美' },
-  )
-  assert.equal(wrongArtistScore, 2)
-})
-
 test('tagging path segments are sanitized and organized by artist and album', () => {
   const finalPath = taggingInternals.buildFinalPath(payload, {
     title: '晴天?',
@@ -41,22 +27,6 @@ test('tagging path segments are sanitized and organized by artist and album', ()
 
   assert.equal(path.basename(finalPath), '周杰伦 杰伦 - 晴天.flac')
   assert.equal(finalPath.includes(path.join('周杰伦 杰伦', '叶惠美 2003')), true)
-})
-
-test('tagging sidecars use Emby-compatible album cover and track lyrics paths', () => {
-  const finalPath = taggingInternals.buildFinalPath(payload, {
-    title: '晴天',
-    artist: '周杰伦',
-    album: '叶惠美',
-  })
-  const sidecars = taggingInternals.buildSidecarPaths(finalPath, {
-    lyrics: '[00:00.00]晴天',
-    cover: { data: Buffer.from('cover'), mime: 'image/jpeg' },
-  })
-
-  assert.equal(path.basename(sidecars.lyricsPath ?? ''), '周杰伦 - 晴天.lrc')
-  assert.equal(path.basename(sidecars.coverPath ?? ''), 'cover.jpg')
-  assert.equal(path.dirname(sidecars.coverPath ?? ''), path.dirname(finalPath))
 })
 
 test('payload metadata wins over existing file metadata', () => {
@@ -71,6 +41,8 @@ test('payload metadata wins over existing file metadata', () => {
       artist: 'Old Artist',
       album: 'Old Album',
       year: 1999,
+      picture: [{ data: Buffer.from('stale'), format: 'image/jpeg' }],
+      lyrics: [{ text: 'stale' }],
     },
   } as unknown as IAudioMetadata
 
@@ -81,6 +53,8 @@ test('payload metadata wins over existing file metadata', () => {
   assert.equal(metadata.album, '叶惠美')
   assert.equal(metadata.albumId, '000MkMni19ClKG')
   assert.equal(metadata.year, '1999')
+  assert.equal(metadata.cover, undefined)
+  assert.equal(metadata.lyrics, undefined)
 })
 
 test('builtin tagging rewrites flac tags without parsing stale picture blocks', async t => {

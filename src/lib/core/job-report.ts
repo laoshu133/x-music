@@ -44,7 +44,7 @@ const descriptions: Record<string, string> = {
   'library.refresh': '合并最近 100 条播放记录，预载收藏、歌单和推荐。',
   'storage.cleanup': '清理过期缓存、转存临时目录和会话，保留 WebDAV 文件。',
   'history.report': '将本次播放同步到 QQ 音乐，跳过已同步记录。',
-  'archive.track': '先确认音频地址，再检查 WebDAV。已有同等或更高音质时跳过转存。',
+  'archive.track': '先检查 WebDAV，只下载缺失的音频或升级到 FLAC，同时补齐歌词和封面。',
 }
 
 export function describeJob(job: JobRow) {

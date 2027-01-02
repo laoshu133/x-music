@@ -9,6 +9,7 @@ import { ensureTrack } from '@/lib/cache/store'
 import { rememberVirtualSong } from '@/lib/core/virtual-store'
 import { songVirtualId } from '@/lib/core/virtual-ids'
 import { db } from '@/lib/db'
+import { rememberPlayback } from '@/lib/core/playback-source'
 import { reportQQPlay } from '@/lib/core/history'
 import { safeRequestPath } from '@/lib/request-log'
 
@@ -357,4 +358,26 @@ test('QQ playlists share exact counts, durations and account-scoped artwork acro
   }
   assert.equal(reads, 3)
   assert.equal((await call('getCoverArt', { id: list.coverArt })).error.code, 70)
+})
+
+test('both lyrics methods and artwork read independent sidecars for a playing song', async ctx => {
+  db.prepare('UPDATE player_profiles SET source_webdav_dsn=? WHERE user_id=?').run('https://dav.example/', user.id)
+  ctx.after(() => { db.prepare('UPDATE player_profiles SET source_webdav_dsn=NULL WHERE user_id=?').run(user.id) })
+  ctx.mock.method(globalThis, 'fetch', async (url: URL) => {
+    const {hostname,pathname} = new URL(url)
+    if (hostname !== 'dav.example') return new Response(null,{status:404})
+    if (pathname.endsWith('cover.jpg')) return new Response('image', {headers:{'content-type':'image/jpeg'}})
+    if (pathname.endsWith('.lrc')) return new Response('[00:01.2]original\n[00:01.20]translation')
+    throw new Error('unexpected audio request')
+  })
+  const track = { ...local, songmid: 'asset-fixture', singer: 'Test、Guest' }
+  const id = songVirtualId(track)
+  rememberVirtualSong(track)
+  rememberPlayback({ ...account, webdavDsn: 'https://dav.example/' }, track, {}, null)
+  const lyrics = (await call('getLyricsBySongId', { id })).lyricsList.structuredLyrics[0]
+  assert.deepEqual(lyrics.line, [{start:1200, value:'original / translation'}])
+  const xml = await GET(new Request(url('getLyricsBySongId', { id, f:'xml' })))
+  assert.match(await xml.text(), /<line start="1200">original \/ translation<\/line>/)
+  assert.equal((await call('getLyrics', { title:' Sample & One ', artist:'Guest / test' })).lyrics.value, '[00:01.200]original / translation')
+  assert.equal(await (await GET(new Request(url('getCoverArt', {id})))).text(), 'image')
 })

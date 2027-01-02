@@ -152,3 +152,45 @@ test('existing WebDAV OGG is served under its own media type when FLAC and MP3 a
   assert.equal(head.headers.get('content-type'), 'audio/ogg')
   assert.equal(head.headers.get('content-length'), '42')
 })
+
+test('same timestamp translations are kept in a single cue across old and new LRC', () => {
+  assert.deepEqual(parseLrcLyrics('[00:01.2]original\n[00:01.200]translation\n[00:01.20]original'), [
+    { Start: 12000000, Text: 'original / translation' },
+  ])
+})
+
+test('missing QQ cover and lyrics fall back only to the authenticated WebDAV', async t => {
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    const { hostname, pathname } = new URL(url)
+    if (!hostname.endsWith('.example')) return new Response(null, {status:404})
+    return new Response(pathname.endsWith('.lrc') ? '[00:01.000]' + hostname : hostname)
+  })
+  const other = { ...account, userId: randomUUID(), webdavDsn:'https://second.example/' }
+  for (const identity of [account, other]) {
+    const host = new URL(identity.webdavDsn!).hostname
+    assert.equal(await (await getTrackArtwork(request(), song, identity)).text(), host)
+    assert.equal(await fetchLyrics(song.songmid, undefined, identity), '[00:01.000]' + host)
+  }
+})
+
+test('Emby image and lyric endpoints use the same WebDAV resources without opening audio', async t => {
+  const { handleLyricsRequest } = await import('@/lib/emby/handlers/lyrics')
+  const { handleImageRequest } = await import('@/lib/emby/handlers/images')
+  const base = '/Items/' + songVirtualId(song)
+  const headers = { 'x-emby-token': createLocalAccessToken(account) }
+  const calls: string[] = []
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    const { hostname, pathname } = new URL(url)
+    if (hostname !== 'storage.example') return new Response(null, { status: 404 })
+    calls.push(decodeURIComponent(pathname))
+    return pathname.endsWith('.lrc')
+      ? new Response('[00:01.000]first\n[00:01.00]second')
+      : new Response('img', { headers: { 'content-type': 'image/jpeg' } })
+  })
+  const image = base + '/Images/Primary'
+  const lyrics = base + '/Lyrics'
+  assert.equal(await (await handleImageRequest(new Request('https://player.example' + image, { headers }), image)).text(), 'img')
+  const result = await handleLyricsRequest(new Request('https://player.example' + lyrics, { headers }), lyrics)
+  assert.deepEqual((await result!.json()).Lyrics, [{ Start: 10000000, Text: 'first / second' }])
+  assert.deepEqual(calls, ['/music/Test/Album/cover.jpg', '/music/Test/Album/Test - Fixture.lrc'])
+})

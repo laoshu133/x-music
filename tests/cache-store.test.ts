@@ -206,16 +206,20 @@ test('resource response streams first miss while caching for later hits', async 
   }
 })
 
-test('concurrent resource misses use independent temporary files', async () => {
+test('concurrent resource misses share the request before headers arrive', async () => {
   const originalFetch = globalThis.fetch
   const originalDateNow = Date.now
   const url = `https://cache-stream.example/concurrent-${Date.now()}.jpg`
   try {
     db.prepare('DELETE FROM resource_cache WHERE url = ?').run(url)
     Date.now = () => 123456789
-    globalThis.fetch = (async () => new Response('same-image', {
-      headers: { 'content-type': 'image/jpeg' },
-    })) as typeof fetch
+    let requests = 0
+    globalThis.fetch = (async () => {
+      requests++
+      return new Response('same-image', {
+        headers: { 'content-type': 'image/jpeg' },
+      })
+    }) as typeof fetch
 
     const [first, second] = await Promise.all([
       cachedResourceResponse({ source: 'test', resourceType: 'image', url }),
@@ -223,6 +227,7 @@ test('concurrent resource misses use independent temporary files', async () => {
     ])
     assert.ok(first)
     assert.ok(second)
+    assert.equal(requests, 1)
     assert.equal(await first.response.text(), 'same-image')
     assert.equal(await second.response.text(), 'same-image')
     await Promise.all([first.completion, second.completion])

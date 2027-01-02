@@ -4,7 +4,8 @@ import { getTrack } from '@/lib/cache/store'
 import { qqArtworkUrl } from '@/lib/qq/artwork'
 import { db } from '@/lib/db'
 import { loadVirtualAlbumSongs, loadVirtualSong } from './virtual-store'
-import { cachedResourceResponse } from '@/lib/cache/resources'
+import { assetResult, sourceCover } from './track-assets'
+import { cachedResourceResponse, responseFromCachedResource } from '@/lib/cache/resources'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { qqArtworkHeaders } from '@/lib/qq/artwork'
 import type { MusicInfo } from '@/lib/types'
@@ -17,18 +18,36 @@ export function emptyImageResponse(): Response {
 
 export async function getTrackArtwork(request: Request, song: MusicInfo, identity: AccountRecord): Promise<Response> {
   const account = mediaAccount(identity)
-  if (song.img) {
-    const response = await fetchVirtualImageResponse(song.img, request)
-    if (response.status === 200 || response.status === 206) return response
-    await response.body?.cancel()
+  const started = Date.now()
+  const cached = await sourceCover(song)
+  if (cached?.sizeBytes && cached.contentType?.startsWith('image/')) {
+    assetResult(request, song.songmid, 'cover', 'qq-cache', started, cached.sizeBytes)
+    const response = responseFromCachedResource(cached)
+    if (request.method !== 'HEAD') return markRequestSource(response, 'local')
+    void response.body?.cancel().catch(() => undefined)
+    return markRequestSource(new Response(null, response), 'local')
   }
   if (account.webdavDsn) {
     const dav = new Webdav(account.webdavDsn)
     for (const path of mediaPaths(song).covers) {
       const image = await dav.read(path, request).catch(() => undefined)
-      if (image) return image
+      if (image) {
+        assetResult(request, song.songmid, 'cover', image.ok ? 'webdav' : 'missing', started, Number(image.headers.get('content-length')) || undefined)
+        return image
+      }
     }
   }
+  const mid = (song.raw as { singerMid?: unknown } | undefined)?.singerMid
+  const portrait = typeof mid === 'string' && qqArtworkUrl(undefined, mid)
+  if (portrait && portrait !== song.img) {
+    const fallback = await fetchVirtualImageResponse(portrait, request)
+    if (fallback.status === 200 && fallback.headers.get('content-type')?.startsWith('image/')) {
+      assetResult(request, song.songmid, 'cover', 'artist', started)
+      return fallback
+    }
+    await fallback.body?.cancel()
+  }
+  assetResult(request, song.songmid, 'cover', 'missing', started)
   return emptyImageResponse()
 }
 

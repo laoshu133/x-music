@@ -4,7 +4,7 @@ import { resolveSongVirtualId } from '@/lib/core/track-mapping'
 import { extractNestedItemId, extractSubtitleItemId } from '../local-route-patterns'
 import { playerAccountForRequest, isAuthorizedLocalRequest, unauthorizedResponse } from './auth'
 
-export { fetchLyrics, parseLrcLyrics, prefetchLyricsBestEffort } from '@/lib/core/lyrics'
+export { fetchLyrics, parseLrcLyrics } from '@/lib/core/lyrics'
 
 export async function handleLyricsRequest(request: Request, embyPath: string): Promise<Response | undefined> {
   if (!await isAuthorizedLocalRequest(request)) return unauthorizedResponse()

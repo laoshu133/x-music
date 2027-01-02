@@ -6,6 +6,7 @@ import type { MusicInfo } from '@/lib/types'
 import { dedupeSongs } from './shared'
 import { listVirtualSongs, rememberSongs } from './virtual-store'
 import { readResource } from './resources'
+import { playingSongs } from './playback-source'
 import { connected } from './account-scope'
 
 const pageSize = 50
@@ -28,7 +29,12 @@ export async function searchTracks(lib: { account?: AccountRecord }, query: stri
 }
 
 export function findTrackByTitle(account: AccountRecord, title: string | null, artist: string | null) {
-  if (!connected(account)) return
-  return [...library(account).songs.values(), ...listVirtualSongs(account).map(v => v.song)]
-    .find(s => s.name === title && (!artist || artist === s.singer))
+  if (!connected(account) || !title?.trim()) return
+  const songs = dedupeSongs([...playingSongs(account), ...library(account).songs.values(), ...listVirtualSongs(account).map(v => v.song)])
+  const exact = songs.find(s => s.name === title && (!artist || artist === s.singer))
+  if (exact) return exact
+  const text = (s: string) => s.normalize('NFKC').toLowerCase().replace(/\s+/g, '')
+  const artists = (s: string) => text(s).split(/[、,\/;&]+/).filter(Boolean).sort().join('/')
+  const matches = songs.filter(s => text(s.name) === text(title) && (!artist || artists(s.singer) === artists(artist)))
+  if (matches.length === 1) return matches[0]
 }

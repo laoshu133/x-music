@@ -9,4 +9,6 @@ export interface TaggingInput {
   artist?: string
   album?: string
   albumId?: string
+  lyrics?: string
+  cover?: { data: Buffer; mime: string }
 }

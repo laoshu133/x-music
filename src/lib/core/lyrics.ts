@@ -1,8 +1,6 @@
 import { Webdav } from '@/lib/webdav/webdav'
 import { mediaAccount, mediaPaths } from './storage'
-import { readQQSongId } from '@/lib/qq/lyrics'
-import { getQQLyrics } from '@/lib/qq'
-import type { MusicInfo } from '@/lib/types'
+import { assetResult, normalizeLrc, sourceLyrics } from './track-assets'
 import type { AccountRecord } from '@/lib/db/accounts'
 import { loadOrFetchVirtualSong } from './track-mapping'
 
@@ -15,39 +13,30 @@ export async function fetchLyrics(
   songmid: string,
   playlistId?: string,
   account?: AccountRecord,
-  _diagnostics?: LyricsDiagnosticContext,
+  diagnostics?: LyricsDiagnosticContext,
 ): Promise<string | undefined> {
   const active = mediaAccount(account)
+  const started = Date.now()
   const stored = await loadOrFetchVirtualSong(songmid, playlistId)
-  const songId = readQQSongId(stored?.song)
-  const lyrics = await getQQLyrics(songmid, { songId, timeoutMs: 10_000 }).catch(() => undefined)
-  if (lyrics?.trim()) return normalizeLyrics(lyrics)
+  const lyrics = await sourceLyrics(stored?.song ?? { songmid })
+  if (lyrics) {
+    assetResult(diagnostics?.request, songmid, 'lyrics', 'qq-cache', started, Buffer.byteLength(lyrics))
+    return lyrics
+  }
   if (active.webdavDsn && stored) {
     const response = await new Webdav(active.webdavDsn).read(mediaPaths(stored.song).lyrics).catch(() => undefined)
-    if (response?.ok) return normalizeLyrics(await response.text()) || undefined
+    const text = response?.ok ? await response.text().catch(() => '') : ''
+    if (text.trim()) {
+      assetResult(diagnostics?.request, songmid, 'lyrics', 'webdav', started, Buffer.byteLength(text))
+      return normalizeLrc(text)
+    }
   }
-}
-
-export function prefetchLyricsBestEffort(
-  song: MusicInfo,
-  playlistId: string | undefined,
-  account: AccountRecord | undefined,
-  request: Request,
-  endpoint: string,
-): void {
-  void fetchLyrics(song.songmid, playlistId, account, {
-    request,
-    endpoint: `${endpoint}_prefetch`,
-  }).catch(() => undefined)
-}
-
-function normalizeLyrics(value: string): string {
-  return value.replace(/\r\n?/g, '\n').trimEnd()
+  assetResult(diagnostics?.request, songmid, 'lyrics', 'missing', started)
 }
 
 export function parseLrcLyrics(value: string): Array<{ Start: number; Text: string }> {
   const lines: Array<{ Start: number; Text: string }> = []
-  for (const rawLine of normalizeLyrics(value).split('\n')) {
+  for (const rawLine of normalizeLrc(value).split('\n')) {
     const matches = [...rawLine.matchAll(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]/g)]
     if (!matches.length) continue
     const text = rawLine.replace(/\[(\d{1,2}):(\d{2})(?:\.(\d{1,3}))?]/g, '').trim()

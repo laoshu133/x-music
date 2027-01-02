@@ -5,7 +5,7 @@ import { intervalToTicks } from './shared'
 import { storageTarget } from './storage'
 
 type Context = { client?: string; sessionId?: string }
-type Entry = { started: number; until: number; source: ResolvedMusicUrl | null }
+type Entry = { target: string; song: MusicInfo; started: number; until: number; source?: ResolvedMusicUrl | null }
 const sessions = new Map<string, Entry>()
 
 function key(account: AccountRecord, songmid: string, context: Context) {
@@ -19,13 +19,21 @@ function prune(now: number) {
 setInterval(() => prune(Date.now()), 60000).unref()
 
 export function rememberPlayback(account: AccountRecord, song: MusicInfo, context: Context, source: ResolvedMusicUrl | null) {
-  if (!account.webdavDsn && source) return
   const started = Date.now()
   const id = key(account, song.songmid, context)
   const duration = (intervalToTicks(song.interval) ?? 300 * 1e7) / 10000
   sessions.delete(id)
   if (sessions.size >= 4096) sessions.delete(sessions.keys().next().value!)
-  sessions.set(id, { started, until: started + Math.min(21600000, duration + 300000), source })
+  sessions.set(id, {
+    target: storageTarget(account), song, started, until: started + Math.min(21600000, duration + 300000),
+    source: account.webdavDsn ? source : undefined,
+  })
+}
+
+export function playingSongs(account: AccountRecord) {
+  const target = storageTarget(account)
+  const now = Date.now()
+  return [...sessions.values()].filter(item => item.target === target && item.until > now).map(item => item.song)
 }
 
 export function playbackSource(account: AccountRecord, songmid: string, context: Context, playedAt?: string) {

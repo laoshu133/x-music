@@ -107,6 +107,15 @@ export async function cachedResourceResponse(input: {
     return record ? { response: responseFromCachedResource(record) } : undefined
   }
 
+  // Reserve the key before waiting for headers. Followers read the finished file.
+  const pending = streamResource(input, cacheKey)
+  inflight.set(cacheKey, pending.then(result => result?.completion)
+    .catch(() => undefined)
+    .finally(() => inflight.delete(cacheKey)))
+  return pending
+}
+
+async function streamResource(input: Parameters<typeof cachedResourceResponse>[0], cacheKey: string): Promise<ResourceResponseResult | undefined> {
   const upstream = await fetch(input.url, {
     method: input.method,
     headers: input.headers,
@@ -127,9 +136,6 @@ export async function cachedResourceResponse(input: {
     contentType,
   })
 
-  inflight.set(cacheKey, completion
-    .catch(() => undefined)
-    .finally(() => inflight.delete(cacheKey)))
   return {
     response: new Response(body, {
       status: upstream.status,

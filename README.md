@@ -14,6 +14,7 @@ See the [protocol adapter design and compatibility checklist](docs/protocol-adap
 - The library combines QQ favorites and local listening history. A keyword search includes live QQ results. Daily recommendations and personalized picks lead the playlist list.
 - Playback resolves LX Music first. Ordinary audio redirects to the CDN. Encrypted media uses the audio processing pipeline. If resolution fails, XMusic tries the exact WebDAV path.
 - With WebDAV configured, reported progress above 50% or a qualifying completion queues an archive job when a matching LX playback source is available. Favorites, downloads and imported history never trigger an upload.
+- Jobs check WebDAV first. All MP3 bitrates share one tier. Only a FLAC upgrade or missing audio needs a download. A failed playback URL gets one fresh attempt at the highest advertised quality. Missing artwork and LRC files are filled independently.
 - SQLite stores accounts, scoped snapshots, track metadata, play history and background jobs. Playlist and song favorite changes go directly to QQ Music.
 - Management UI and APIs for login, connection information, runtime configuration, user administration, job status, health checks, and cache/job visibility.
 
@@ -162,7 +163,7 @@ Optional:
 - `WORKER_POLL_INTERVAL_MS`: idle worker polling interval, default `1000`.
 - `WORKER_MAX_ATTEMPTS`: max job attempts before failure, default `3`.
 - `TAGGING_WRITE_TAGS`: write supported file tags, default `true`.
-- `TAGGING_FETCH_ONLINE_METADATA`: fetch QQ Music detail, lyrics, and cover metadata, default `true`.
+- `TAGGING_FETCH_ONLINE_METADATA`: fill missing WebDAV lyrics and cover files from QQ Music, default `true`.
 
 - `TAGGING_FETCH_TIMEOUT_MS`: network metadata/API timeout, default `5000`.
 - `NEXT_PUBLIC_APP_NAME`: public UI label, default should be `XMusic`.

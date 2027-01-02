@@ -24,7 +24,7 @@ export function forgetVirtualSong(songmid: string): void {
 // Only public metadata belongs to the global playback lookup. Discovery is account-scoped.
 function publicSong(song: MusicInfo) {
   const raw = song.raw as Record<string, unknown> | undefined
-  const keys = ['songId', 'songType', 'strMediaMid', 'albumMid', 'songmid', 'year', 'time_public', 'genre']
+  const keys = ['songId', 'singerMid', 'songType', 'strMediaMid', 'albumMid', 'songmid', 'year', 'time_public', 'genre']
   return { ...song, raw: raw && Object.fromEntries(keys.map(key => [key, raw[key]])) }
 }
 

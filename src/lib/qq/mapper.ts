@@ -89,6 +89,7 @@ export function mapQQSong(item: QQSong): MusicInfo | null {
     types: mapTypes(item.file),
     raw: {
       songId: item.id,
+      singerMid: firstSingerMid,
       strMediaMid: mediaMid,
       albumMid: albumId,
       songmid,

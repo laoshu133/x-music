@@ -125,8 +125,7 @@ export class Webdav {
     return file
   }
 
-  async publish(local: string, path: string, previous?: RemoteFile) {
-    if (previous && (previous.path !== path || !previous.etag)) throw new Error('Unsafe WebDAV replacement')
+  async publish(local: string, path: string) {
     const dir = dirname(path)
     let prefix = ''
     for (const part of dir.split('/')) {
@@ -139,7 +138,6 @@ export class Webdav {
     for await (const chunk of createReadStream(local)) hash.update(chunk)
     const digest = hash.digest('hex')
     let uploaded = false
-    let backup: RemoteFile | undefined
     let staged: RemoteFile | undefined
     try {
       await this.write(temp, 'PUT', {
@@ -150,36 +148,15 @@ export class Webdav {
       uploaded = true
       staged = await this.verify(temp, size, digest)
       const destination = this.url(path).href
-      const headers = new Headers({ destination, overwrite: previous ? 'T' : 'F' })
+      const headers = new Headers({ destination, overwrite: 'F' })
       if (staged.etag) headers.set('if-match', staged.etag)
-      if (previous) {
-        const current = await this.inspect(path)
-        if (current?.etag !== previous.etag || current?.size !== previous.size)
-          throw new Error('WebDAV destination changed')
-        // Keep the old bytes recoverable until the destination has passed its
-        // independent readback. A server lacking COPY must fail closed.
-        const backupPath = temp + '.previous'
-        await this.write(path, 'COPY', {
-          headers: { destination: this.url(backupPath).href, overwrite: 'F', 'if-match': previous.etag! },
-        })
-        backup = await this.inspect(backupPath)
-        if (!backup?.etag || backup.size !== previous.size) throw new Error('WebDAV backup failed')
-        headers.set('if', '<' + destination + '> ([' + previous.etag + '])')
-      }
       await this.write(temp, 'MOVE', { headers })
       uploaded = false
-      const published = await this.verify(path, size, digest)
-      if (backup) await this.remove(backup)
-      return published
+      return await this.verify(path, size, digest)
     } finally {
       if (uploaded) {
         const file = staged ?? (await this.inspect(temp).catch(() => undefined))
         if (file?.etag) await this.remove(file).catch(() => undefined)
-        // A failed MOVE can also mean the server committed but the connection
-        // dropped. Keep the backup unless the old destination is still intact.
-        if (backup && previous && (await this.inspect(path).catch(() => undefined))?.etag === previous.etag) {
-          await this.remove(backup).catch(() => undefined)
-        }
       }
     }
   }

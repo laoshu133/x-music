@@ -72,7 +72,7 @@ export function ConfigPanel({
             </dd>
           </div>
         </dl>
-        <p className="protocol-note">可选。听过半首后自动转存歌曲、歌词和封面，已有同等或更高音质时跳过。留空可关闭转存，已有文件会保留。</p>
+        <p className="protocol-note">播放过半后自动转存歌曲，补齐歌词和封面。已有 MP3 仅升级到 FLAC。留空可关闭转存，已有文件会保留。</p>
       </section>
       <div className="form-actions">
         <button onClick={onSave} disabled={loading}>保存配置</button>

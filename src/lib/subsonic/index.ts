@@ -53,7 +53,7 @@ async function dispatch(method: string, request: Request, p: URLSearchParams, ac
       const artist = p.get('artist')
       const track = id ? await song(id) : findTrackByTitle(account, title, artist)
       if (!track) return method === 'getLyrics' ? { lyrics: {} } : missing()
-      const text = await fetchLyrics(track.songmid, undefined, account) ?? ''
+      const text = await fetchLyrics(track.songmid, undefined, account, { request, endpoint: method }) ?? ''
       if (method === 'getLyrics') return { lyrics: { artist: track.singer, title: track.name, value: text } }
       const timed = parseLrcLyrics(text)
       const line = timed.length ? timed.map(l => ({ start: Math.floor(l.Start / 10000), value: l.Text }))

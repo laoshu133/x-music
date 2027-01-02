@@ -13,6 +13,7 @@ import { highestAvailableQuality } from '@/lib/quality'
 import type { MusicInfo, MusicQuality, ResolvedMusicUrl } from '@/lib/types'
 import { contentType, Webdav } from '@/lib/webdav/webdav'
 import { decodedRange, openMaster } from './master'
+import { prefetchAssets } from './track-assets'
 import { startPlayback } from './play-events'
 import { rememberPlayback } from './playback-source'
 export { isWebdavFallback } from './playback-source'
@@ -83,6 +84,7 @@ export async function streamTrack(
   const finish = (response: Response, source: ResolvedMusicUrl | null) => {
     if (!head && !options.download && (response.ok || response.status === 302)) {
       rememberPlayback(account, song, options, source)
+      if (!range || /^bytes=0-/.test(range)) prefetchAssets(song)
       if (source && options.recordStart !== false && (!range || /^bytes=0-/.test(range))) {
         startPlayback(account, song, source.quality, options)
       }

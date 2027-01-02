@@ -2174,7 +2174,7 @@ test('local emby recommendation playlists cap each page and reuse the per-user p
       'psrf_qqaccess_token=access-999018',
       'psrf_qqrefresh_token=refresh-999018',
       'psrf_qqopenid=openid-999018',
-      'psrf_access_token_expiresAt=1798761600',
+      'psrf_access_token_expiresAt=' + (Math.floor(Date.now() / 1000) + 86400 * 30),
     ].join('; '))
     const account = getAccountByQQ('999018')
     assert.ok(account)

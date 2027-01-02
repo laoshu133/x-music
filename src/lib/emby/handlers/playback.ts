@@ -1,5 +1,5 @@
 import { reportPlayback } from '@/lib/core/play-events'
-import { prefetchLyricsBestEffort } from '@/lib/core/lyrics'
+import { prefetchAssets } from '@/lib/core/track-assets'
 import { playableQualityForSong, streamTrack } from '@/lib/core/playback'
 import { isMusicQuality } from '@/lib/quality'
 import { logServiceEvent, safeRequestPath } from '@/lib/request-log'
@@ -66,7 +66,7 @@ export async function handlePlaybackInfoRequest(
     return Response.json({ error: 'Virtual QQ song metadata is not cached. Search or open the virtual playlist again.' }, { status: 404 })
   }
 
-  prefetchLyricsBestEffort(stored.song, decoded.playlistId ?? stored.playlistId, account, request, 'playback_info')
+  prefetchAssets(stored.song)
   const preferredQuality = await preferredPlaybackInfoQualityForRequest(request, stored.song)
   return Response.json({
     MediaSources: songMediaSources(stored.song, intervalToTicks(stored.song.interval), itemId, itemId, preferredQuality),
